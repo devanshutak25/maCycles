@@ -156,15 +156,16 @@ macro(add_bundled_libraries library_dir)
     list(APPEND PLATFORM_BUNDLED_LIBRARY_DIRS ${_library_dir})
     if(WIN32)
       set(_bundled_libs_have_debug_variant FALSE)
+      # Debug variants: foo_d.dll, foo_debug.dll, or versioned like OpenColorIO_d_2_5.dll.
       foreach(_bundled_lib ${_bundled_libs})
-        if((${_bundled_lib} MATCHES "_d.dll$") OR (${_bundled_lib} MATCHES "_debug.dll$"))
+        if((${_bundled_lib} MATCHES "_d(_[0-9]+)*.dll$") OR (${_bundled_lib} MATCHES "_debug.dll$"))
           set(_bundled_libs_have_debug_variant TRUE)
           break()
         endif()
       endforeach()
 
       foreach(_bundled_lib ${_bundled_libs})
-        if((${_bundled_lib} MATCHES "_d.dll$") OR (${_bundled_lib} MATCHES "_debug.dll$"))
+        if((${_bundled_lib} MATCHES "_d(_[0-9]+)*.dll$") OR (${_bundled_lib} MATCHES "_debug.dll$"))
           list(APPEND PLATFORM_BUNDLED_LIBRARIES_DEBUG ${_bundled_lib})
         elseif(NOT _bundled_libs_have_debug_variant)
           list(APPEND PLATFORM_BUNDLED_LIBRARIES_RELEASE ${_bundled_lib})
@@ -395,6 +396,10 @@ if(NOT USD_OVERRIDE_OPENCOLORIO)
 
   if(WIN32)
     add_bundled_libraries(opencolorio/bin)
+    # OpenColorIO links Imath, which is otherwise only bundled with the precompiled OpenEXR.
+    if(USD_OVERRIDE_OPENEXR AND EXISTS ${_cycles_lib_dir}/imath/bin)
+      add_bundled_libraries(imath/bin)
+    endif()
   else()
     add_bundled_libraries(opencolorio/lib)
   endif()
@@ -727,7 +732,7 @@ endif()
 # MaterialX
 ###########################################################################
 
-if(WITH_USD AND NOT HOUDINI_FOUND)
+if(WITH_USD AND NOT HOUDINI_FOUND AND NOT PXR_ROOT)
   if(WIN32)
     add_bundled_libraries(vulkan/bin)
   elseif(UNIX AND NOT APPLE)
@@ -881,9 +886,12 @@ endif()
 
 # The SYCL and Level Zero runtime libraries are only needed by oneAPI and Embree with SYCL support
 # for Houdini, where OpenImageDenoise comes from Houdini. Don't bundle them otherwise, as they
-# conflict with the ones shipped by other Houdini plugins.
-if(HOUDINI_FOUND AND NOT (WITH_CYCLES_DEVICE_ONEAPI OR EMBREE_SYCL_SUPPORT))
+# conflict with the ones shipped by other Houdini plugins. The same goes for other hosts with
+# their own USD (Maya: Arnold ships sycl8.dll); then also leave out OpenImageDenoise's SYCL device.
+if((HOUDINI_FOUND OR PXR_ROOT) AND NOT (WITH_CYCLES_DEVICE_ONEAPI OR EMBREE_SYCL_SUPPORT))
   set(_cycles_bundle_sycl OFF)
+  list(FILTER PLATFORM_BUNDLED_LIBRARIES_RELEASE EXCLUDE REGEX "OpenImageDenoise_device_sycl")
+  list(FILTER PLATFORM_BUNDLED_LIBRARIES_DEBUG EXCLUDE REGEX "OpenImageDenoise_device_sycl")
 else()
   set(_cycles_bundle_sycl ON)
 endif()
