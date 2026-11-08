@@ -41,11 +41,13 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
   void SetInstanceColor(const PXR_NS::VtValue &value);
 
   /* The first numPoints of the points primvar, at the motion steps when they move over the
-   * shutter. `points` is its value at the current frame. */
+   * shutter. `points` is its value at the current frame. With `indices`, position i is
+   * points[indices[i]] (the caller checks that the indices are in range). */
   void SetPositions(CCL_NS::Attribute *attr_P,
                     const PXR_NS::HdPrimvarsSchema &primvars,
                     const PXR_NS::VtVec3fArray &points,
-                    size_t numPoints);
+                    size_t numPoints,
+                    const PXR_NS::VtIntArray &indices = {});
 
   CyclesBase *_geom = nullptr;
   std::vector<CCL_NS::Object *> _instances;

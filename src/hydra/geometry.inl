@@ -406,9 +406,21 @@ template<typename Base, typename CyclesBase>
 void HdCyclesGeometry<Base, CyclesBase>::SetPositions(Attribute *attr_P,
                                                       const HdPrimvarsSchema &primvars,
                                                       const VtVec3fArray &points,
-                                                      const size_t numPoints)
+                                                      const size_t numPoints,
+                                                      const VtIntArray &indices)
 {
   static_assert(sizeof(GfVec3f) == sizeof(packed_float3));
+
+  const auto copyPoints = [&](const VtVec3fArray &src, packed_float3 *dst) {
+    const packed_float3 *srcData = reinterpret_cast<const packed_float3 *>(src.data());
+    if (indices.empty()) {
+      std::copy_n(srcData, numPoints, dst);
+      return;
+    }
+    for (size_t i = 0; i < numPoints; ++i) {
+      dst[i] = srcData[indices[i]];
+    }
+  };
 
   /* Motion blur: positions at the motion steps, from time samples of the points (the scene index
    * resolves velocities into those). Rendered at the center step. */
@@ -444,15 +456,11 @@ void HdCyclesGeometry<Base, CyclesBase>::SetPositions(Attribute *attr_P,
 
   const VtVec3fArray &center = motionPoints.empty() ? points :
                                                       motionPoints[motionPoints.size() / 2];
-  std::copy_n(reinterpret_cast<const packed_float3 *>(center.data()),
-              numPoints,
-              attr_P->data_for_write<packed_float3>());
+  copyPoints(center, attr_P->data_for_write<packed_float3>());
   for (int step = 0; step < int(motionPoints.size()); ++step) {
     const int attrStep = attr_P->time_step_to_attr_step(step, int(motionPoints.size()));
     if (attrStep != 0) {
-      std::copy_n(reinterpret_cast<const packed_float3 *>(motionPoints[step].data()),
-                  numPoints,
-                  attr_P->data_for_write<packed_float3>(attrStep));
+      copyPoints(motionPoints[step], attr_P->data_for_write<packed_float3>(attrStep));
     }
   }
   _geom->tag_position_modified();

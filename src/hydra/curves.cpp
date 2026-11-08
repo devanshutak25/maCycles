@@ -12,7 +12,48 @@
 #include <pxr/imaging/hd/basisCurvesSchema.h>
 #include <pxr/imaging/hd/basisCurvesTopologySchema.h>
 
+#include <algorithm>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+namespace {
+
+bool IndicesInRange(const VtIntArray &indices, const size_t count, const size_t size)
+{
+  return std::all_of(indices.begin(), indices.begin() + count, [size](const int index) {
+    return index >= 0 && size_t(index) < size;
+  });
+}
+
+/* Values looked up through the indices, empty when an index is out of range. */
+VtValue Deindex(const VtValue &value, const VtIntArray &indices, const size_t count)
+{
+  const auto deindex = [&](const auto &array) -> VtValue {
+    if (!IndicesInRange(indices, count, array.size())) {
+      return {};
+    }
+    std::decay_t<decltype(array)> result(count);
+    for (size_t i = 0; i < count; ++i) {
+      result[i] = array[indices[i]];
+    }
+    return VtValue(std::move(result));
+  };
+  if (value.IsHolding<VtFloatArray>()) {
+    return deindex(value.UncheckedGet<VtFloatArray>());
+  }
+  if (value.IsHolding<VtVec2fArray>()) {
+    return deindex(value.UncheckedGet<VtVec2fArray>());
+  }
+  if (value.IsHolding<VtVec3fArray>()) {
+    return deindex(value.UncheckedGet<VtVec3fArray>());
+  }
+  if (value.IsHolding<VtVec4fArray>()) {
+    return deindex(value.UncheckedGet<VtVec4fArray>());
+  }
+  return {};
+}
+
+}  // namespace
 
 HdCyclesCurves::HdCyclesCurves(const SdfPath &rprimId) : HdCyclesGeometry(rprimId) {}
 
@@ -71,6 +112,19 @@ void HdCyclesCurves::PopulatePoints(HdSceneDelegate *sceneDelegate)
 
   const auto &points = value.UncheckedGet<VtVec3fArray>();
 
+  if (!_curveIndices.empty()) {
+    if (!IndicesInRange(_curveIndices, _geom->num_keys(), points.size())) {
+      TF_WARN("Curve indices out of range of the points for %s", GetId().GetText());
+      return;
+    }
+    SetPositions(_geom->attributes.add(ATTR_STD_POSITION),
+                 primvars,
+                 points,
+                 _geom->num_keys(),
+                 _curveIndices);
+    return;
+  }
+
   TF_VERIFY(points.size() >= _geom->num_keys());
 
   /* Radius has no motion steps, Cycles uses the center one for all. */
@@ -105,9 +159,20 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
     }
   }
   else if (interpolation == HdInterpolationVertex) {
+    if (!_curveIndices.empty()) {
+      if (!IndicesInRange(_curveIndices, _geom->num_keys(), widths.size())) {
+        TF_WARN("Curve indices out of range of the widths for %s", GetId().GetText());
+        return;
+      }
+      for (size_t i = 0; i < _geom->num_keys(); ++i) {
+        radius[i] = widths[_curveIndices[i]] * 0.5f;
+      }
+      return;
+    }
+
     TF_VERIFY(widths.size() == _geom->num_keys());
 
-    for (size_t i = 0; i < _geom->num_keys(); ++i) {
+    for (size_t i = 0; i < std::min(widths.size(), _geom->num_keys()); ++i) {
       radius[i] = widths[i] * 0.5f;
     }
   }
@@ -137,6 +202,11 @@ void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       VtValue value = PrimvarAsFloats(ReadPrimvar(primvars, primvarName));
+      if (!_curveIndices.empty() && (interpolation.first == HdInterpolationVertex ||
+                                     interpolation.first == HdInterpolationVarying))
+      {
+        value = Deindex(value, _curveIndices, _geom->num_keys());
+      }
       if (value.IsEmpty()) {
         continue;
       }
@@ -207,9 +277,24 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
   const HdBasisCurvesTopology topology(
       curveType, curveBasis, curveWrap, curveVertexCounts, curveIndices);
 
-  _geom->resize_curves(topology.GetNumCurves(), topology.CalculateNeededNumberOfControlPoints());
-
   const VtIntArray vertCounts = topology.GetCurveVertexCounts();
+
+  /* One key per curve vertex. With indexed topology that is one key per index, not the number of
+   * points (CalculateNeededNumberOfControlPoints), which is smaller when curves share points. */
+  size_t numKeys = 0;
+  for (const int count : vertCounts) {
+    numKeys += std::max(count, 0);
+  }
+  _curveIndices = curveIndices;
+  if (!_curveIndices.empty() && _curveIndices.size() < numKeys) {
+    TF_WARN("Fewer curve indices than curve vertices for %s", GetId().GetText());
+    _curveIndices = {};
+    return;
+  }
+
+  _geom->resize_curves(topology.GetNumCurves(), numKeys);
+  /* resize_curves leaves the radius uninitialized; without a widths primvar, width 1 like Storm. */
+  std::fill_n(_geom->get_radius_for_write(), numKeys, 0.5f);
 
   int *curve_first_key = _geom->get_curve_first_key().data();
 

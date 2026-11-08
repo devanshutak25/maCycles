@@ -32,6 +32,10 @@ class HdCyclesCurves final : public HdCyclesGeometry<PXR_NS::HdBasisCurves, CCL_
   void PopulatePrimvars(PXR_NS::HdSceneDelegate *sceneDelegate);
 
   void PopulateTopology(PXR_NS::HdSceneDelegate *sceneDelegate);
+
+  /* Indexed topology (curveIndices): Cycles has no indexed curves, so every index becomes a key,
+   * and vertex and varying data are looked up through the indices. Empty when not indexed. */
+  PXR_NS::VtIntArray _curveIndices;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
