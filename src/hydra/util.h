@@ -116,6 +116,11 @@ PXR_NS::TfTokenVector PrimvarNamesAtInterpolation(const PXR_NS::HdPrimvarsSchema
  * empty for values without a float conversion, like matrices and strings. */
 PXR_NS::VtValue PrimvarAsFloats(const PXR_NS::VtValue &value);
 
+/* Geometry a host only draws in its viewport, not a surface to render: a wireframe-only display
+ * style, or constant lighting (unlit guides), like Maya's (mayaHydra) selection highlights and
+ * light and camera gizmos. */
+bool IsViewportOverlay(const PXR_NS::HdContainerDataSourceHandle &primDs);
+
 /* Float array primvar value as float2 array, dropping or zero-filling components. */
 PXR_NS::VtVec2fArray PrimvarAsFloat2(const PXR_NS::VtValue &value);
 

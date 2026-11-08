@@ -48,7 +48,7 @@ HdDirtyBits HdCyclesGeometry<Base, CyclesBase>::GetInitialDirtyBitsMask() const
   return HdChangeTracker::DirtyPrimID | HdChangeTracker::DirtyTransform |
          HdChangeTracker::DirtyMaterialId | HdChangeTracker::DirtyVisibility |
          HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyPrimvar |
-         HdChangeTracker::DirtyCategories;
+         HdChangeTracker::DirtyCategories | HdChangeTracker::DirtyDisplayStyle;
 }
 
 template<typename Base, typename CyclesBase>
@@ -232,7 +232,8 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
   if (HdChangeTracker::IsVisibilityDirty(*dirtyBits, id) ||
       HdChangeTracker::IsInstancerDirty(*dirtyBits, id) ||
-      (*dirtyBits & HdChangeTracker::DirtyPrimvar))
+      (*dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyDisplayStyle |
+                     HdChangeTracker::DirtyRepr)))
   {
     UpdateObjectSettings(primDs);
   }
@@ -284,7 +285,9 @@ void HdCyclesGeometry<Base, CyclesBase>::UpdateObjectSettings(
   };
   static const std::string prefix = "cycles:object:";
 
-  uint visibility = Base::IsVisible() ? PATH_RAY_VISIBILITY_OBJECT_ALL : 0;
+  uint visibility = Base::IsVisible() && !IsViewportOverlay(primDs) ?
+                        PATH_RAY_VISIBILITY_OBJECT_ALL :
+                        0;
   std::vector<std::pair<const SocketType *, VtValue>> values;
 
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(primDs);

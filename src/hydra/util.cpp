@@ -13,6 +13,7 @@
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/vt/array.h>
+#include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
 #include <pxr/imaging/hd/primvarSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
@@ -122,6 +123,26 @@ static float ComponentAsFloat(const char *data, const HdType type)
     default:
       return 0.0f;
   }
+}
+
+bool IsViewportOverlay(const HdContainerDataSourceHandle &primDs)
+{
+  const HdLegacyDisplayStyleSchema style = HdLegacyDisplayStyleSchema::GetFromParent(primDs);
+  if (!style) {
+    return false;
+  }
+  if (const HdTokenArrayDataSourceHandle ds = style.GetReprSelector()) {
+    const VtArray<TfToken> repr = ds->GetTypedValue(0.0f);
+    if (!repr.empty() && (repr[0] == HdReprTokens->wire || repr[0] == HdReprTokens->refinedWire))
+    {
+      return true;
+    }
+  }
+  static const TfToken constantLighting("constantLighting");
+  if (const HdTokenDataSourceHandle ds = style.GetShadingStyle()) {
+    return ds->GetTypedValue(0.0f) == constantLighting;
+  }
+  return false;
 }
 
 VtValue PrimvarAsFloats(const VtValue &value)
