@@ -4,6 +4,11 @@
 # Find Hydra, TBB, OpenSubdiv and OpenVDB in a USD installation.
 # Variables are matching those output by FindUSDHoudini.cmake.
 
+# MayaUSD's pxrConfig.cmake finds MaterialX, Imath and TBB relative to PXR_USD_LOCATION.
+if(NOT PXR_USD_LOCATION)
+  set(PXR_USD_LOCATION ${PXR_ROOT})
+endif()
+
 find_package(pxr CONFIG REQUIRED PATHS ${PXR_ROOT} NO_DEFAULT_PATH)
 
 if(pxr_FOUND)
@@ -12,8 +17,20 @@ if(pxr_FOUND)
   set(_pxr_library_dir ${PXR_CMAKE_DIR}/lib)
 
   # USD
+  set(USD_INCLUDE_DIR ${PXR_INCLUDE_DIRS})
   set(USD_INCLUDE_DIRS ${PXR_INCLUDE_DIRS})
   set(USD_LIBRARIES ar geomUtil hd hdsi hgi hgiGL usd usdImaging usdGeom)
+  if(TARGET hdMtlx)
+    list(APPEND USD_LIBRARIES hdMtlx)
+  endif()
+
+  # Python, the one USD was built with (found by pxrConfig.cmake).
+  if(TARGET Python3::Python)
+    set(PYTHON_INCLUDE_DIR ${Python3_INCLUDE_DIRS})
+    set(PYTHON_INCLUDE_DIRS ${Python3_INCLUDE_DIRS})
+    set(PYTHON_LIBRARIES ${Python3_LIBRARIES})
+    set(USD_OVERRIDE_PYTHON ON)
+  endif()
 
   # OpenSubdiv
   find_library(_opensubdiv_library_cpu_debug_pxr NAMES osdCPU_d osdCPU PATHS ${_pxr_library_dir} NO_DEFAULT_PATH)
@@ -45,8 +62,8 @@ if(pxr_FOUND)
   unset(_openvdb_library_pxr CACHE)
 
   # TBB
-  find_library(_tbb_library_debug_pxr NAMES tbb_debug tbb PATHS ${_pxr_library_dir} NO_DEFAULT_PATH)
-  find_library(_tbb_library_release_pxr NAMES tbb PATHS ${_pxr_library_dir} NO_DEFAULT_PATH)
+  find_library(_tbb_library_debug_pxr NAMES tbb_debug tbb12_debug tbb tbb12 PATHS ${_pxr_library_dir} NO_DEFAULT_PATH)
+  find_library(_tbb_library_release_pxr NAMES tbb tbb12 PATHS ${_pxr_library_dir} NO_DEFAULT_PATH)
   if(_tbb_library_release_pxr)
     set(TBB_INCLUDE_DIRS ${PXR_INCLUDE_DIRS})
     set(TBB_LIBRARIES
@@ -79,6 +96,11 @@ if(pxr_FOUND)
       INTERFACE_INCLUDE_DIRECTORIES "${PXR_INCLUDE_DIRS}"
     )
     set(USD_OVERRIDE_OPENEXR ON)
+  elseif(EXISTS ${_pxr_library_dir}/cmake/OpenEXR)
+    # Versioned library names (OpenEXR-3_3), like MayaUSD: use the CMake package.
+    set(OpenEXR_ROOT ${PXR_CMAKE_DIR})
+    find_package(OpenEXR CONFIG REQUIRED)
+    set(USD_OVERRIDE_OPENEXR ON)
   endif()
   unset(_openexr_library_pxr CACHE)
 
@@ -93,12 +115,17 @@ if(pxr_FOUND)
       INTERFACE_INCLUDE_DIRECTORIES "${PXR_INCLUDE_DIRS}"
     )
     set(USD_OVERRIDE_OPENIMAGEIO ON)
+    if(MSVC)
+      # OpenImageIO 2.5's farmhash.h uses std::bit_cast in C++20 without including <bit>.
+      add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/FIbit>)
+    endif()
   endif()
   unset(_openimageio_library_pxr CACHE)
 
   # MaterialX
   find_library(_materialx_core_library_pxr NAMES MaterialXCore PATHS ${_pxr_library_dir} NO_DEFAULT_PATH)
-  if(_materialx_core_library_pxr)
+  # MaterialX targets imported by pxrConfig.cmake may have suffixed names (MaterialXCoreMayaUSD).
+  if(_materialx_core_library_pxr OR TARGET MaterialXCore)
     list(APPEND USD_LIBRARIES
       MaterialXCore
       MaterialXFormat
