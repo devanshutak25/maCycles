@@ -1,9 +1,51 @@
-Cycles for Houdini 22
-=====================
+Cycles for Maya 2026 and Houdini 22
+===================================
 
-Blender's [Cycles](https://www.cycles-renderer.org) path tracer as a **Hydra render delegate for Houdini 22
-(Solaris and husk)**, with NVIDIA GPU rendering (OptiX / CUDA), denoising, Cycles shader nodes laid out like
-Blender, and Blender-style render settings.
+Blender's [Cycles](https://www.cycles-renderer.org) path tracer as a **Hydra render delegate**: in the **Maya 2026**
+viewport through mayaHydra (this branch), and in **Houdini 22** (Solaris and husk), with NVIDIA GPU rendering
+(OptiX / CUDA), denoising, Cycles shader nodes laid out like Blender, and Blender-style render settings.
+
+## Maya 2026
+
+> **Status: first working version.** Cycles renders in the Maya viewport through **mayaHydra** (Hydra for Maya,
+> part of MayaUSD): native Maya meshes, materials (standardSurface, lambert) and lights, and USD stages, on OptiX
+> (default) or CPU (`CYCLES_DEVICE=CPU`). Viewport only: Render View and batch rendering don't use Cycles yet.
+
+| | |
+|---|---|
+| Maya | 2026, MayaUSD 0.34.5 with **USD 0.25.5** (mayaHydra 0.7.3), Windows 11 |
+| GPU | NVIDIA RTX 4090, OptiX 8.0 SDK, CUDA 12.8 |
+| Not yet | OSL, OpenVDB volumes (their DLLs clash with Maya's), USD 0.24.11 (its OpenImageIO 2.3 is too old) |
+
+**Build** against MayaUSD's USD devkit (`mayausd\USD_0.25.5\devkit.zip` extracted over a copy of that `USD_0.25.5`
+folder) with `PXR_ROOT`; the delegate then links MayaUSD's own USD, TBB, OpenImageIO, OpenEXR and MaterialX:
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=<install>/usd-0.25.5 ^
+  -DPXR_ROOT=<usd-0.25.5 devkit> -DMAYA_LOCATION="C:/Program Files/Autodesk/Maya2026" ^
+  -DWITH_CYCLES_HYDRA_RENDER_DELEGATE=ON -DWITH_CYCLES_HYDRA_MAYA_MODULE=ON ^
+  -DWITH_CYCLES_DEVICE_OPTIX=ON -DOPTIX_ROOT_DIR=<optix> -DWITH_CYCLES_OSL=OFF -DWITH_CYCLES_OPENVDB=OFF
+cmake --build build && cmake --install build
+```
+
+**Use:** put a module file in `Documents\maya\modules`:
+
+```
++ MAYAVERSION:2026 PLATFORM:win64 maCycles 0.1.0 <install>/usd-%MULTI_USD_VERSION%
+PXR_PLUGINPATH_NAME+:=hydra
+PATH+:=.
+```
+
+start Maya with `maya.exe -usdVersion 0.25.5` (Maya 2026 starts with USD 0.24.11 by default; then the module finds
+no folder and stays off), load the `mayaUsdPlugin` and `mayaHydra` plug-ins, and choose
+**Renderer > (Technology Preview) Hydra Cycles** in the viewport.
+
+Maya-specific changes: CMake support for USD packages like MayaUSD's devkit (versioned and suffixed library names,
+its Python), no bundled DLLs whose names clash with Maya's or Arnold's (`sycl8.dll`, `vulkan-1.dll`), a fix for a
+crash with indexed basis curves (mayaHydra's light and camera gizmos), and viewport-only geometry (wireframe
+selection highlights, unlit gizmos) left out of the render.
+
+## Houdini 22
 
 This is a fork of [cjhosken/hdCycles](https://projects.blender.org/cjhosken/hdCycles) (itself based on Blender's
 Cycles repository). The work for Houdini 22 lives on the `hdCycles-H22` branch.
