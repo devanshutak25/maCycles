@@ -260,6 +260,10 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
     add_subdirectory(houdini)
   else()
     delayed_install("${CMAKE_CURRENT_BINARY_DIR}/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesPluginName}/resources")
+    if(WITH_CYCLES_HYDRA_MAYA_MODULE)
+      # Maya module: mayaHydra finds the delegate through PXR_PLUGINPATH_NAME.
+      delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/maya" "maCycles.mod" ${CMAKE_INSTALL_PREFIX})
+    endif()
   endif()
 
   if(WITH_CYCLES_BLENDER)
