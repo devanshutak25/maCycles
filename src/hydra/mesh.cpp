@@ -237,8 +237,12 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
 
   const auto &normals = value.UncheckedGet<VtVec3fArray>();
 
+  /* Normals that do not match the topology (mayaHydra can send empty ones): leave the mesh
+   * without normals instead of reading past them. */
   if (interpolation == HdInterpolationConstant) {
-    TF_VERIFY(normals.size() == 1);
+    if (!TF_VERIFY(normals.size() == 1)) {
+      return;
+    }
 
     const GfVec3f constantNormal = normals[0];
 
@@ -253,8 +257,11 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
     /* Nothing to do, face normals are computed on demand in the kernel. */
   }
   else if (interpolation == HdInterpolationVertex || interpolation == HdInterpolationVarying) {
-    TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumPoints()) &&
-              static_cast<size_t>(_topology.GetNumPoints()) == _geom->num_verts());
+    if (!TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumPoints()) &&
+                   static_cast<size_t>(_topology.GetNumPoints()) == _geom->num_verts()))
+    {
+      return;
+    }
 
     packed_normal *const N =
         _geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
