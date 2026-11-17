@@ -735,6 +735,16 @@ class Translator {
       return GltfPbr(input);
     }
 
+    /* Bump's node graph turns the height into a tangent space normal (heighttonormal) for a
+     * normal map, while Cycles' Bump node gives the bumped normal from the height itself. */
+    if (category == "bump") {
+      ShaderNode *bump = Create("bump");
+      Link(Cast(input("height"), Kind::Float), In(bump, "Height"));
+      Link(Cast(input("scale"), Kind::Float), In(bump, "Distance"));
+      LinkGeom(input("normal"), In(bump, "Normal"));
+      return Of(Out(bump, "Normal"), Kind::Vec3);
+    }
+
     /* Nodes defined as node graphs are expanded. */
     const mx::InterfaceElementPtr implementation = nodeDef->getImplementation();
     if (implementation && implementation->isA<mx::NodeGraph>()) {
@@ -986,7 +996,7 @@ class Translator {
     }
     if (category == "normalmap") {
       ShaderNode *normalMap = Create("normal_map");
-      SetEnum(normalMap, "space", "tangent");
+      SetEnum(normalMap, "space", input("space").str == "object" ? "object" : "tangent");
       Link(Component(input("scale"), 0), In(normalMap, "Strength"));
       Link(Cast(input("in"), Kind::Vec3), In(normalMap, "Color"));
       return Of(Out(normalMap, "Normal"), Kind::Vec3);
