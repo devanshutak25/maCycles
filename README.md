@@ -7,9 +7,9 @@ viewport through mayaHydra (this branch), and in **Houdini 22** (Solaris and hus
 
 ## Maya 2026
 
-> **Status: first working version.** Cycles renders in the Maya viewport through **mayaHydra** (Hydra for Maya,
-> part of MayaUSD): native Maya meshes, materials (standardSurface, lambert) and lights, and USD stages, on OptiX
-> (default) or CPU (`CYCLES_DEVICE=CPU`). Viewport only: Render View and batch rendering don't use Cycles yet.
+> **Status: viewport renderer.** Cycles renders in the Maya viewport through **mayaHydra** (Hydra for Maya,
+> part of MayaUSD): native Maya meshes, materials, lights, cameras and USD stages, on OptiX (default), CUDA or CPU.
+> Viewport only: Render View and batch rendering don't use Cycles yet.
 
 | | |
 |---|---|
@@ -37,13 +37,31 @@ PATH+:=.
 ```
 
 start Maya with `maya.exe -usdVersion 0.25.5` (Maya 2026 starts with USD 0.24.11 by default; then the module finds
-no folder and stays off), load the `mayaUsdPlugin` and `mayaHydra` plug-ins, and choose
-**Renderer > (Technology Preview) Hydra Cycles** in the viewport.
+no folder and stays off), load the `mayaUsdPlugin`, `mayaHydra` and `maCycles` plug-ins, and choose
+**Renderer > (Technology Preview) Hydra Cycles** in the viewport, or **Cycles > Render Viewport with Cycles**.
+
+The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the module) adds:
+
+- **Cycles > Render Settings** (also the option box of the Renderer menu entry): device, sampling, denoising,
+  light paths, film and world. The settings are mayaHydra's attributes of `defaultRenderGlobals`, saved with the
+  scene; the device is a user preference.
+- **Materials**: Maya shading networks go to Cycles as MaterialX documents (a hidden, unsaved `renderDocument`
+  attribute that mayaHydra reads), instead of mayaHydra's UsdPreviewSurface: standardSurface, aiStandardSurface
+  and openPBRSurface with all their inputs, lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat,
+  aiMixShader, with file, aiImage, place2dTexture, bump2d (bump and normal maps), aiNormalMap, checker,
+  blendColors, reverse, multiplyDivide and luminance nodes. Other nodes use their attribute values.
+- **World** without a dome light: color, Cycles sky (multiple scattering) or an environment texture. A USD dome
+  light or Arnold's aiSkyDomeLight replaces it.
+- **Camera**: the depth of field of the viewport camera (Maya's or Arnold's settings), orthographic cameras.
+- Textured display for Cycles viewports, which mayaHydra needs to get the UVs of meshes, and one restart of the
+  viewport render a few seconds after it starts in scenes with file textures (Maya adds the UVs once it has loaded
+  them, which mayaHydra misses).
 
 Maya-specific changes: CMake support for USD packages like MayaUSD's devkit (versioned and suffixed library names,
 its Python), no bundled DLLs whose names clash with Maya's or Arnold's (`sycl8.dll`, `vulkan-1.dll`), a fix for a
-crash with indexed basis curves (mayaHydra's light and camera gizmos), and viewport-only geometry (wireframe
-selection highlights, unlit gizmos) left out of the render.
+crash with indexed basis curves (mayaHydra's light and camera gizmos), a crash with empty normals, viewport-only
+geometry (wireframe selection highlights, unlit gizmos) left out of the render, `cycles:world:` and
+`cycles:camera:` render settings, and fixes of the MaterialX translation (bump, object space normal maps).
 
 ## Houdini 22
 

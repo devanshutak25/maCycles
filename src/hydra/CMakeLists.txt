@@ -263,6 +263,11 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
     if(WITH_CYCLES_HYDRA_MAYA_MODULE)
       # Maya module: mayaHydra finds the delegate through PXR_PLUGINPATH_NAME.
       delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/maya" "maCycles.mod" ${CMAKE_INSTALL_PREFIX})
+      # Maya plug-in: Cycles menu, render settings, material and camera sync.
+      delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/maya/plug-ins" "maCycles.py" "${CMAKE_INSTALL_PREFIX}/plug-ins")
+      delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/maya/scripts/maCycles"
+                      "__init__.py;materials.py;settings.py;viewport.py"
+                      "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
     endif()
   endif()
 
