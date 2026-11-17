@@ -13,11 +13,15 @@ def maya_useNewAPI():
 
 
 def initializePlugin(plugin):
-    om.MFnPlugin(plugin, 'Blender Foundation', '0.1.0', 'Any')
+    fn = om.MFnPlugin(plugin, 'Blender Foundation', '0.1.0', 'Any')
     import maCycles
+    import maCycles.nodes
+    maCycles.nodes.register(fn)
     maCycles.startup()
 
 
 def uninitializePlugin(plugin):
     import maCycles
+    import maCycles.nodes
     maCycles.shutdown()
+    maCycles.nodes.deregister(om.MFnPlugin(plugin))

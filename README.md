@@ -34,6 +34,7 @@ cmake --build build && cmake --install build
 + MAYAVERSION:2026 PLATFORM:win64 maCycles 0.1.0 <install>/usd-%MULTI_USD_VERSION%
 PXR_PLUGINPATH_NAME+:=hydra
 PATH+:=.
+PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx
 ```
 
 start Maya with `maya.exe -usdVersion 0.25.5` (Maya 2026 starts with USD 0.24.11 by default; then the module finds
@@ -50,6 +51,14 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   and openPBRSurface with all their inputs, lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat,
   aiMixShader, with file, aiImage, place2dTexture, bump2d (bump and normal maps), aiNormalMap, checker,
   blendColors, reverse, multiplyDivide and luminance nodes. Other nodes use their attribute values.
+- **Cycles shader nodes**: every Cycles shader node as a Maya node (`cyclesPrincipledBsdf`, `cyclesNoiseTexture`,
+  `cyclesRgbRamp`, `cyclesMixClosure`, ...), with Blender's inputs, labels, menus, panels and defaults, in a
+  **Cycles** section of the Hypershade and Node Editor create lists. They connect to each other and to Maya nodes
+  both ways; color ramps and curves are Maya ramps. A shading group's Cycles volume and displacement shaders are
+  rendered with its Cycles surface shader. The nodes are generated at build time from the Cycles node registry
+  (`maya/shader2maya.py`, like the Houdini shader nodes) with a MaterialX node definition per node
+  (`mtlx/cycles_nodes.mtlx`, found through `PXR_MTLX_PLUGIN_SEARCH_PATHS`); the render delegate creates the Cycles
+  node of each. They do not show in Maya's own viewport renderer or software renders.
 - **World** without a dome light: color, Cycles sky (multiple scattering) or an environment texture. A USD dome
   light or Arnold's aiSkyDomeLight replaces it.
 - **Camera**: the depth of field of the viewport camera (Maya's or Arnold's settings), orthographic cameras.
@@ -61,7 +70,8 @@ Maya-specific changes: CMake support for USD packages like MayaUSD's devkit (ver
 its Python), no bundled DLLs whose names clash with Maya's or Arnold's (`sycl8.dll`, `vulkan-1.dll`), a fix for a
 crash with indexed basis curves (mayaHydra's light and camera gizmos), a crash with empty normals, viewport-only
 geometry (wireframe selection highlights, unlit gizmos) left out of the render, `cycles:world:` and
-`cycles:camera:` render settings, and fixes of the MaterialX translation (bump, object space normal maps).
+`cycles:camera:` render settings, fixes of the MaterialX translation (bump, object space normal maps), and native
+Cycles nodes in MaterialX documents (also mixed with MaterialX nodes).
 
 ## Houdini 22
 

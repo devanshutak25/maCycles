@@ -91,14 +91,16 @@ def restart_viewports(panels=None):
 def startup():
     if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
         cmds.loadPlugin('mayaHydra', quiet=True)
-    from . import materials, settings, viewport
+    from . import materials, nodes, settings, viewport
     settings.startup()
+    nodes.startup()
     materials.startup()
     viewport.startup()
 
 
 def shutdown():
-    from . import materials, settings, viewport
+    from . import materials, nodes, settings, viewport
     viewport.shutdown()
     materials.shutdown()
+    nodes.shutdown()
     settings.shutdown()

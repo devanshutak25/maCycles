@@ -327,6 +327,9 @@ static void write_node(std::ostream &out, const NodeType *nt)
     out << "          \"name\": \"" << json_escape(sname) << "\",\n";
     out << "          \"type\": \"" << json_escape(type_str) << "\",\n";
     out << "          \"ui_name\": \"" << json_escape(sui_name) << "\"";
+    if (!(socket.flags & SocketType::LINKABLE)) {
+      out << ",\n          \"linkable\": false";
+    }
 
     /* Default value */
     if (socket.type == SocketType::ENUM) {

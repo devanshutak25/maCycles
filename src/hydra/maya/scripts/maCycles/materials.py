@@ -22,7 +22,7 @@ from xml.sax.saxutils import quoteattr
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import defer
+from . import defer, nodes
 
 DOC_ATTR = 'renderDocument'
 SYNC_VAR = 'maCyclesMaterialSync'
@@ -93,12 +93,14 @@ def colorspace(name):
 
 
 class Ref(object):
-    """Output of a MaterialX node of the document."""
-    __slots__ = ('name', 'type')
+    """Output of a MaterialX node of the document: the node, and the output of nodes with
+    several outputs (Cycles nodes name all their outputs)."""
+    __slots__ = ('name', 'type', 'output')
 
-    def __init__(self, name, type):
+    def __init__(self, name, type, output=None):
         self.name = name
         self.type = type
+        self.output = output
 
 
 def _fmt(type, value):
@@ -108,9 +110,21 @@ def _fmt(type, value):
         return str(int(value))
     if type in ('float',):
         return '%.6g' % value
-    if type in ('color3', 'vector3', 'vector2', 'color4', 'vector4'):
+    if type in ('color3', 'vector3', 'vector2', 'color4', 'vector4', 'floatarray'):
         return ', '.join('%.6g' % v for v in value)
     return str(value)
+
+
+# Cycles nodes: MaterialX type of the node element for its use as material terminal.
+CYCLES_TERMINALS = {'surface': 'surfaceshader', 'volume': 'volumeshader',
+                    'displacement': 'displacementshader'}
+# RAMP_TABLE_SIZE in Cycles, the size Blender bakes color ramps and curves to.
+RAMP_TABLE_SIZE = 256
+
+
+def is_cycles_shader(node_type):
+    data = nodes.find(node_type)
+    return bool(data) and data['kind'] in ('surface', 'volume')
 
 
 class Document(object):
@@ -149,6 +163,7 @@ class Document(object):
         surface = self.surface(self.shader)
         if surface is None:
             return ''
+        terminals = [('surfaceshader', surface)] + self.cycles_terminals()
         material = self.unique('M_' + self.shader)
         graph_name = self.unique('NG_' + self.shader)
         shader_names = {ref.name for _, ref, _ in self.shaders}
@@ -162,8 +177,13 @@ class Document(object):
                 if isinstance(value, Ref):
                     if in_graph or value.name in shader_names:
                         attrs += ' nodename=%s' % quoteattr(value.name)
+                        if value.output:
+                            attrs += ' output=%s' % quoteattr(value.output)
                     else:
-                        output = outputs.setdefault(value.name, ('out_' + value.name, value.type))
+                        key = (value.name, value.output)
+                        output = outputs.setdefault(key, (
+                            'out_' + value.name + ('_' + value.output if value.output else ''),
+                            value.type))
                         attrs += ' nodegraph=%s output=%s' % (quoteattr(graph_name),
                                                              quoteattr(output[0]))
                 else:
@@ -182,19 +202,19 @@ class Document(object):
             graph += ['  ' + line for line in element(category, ref, inputs, True)]
         if outputs:
             graph = ['<nodegraph name=%s>' % quoteattr(graph_name)] + graph
-            for node, (output, type) in sorted(outputs.items()):
-                graph.append('  <output name=%s type=%s nodename=%s />'
-                             % (quoteattr(output), quoteattr(type), quoteattr(node)))
+            for (node, node_output), (output, type) in sorted(
+                    outputs.items(), key=lambda item: item[1][0]):
+                graph.append('  <output name=%s type=%s nodename=%s%s />' % (
+                    quoteattr(output), quoteattr(type), quoteattr(node),
+                    ' output=%s' % quoteattr(node_output) if node_output else ''))
             graph.append('</nodegraph>')
         else:
             graph = []
         lines = ['<?xml version="1.0"?>', '<materialx version="1.38">'] + graph + body + [
-            '<surfacematerial name=%s type="material">' % quoteattr(material),
-            '  <input name="surfaceshader" type="surfaceshader" nodename=%s />'
-            % quoteattr(surface.name),
-            '</surfacematerial>',
-            '</materialx>',
-        ]
+            '<surfacematerial name=%s type="material">' % quoteattr(material)]
+        lines += ['  <input name=%s type=%s nodename=%s />' % (
+            quoteattr(type), quoteattr(type), quoteattr(ref.name)) for type, ref in terminals]
+        lines += ['</surfacematerial>', '</materialx>']
         return '\n'.join(lines) + '\n'
 
     # Maya values and connections
@@ -262,6 +282,11 @@ class Document(object):
         node_type = cmds.nodeType(node)
         if node_type in SURFACES:
             return self.surface(node)
+        cycles = nodes.find(node_type)
+        if cycles:
+            ref = self.cycles_output(node, cycles, attr)
+            if ref is not None:
+                return ref
         translate = TEXTURES.get(node_type)
         if translate:
             ref = translate(self, node, attr)
@@ -274,9 +299,128 @@ class Document(object):
             if ref is not None and ref.type in ('color3', 'vector3', 'vector2', 'color4'):
                 children = cmds.attributeQuery(parent[0], node=node, listChildren=True)
                 return self.extract(ref, children.index(attr))
-        elif not translate:
+        elif not translate and not cycles:
             self.unsupported.add(node_type)
         return None
+
+    # Cycles nodes
+
+    def cycles_output(self, node, data, attr):
+        """Ref of an output attribute of a Cycles node, None for other attributes."""
+        for output in data['outputs']:
+            if output['attr'] == attr:
+                element = self.cycles(node, data, None)
+                return Ref(element.name, output['mtlx'], output['port']) if element else None
+        return None
+
+    def cycles(self, node, data, terminal):
+        """MaterialX element of a Cycles node: in the node graph, or the shader of a material
+        terminal (surface, volume, displacement), whose node definitions have other output types
+        (shader2maya.py)."""
+        key = (node, '#cycles', terminal)
+        if key in self.cache:
+            return self.cache[key]
+        if terminal:
+            type = CYCLES_TERMINALS[terminal]
+        elif data['kind'] in ('surface', 'volume'):
+            type = 'BSDF'
+        elif len(data['outputs']) == 1:
+            type = data['outputs'][0]['mtlx']
+        else:
+            type = 'multioutput'
+        # Placeholder against cycles in the network, then the inputs (which can add nodes).
+        self.cache[key] = None
+        inputs = []
+        sockets = set()
+        for param in data['params']:
+            value = self.cycles_input(node, param)
+            if value is not None:
+                inputs.append((param['socket'].replace('.', '_'), param['mtlx'], value))
+                sockets.add(param['socket'])
+        for socket, value in sorted(data.get('constants', {}).items()):
+            if socket not in sockets:
+                inputs.append((socket, 'float', value))
+        if data['name'] == 'rgb_ramp':
+            # Constant keys are not interpolated, like in Blender.
+            plug = _plug(node, 'ramp')
+            ramp = om.MRampAttribute(plug)
+            interps = ramp.getEntries()[-1]
+            inputs.append(('interpolate', 'boolean', any(i != 0 for i in interps)))
+        ref = self.node('cycles_' + data['name'], type, inputs,
+                        ('SR_' if terminal else '') + node, shader=bool(terminal))
+        self.cache[key] = ref
+        return ref
+
+    def cycles_input(self, node, param):
+        """MaterialX value or connection of a Cycles node attribute, None for none."""
+        attr = param['attr']
+        kind = param['type']
+        if kind == 'ramp':
+            return self.cycles_ramp(node, param)
+        if param.get('linkable', True):
+            ref = self.connected(node, attr, param['mtlx'])
+            if ref is not None:
+                return ref
+            if kind in ('color', 'vector'):
+                # Components connected one by one
+                ref = self.input(node, attr, param['mtlx'])
+                if isinstance(ref, Ref):
+                    return ref
+        if kind == 'closure':
+            return None
+        if kind == 'menu':
+            return param['menu'][cmds.getAttr('%s.%s' % (node, attr))][0]
+        if kind == 'string':
+            value = cmds.getAttr('%s.%s' % (node, attr)) or ''
+            if param.get('filename') and value and not os.path.isabs(value):
+                value = cmds.workspace(expandName=value)
+            return value
+        value = self.value(node, attr, param['mtlx'])
+        if param.get('degrees'):
+            value = tuple(math.radians(v) for v in value) if isinstance(value, tuple) else \
+                math.radians(value)
+        return value
+
+    def cycles_ramp(self, node, param):
+        """Table of a Color Ramp or curves node, sampled like Blender does. The channels of RGB
+        and Vector Curves are separate Maya ramps, combined into one table (RGB Curves apply
+        the combined curve "c" first)."""
+        ramp = param['ramp']
+        positions = [i / (RAMP_TABLE_SIZE - 1.0) for i in range(RAMP_TABLE_SIZE)]
+        channel = ramp['channel']
+        if channel is None:
+            entries = om.MRampAttribute(_plug(node, param['attr']))
+            if ramp['color']:
+                return [v for c in map(entries.getValueAtPosition, positions)
+                        for v in (c.r, c.g, c.b)]
+            return [entries.getValueAtPosition(t) for t in positions]
+        if channel not in ('r', 'x'):
+            return None  # Written with the first channel.
+        data = nodes.find(cmds.nodeType(node))
+        channels = {p['ramp']['channel']: om.MRampAttribute(_plug(node, p['attr']))
+                    for p in data['params'] if p.get('ramp') and p['socket'] == param['socket']}
+        names = 'xyz' if channel == 'x' else 'rgb'
+        combined = channels.get('c')
+        table = []
+        for t in positions:
+            if combined is not None:
+                t = combined.getValueAtPosition(t)
+            values = [channels[c].getValueAtPosition(t) for c in names]
+            if ramp.get('signed'):
+                values = [v * 2.0 - 1.0 for v in values]
+            table += values
+        return table
+
+    def cycles_terminals(self):
+        """Volume and displacement shaders of the shading group of a Cycles surface shader."""
+        terminals = []
+        for node in terminal_nodes(self.shader):
+            data = nodes.find(cmds.nodeType(node))
+            terminal = {'displacement': 'displacement', 'surface': 'volume',
+                        'volume': 'volume'}.get(data['kind'])
+            if terminal:
+                terminals.append((CYCLES_TERMINALS[terminal], self.cycles(node, data, terminal)))
+        return terminals
 
     # Conversions
 
@@ -330,6 +474,8 @@ class Document(object):
             ref = self.unlit(node, node_type)
         elif node_type == 'aiMixShader':
             ref = self.mix(node)
+        elif is_cycles_shader(node_type):
+            ref = self.cycles(node, nodes.find(node_type), 'surface')
         else:
             ref = None
         self.cache[key] = ref
@@ -594,7 +740,7 @@ TEXTURES = {
 
 def document(shader):
     """MaterialX document of a Maya surface shader, '' if it has no translation."""
-    if cmds.nodeType(shader) not in SURFACES:
+    if cmds.nodeType(shader) not in SURFACES and not is_cycles_shader(cmds.nodeType(shader)):
         return ''
     doc = Document(shader)
     text = doc.xml()
@@ -609,6 +755,12 @@ _warned = set()
 
 
 # Keeping the documents of the scene's shaders up to date
+
+def _plug(node, attr):
+    selection = om.MSelectionList()
+    selection.add('%s.%s' % (node, attr))
+    return selection.getPlug(0)
+
 
 def _mobject(name):
     selection = om.MSelectionList()
@@ -632,12 +784,29 @@ def write(shader, text):
         plug.setString(text)
 
 
+def terminal_nodes(shader):
+    """Cycles volume and displacement shaders in the shading group of a Cycles surface shader,
+    which its document includes (Document.cycles_terminals)."""
+    if not nodes.find(cmds.nodeType(shader)):
+        return []
+    engines = cmds.listConnections(shader, type='shadingEngine', source=False,
+                                   destination=True) or []
+    result = []
+    for attr in ('volumeShader', 'displacementShader'):
+        src = cmds.listConnections('%s.%s' % (engines[0], attr), source=True,
+                                   destination=False) if engines else None
+        if src and nodes.find(cmds.nodeType(src[0])):
+            result.append(src[0])
+    return result
+
+
 def surface_shaders():
     shaders = set()
     for engine in cmds.ls(type='shadingEngine') or []:
         for shader in cmds.listConnections(engine + '.surfaceShader', source=True,
                                            destination=False) or []:
-            if cmds.nodeType(shader) in SURFACES:
+            node_type = cmds.nodeType(shader)
+            if node_type in SURFACES or is_cycles_shader(node_type):
                 shaders.add(shader)
     return shaders
 
@@ -683,10 +852,10 @@ class _Sync(object):
             self.rescan = True
             self.schedule()
 
-    def on_dirty(self, node, plug, *_):
-        if plug.partialName(useLongNames=True) == DOC_ATTR:
+    def on_dirty(self, node, plug, shader):
+        if plug.partialName(useLongNames=True) == DOC_ATTR or not shader.isValid():
             return
-        self.dirty.add(om.MFnDependencyNode(node).name())
+        self.dirty.add(om.MFnDependencyNode(shader.object()).name())
         self.schedule()
 
     def flush(self):
@@ -694,11 +863,15 @@ class _Sync(object):
             return
         if self.rescan:
             self.rescan = False
-            shaders = surface_shaders()
+            # The shaders, and the volume and displacement shaders of their shading groups (in
+            # the documents of Cycles shaders): (node, shader) -> node.
             handles = {}
-            for shader in shaders:
-                obj = _mobject(shader)
-                handles[om.MObjectHandle(obj).hashCode()] = (obj, shader)
+            for shader in surface_shaders():
+                shader_obj = _mobject(shader)
+                for node in [shader] + terminal_nodes(shader):
+                    obj = _mobject(node)
+                    handles[(om.MObjectHandle(obj).hashCode(),
+                             om.MObjectHandle(shader_obj).hashCode())] = (obj, shader_obj)
             for key in list(self.shader_callbacks):
                 handle, callback = self.shader_callbacks[key]
                 if key not in handles or not handle.isValid():
@@ -707,12 +880,13 @@ class _Sync(object):
                     except RuntimeError:
                         pass
                     del self.shader_callbacks[key]
-            for key, (obj, shader) in handles.items():
+            for key, (obj, shader_obj) in handles.items():
                 if key not in self.shader_callbacks:
                     # Dirty propagation brings the changes of the whole upstream network here.
-                    callback = om.MNodeMessage.addNodeDirtyPlugCallback(obj, self.on_dirty)
+                    callback = om.MNodeMessage.addNodeDirtyPlugCallback(
+                        obj, self.on_dirty, om.MObjectHandle(shader_obj))
                     self.shader_callbacks[key] = (om.MObjectHandle(obj), callback)
-                    self.dirty.add(shader)
+                    self.dirty.add(om.MFnDependencyNode(shader_obj).name())
         dirty, self.dirty = self.dirty, set()
         for shader in dirty:
             if not cmds.objExists(shader):
