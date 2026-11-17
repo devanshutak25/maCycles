@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -46,6 +47,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   // Override the automatic background transparency, which depends on presence of a dome light
   void SetTransparentBackground(const std::optional<bool> transparent);
 
+  // World shader used when there is no dome light, nullptr for the default one (grey without
+  // lights, black with lights). Called with the scene locked.
+  void SetWorldGraph(std::unique_ptr<CCL_NS::ShaderGraph> graph);
+
   // Light and shadow linking: the link categories of each light and the categories each object
   // belongs to (from HdsiLightLinkingSceneIndex), by object name. UpdateScene turns them into
   // Cycles light and shadow sets. Called with the scene locked.
@@ -71,6 +76,24 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void SetStageMetersPerUnit(const double stageMetersPerUnit)
   {
     _stageMetersPerUnit = stageMetersPerUnit;
+  }
+
+  // Depth of field set by the application instead of the camera's, in scene units, for cameras
+  // without physical lens data in Hydra (mayaHydra's): a negative aperture uses the camera's.
+  void SetDofOverride(const float apertureSize, const float focusDistance)
+  {
+    _dofApertureSize = apertureSize;
+    _dofFocusDistance = focusDistance;
+  }
+
+  float GetDofApertureSize() const
+  {
+    return _dofApertureSize;
+  }
+
+  float GetDofFocusDistance() const
+  {
+    return _dofFocusDistance;
   }
 
   // Projection of the camera being rendered, to convert the depth pass to Hydra's depth AOV
@@ -237,6 +260,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
  private:
   void CreateSession(const CCL_NS::SessionParams &params, const CCL_NS::SceneParams &scene_params);
   void UpdateLightLinking();
+
+  float _dofApertureSize = -1.0f;
+  float _dofFocusDistance = 0.0f;
+  bool _customWorld = false;
+  bool _worldDirty = false;
 
   std::unordered_map<std::string, std::pair<PXR_NS::TfToken, PXR_NS::TfToken>> _lightLinks;
   std::unordered_map<std::string, PXR_NS::VtArray<PXR_NS::TfToken>> _categories;

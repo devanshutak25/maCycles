@@ -39,6 +39,8 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((houdiniFps, "houdini:fps")) \
     (disableMotionBlur) \
     ((motionSteps, "cycles:motion_steps")) \
+    ((dofApertureSize, "cycles:camera:aperture_size")) \
+    ((dofFocusDistance, "cycles:camera:focal_distance")) \
     ((shutterOpen, "shutter:open")) \
     ((shutterClose, "shutter:close"))
 // clang-format on
@@ -139,6 +141,8 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   /* Set the integrator's denoising sockets from the settings, with what DLSS needs when it
    * denoises, or another denoiser when it cannot. */
   void UpdateDenoiser();
+  /* Build the world shader from the "cycles:world:" settings. */
+  void UpdateWorld();
   bool _dlssWarned = false;
 };
 

@@ -36,7 +36,9 @@
 #include "session/session.h"
 
 #include <array>
+#include <tuple>
 
+#include <pxr/base/gf/math.h>
 #include <pxr/base/tf/getenv.h>
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
@@ -659,10 +661,12 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
 
   HdRenderSettingDescriptorList descriptors;
 
+  /* Float, not double: mayaHydra makes Maya attributes only for bool, int, float, color, string
+   * and token settings. */
   descriptors.push_back({
       "Time Limit",
       HdCyclesRenderSettingsTokens->timeLimit,
-      VtValue(0.0),
+      VtValue(0.0f),
   });
   descriptors.push_back({
       "Sample Count",
@@ -673,6 +677,39 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       "Sample Offset",
       HdCyclesRenderSettingsTokens->sampleOffset,
       VtValue(0),
+  });
+
+  /* World shader without a dome light. Angles in degrees, like Blender's UI. */
+  const std::tuple<const char *, const char *, VtValue> worldSettings[] = {
+      {"type", "World Type (default, color, sky, texture)", VtValue(TfToken("default"))},
+      {"color", "World Color", VtValue(GfVec3f(0.05f))},
+      {"strength", "World Strength", VtValue(1.0f)},
+      {"texture", "World Texture", VtValue(std::string())},
+      {"rotation", "World Rotation", VtValue(0.0f)},
+      {"z_up", "World Z Up", VtValue(false)},
+      {"sun_disc", "Sun Disc", VtValue(true)},
+      {"sun_size", "Sun Size", VtValue(0.545f)},
+      {"sun_intensity", "Sun Intensity", VtValue(1.0f)},
+      {"sun_elevation", "Sun Elevation", VtValue(15.0f)},
+      {"sun_rotation", "Sun Rotation", VtValue(0.0f)},
+      {"altitude", "Altitude", VtValue(100.0f)},
+      {"air", "Air", VtValue(1.0f)},
+      {"aerosol", "Aerosol", VtValue(1.0f)},
+      {"ozone", "Ozone", VtValue(1.0f)},
+  };
+  for (const auto &[name, label, value] : worldSettings) {
+    descriptors.push_back({label, TfToken(std::string("cycles:world:") + name), value});
+  }
+  /* Depth of field of the viewport camera from the application, in scene units. */
+  descriptors.push_back({
+      "Aperture Size Override",
+      HdCyclesRenderSettingsTokens->dofApertureSize,
+      VtValue(-1.0f),
+  });
+  descriptors.push_back({
+      "Focus Distance Override",
+      HdCyclesRenderSettingsTokens->dofFocusDistance,
+      VtValue(0.0f),
   });
 
   for (const auto &[prefix, node] : GetSettingNodes(scene)) {
@@ -760,6 +797,23 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     if (_renderParam->GetFramesPerSecond() != fps) {
       _renderParam->RequestResync(false, true);
     }
+  }
+  else if (TfStringStartsWith(key.GetString(), "cycles:world:")) {
+    UpdateWorld();
+    ++_settingsVersion;
+  }
+  else if (key == HdCyclesRenderSettingsTokens->dofApertureSize ||
+           key == HdCyclesRenderSettingsTokens->dofFocusDistance)
+  {
+    const auto get = [this](const TfToken &name, const float defaultValue) {
+      const auto it = _settingsMap.find(name);
+      return it != _settingsMap.end() ?
+                 VtValue::Cast<float>(it->second).GetWithDefault(defaultValue) :
+                 defaultValue;
+    };
+    _renderParam->SetDofOverride(get(HdCyclesRenderSettingsTokens->dofApertureSize, -1.0f),
+                                 get(HdCyclesRenderSettingsTokens->dofFocusDistance, 0.0f));
+    ++_settingsVersion;
   }
   else if (key == HdCyclesRenderSettingsTokens->disableMotionBlur) {
     _renderParam->SetMotionBlurDisabled(VtValue::Cast<bool>(value).GetWithDefault(false));
@@ -905,6 +959,80 @@ void HdCyclesDelegate::UpdateDenoiser()
   integrator->set_denoiser_upscale_factor(1.0f);
   /* DLSS accumulates 1 sample renders, which scrambling makes too different. */
   integrator->set_scrambling_distance(1.0f);
+}
+
+void HdCyclesDelegate::UpdateWorld()
+{
+  const auto get = [this](const char *name) {
+    const auto it = _settingsMap.find(TfToken(std::string("cycles:world:") + name));
+    return it != _settingsMap.end() ? it->second : VtValue();
+  };
+  const auto getFloat = [&](const char *name, const float defaultValue) {
+    return VtValue::Cast<float>(get(name)).GetWithDefault(defaultValue);
+  };
+  const auto getBool = [&](const char *name, const bool defaultValue) {
+    return VtValue::Cast<bool>(get(name)).GetWithDefault(defaultValue);
+  };
+
+  std::string type = GetStringSetting(get("type"), "default");
+  const std::string texture = GetStringSetting(get("texture"), "");
+  if (type == "texture" && texture.empty()) {
+    type = "color";
+  }
+
+  const SceneLock lock(_renderParam.get());
+  if (type != "color" && type != "sky" && type != "texture") {
+    _renderParam->SetWorldGraph(nullptr);
+    return;
+  }
+
+  unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+  BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
+  bgNode->set_strength(getFloat("strength", 1.0f));
+  graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
+
+  if (type == "color") {
+    const GfVec3f color = VtValue::Cast<GfVec3f>(get("color")).GetWithDefault(GfVec3f(0.05f));
+    bgNode->set_color(make_float3(color[0], color[1], color[2]));
+  }
+  else {
+    /* Cycles' sky and environment maps have Z up. Y-up scenes (Maya's default) turn (x, y, z)
+     * into (z, x, y), like dome lights, so that a texture looks the same on both. */
+    const bool zUp = getBool("z_up", false);
+    const float rotation = float(GfDegreesToRadians(getFloat("rotation", 0.0f)));
+    Transform tfm = transform_rotate(rotation, zUp ? make_float3(0, 0, 1) : make_float3(0, 1, 0));
+    if (!zUp) {
+      tfm = tfm * make_transform(0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0);
+    }
+    TextureCoordinateNode *coordNode = graph->create_node<TextureCoordinateNode>();
+    coordNode->set_ob_tfm(tfm);
+    coordNode->set_use_transform(true);
+
+    ShaderNode *textureNode;
+    if (type == "sky") {
+      SkyTextureNode *skyNode = graph->create_node<SkyTextureNode>();
+      skyNode->set_sky_type(NODE_SKY_MULTIPLE_SCATTERING);
+      skyNode->set_sun_disc(getBool("sun_disc", true));
+      skyNode->set_sun_size(float(GfDegreesToRadians(getFloat("sun_size", 0.545f))));
+      skyNode->set_sun_intensity(getFloat("sun_intensity", 1.0f));
+      skyNode->set_sun_elevation(float(GfDegreesToRadians(getFloat("sun_elevation", 15.0f))));
+      skyNode->set_sun_rotation(float(GfDegreesToRadians(getFloat("sun_rotation", 0.0f))));
+      skyNode->set_altitude(getFloat("altitude", 100.0f));
+      skyNode->set_air_density(getFloat("air", 1.0f));
+      skyNode->set_aerosol_density(getFloat("aerosol", 1.0f));
+      skyNode->set_ozone_density(getFloat("ozone", 1.0f));
+      textureNode = skyNode;
+    }
+    else {
+      EnvironmentTextureNode *envNode = graph->create_node<EnvironmentTextureNode>();
+      envNode->set_filename(ustring(texture));
+      textureNode = envNode;
+    }
+    graph->connect(coordNode->output("Object"), textureNode->input("Vector"));
+    graph->connect(textureNode->output("Color"), bgNode->input("Color"));
+  }
+
+  _renderParam->SetWorldGraph(std::move(graph));
 }
 
 VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const

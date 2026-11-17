@@ -263,7 +263,8 @@ void HdCyclesSession::UpdateScene()
   Scene *const scene = session->scene.get();
 
   // Update background depending on presence of a background light
-  if (scene->light_manager->need_update()) {
+  if (scene->light_manager->need_update() || _worldDirty) {
+    _worldDirty = false;
     Light *background_light = nullptr;
     bool have_lights = false;
     for (Object *object : scene->objects) {
@@ -282,11 +283,14 @@ void HdCyclesSession::UpdateScene()
 
     if (!background_light) {
       scene->background->set_shader(scene->default_background);
-      scene->background->set_transparent(_transparentBackground.value_or(true));
+      scene->background->set_transparent(_transparentBackground.value_or(!_customWorld));
 
       /* Set background color depending to non-zero value if there are no
        * lights in the scene, to match behavior of other renderers. */
       for (ShaderNode *node : scene->default_background->graph->nodes) {
+        if (_customWorld) {
+          break;
+        }
         if (node->is_a(BackgroundNode::get_node_type())) {
           BackgroundNode *bgNode = static_cast<BackgroundNode *>(node);
           bgNode->set_color((have_lights) ? zero_float3() : make_float3(0.5f));
@@ -412,6 +416,21 @@ void HdCyclesSession::UpdateLightLinking()
       object->tag_update(scene);
     }
   }
+}
+
+void HdCyclesSession::SetWorldGraph(unique_ptr<ShaderGraph> graph)
+{
+  Scene *const scene = session->scene.get();
+  _customWorld = graph != nullptr;
+  if (!graph) {
+    graph = make_unique<ShaderGraph>();
+    BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
+    bgNode->set_color(one_float3());
+    graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
+  }
+  scene->default_background->set_graph(std::move(graph));
+  scene->default_background->tag_update(scene);
+  _worldDirty = true;
 }
 
 void HdCyclesSession::SetTransparentBackground(const std::optional<bool> transparent)

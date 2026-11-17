@@ -255,9 +255,17 @@ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
   cam->set_viewplane_bottom(viewplane.GetMin()[1]);
   cam->set_viewplane_top(viewplane.GetMax()[1]);
 
-  if (data.GetFStop() != 0.0f) {
+  const HdCyclesSession *session = static_cast<HdCyclesSession *>(renderParam);
+  if (session->GetDofApertureSize() >= 0.0f) {
+    cam->set_focaldistance(session->GetDofFocusDistance() * metersPerUnit);
+    cam->set_aperturesize(session->GetDofApertureSize() * metersPerUnit);
+  }
+  else if (data.GetFStop() != 0.0f) {
     cam->set_focaldistance(data.GetFocusDistance() * metersPerUnit);
     cam->set_aperturesize(focalLength / (2.0f * data.GetFStop()));
+  }
+  else {
+    cam->set_aperturesize(0.0f);
   }
 
   cam->set_matrix(convert_camera_transform(data.GetTransform(), metersPerUnit));
