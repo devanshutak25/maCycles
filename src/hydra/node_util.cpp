@@ -210,6 +210,17 @@ template<> array<packed_float3> convertToCyclesArray<packed_float3, GfVec3f>(con
     }
     return cyclesArray;
   }
+  /* Flat float arrays: MaterialX 1.38 has no color3 or vector3 arrays (lookup tables). */
+  if (value.IsHolding<VtFloatArray>()) {
+    const auto &valueData = value.UncheckedGet<VtFloatArray>();
+    array<packed_float3> cyclesArray;
+    cyclesArray.reserve(valueData.size() / 3);
+    for (size_t i = 0; i + 2 < valueData.size(); i += 3) {
+      cyclesArray.push_back_reserved(
+          make_float3(valueData[i], valueData[i + 1], valueData[i + 2]));
+    }
+    return cyclesArray;
+  }
 
   if (value.CanCast<VtVec3fArray>()) {
     return convertToCyclesArray<packed_float3, GfVec3f>(VtValue::Cast<VtVec3fArray>(value));

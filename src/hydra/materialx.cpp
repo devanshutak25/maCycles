@@ -3,12 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/materialx.h"
+#include "hydra/node_util.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 #include "util/colorspace.h"
+#include "util/string.h"
 
+#include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/tf/stringUtils.h>
+#include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
 #include <pxr/imaging/hd/materialConnectionSchema.h>
 #include <pxr/imaging/hd/materialNodeSchema.h>
@@ -17,6 +22,7 @@
 #include <MaterialXCore/Document.h>
 #include <MaterialXFormat/XmlIo.h>
 
+#include <algorithm>
 #include <cctype>
 #include <deque>
 #include <map>
@@ -168,6 +174,7 @@ class Translator {
   std::map<std::tuple<const Scope *, const mx::Element *, std::string>, Val> _evaluated;
   std::map<ShaderOutput *, ShaderNode *> _separated;
   std::set<std::string> _warned;
+  std::map<std::pair<const Scope *, const mx::Element *>, ShaderNode *> _cyclesNodes;
 
   void Warn(const std::string &message)
   {
@@ -630,6 +637,143 @@ class Translator {
     return v;
   }
 
+  /* Value of a MaterialX input as a USD value for SetNodeValue, empty for none. Arrays are float
+   * arrays (lookup tables, MaterialX 1.38 has no color3 arrays), strings are tokens (enums). */
+  static VtValue ToVtValue(const mx::ValuePtr &value)
+  {
+    if (!value) {
+      return VtValue();
+    }
+    if (value->isA<float>()) {
+      return VtValue(value->asA<float>());
+    }
+    if (value->isA<int>()) {
+      return VtValue(value->asA<int>());
+    }
+    if (value->isA<bool>()) {
+      return VtValue(value->asA<bool>());
+    }
+    if (value->isA<mx::Color3>()) {
+      const mx::Color3 &c = value->asA<mx::Color3>();
+      return VtValue(GfVec3f(c[0], c[1], c[2]));
+    }
+    if (value->isA<mx::Vector3>()) {
+      const mx::Vector3 &v = value->asA<mx::Vector3>();
+      return VtValue(GfVec3f(v[0], v[1], v[2]));
+    }
+    if (value->isA<mx::Vector2>()) {
+      const mx::Vector2 &v = value->asA<mx::Vector2>();
+      return VtValue(GfVec2f(v[0], v[1]));
+    }
+    if (value->isA<std::string>()) {
+      return VtValue(TfToken(value->asA<std::string>()));
+    }
+    if (value->isA<mx::FloatVec>()) {
+      const mx::FloatVec &v = value->asA<mx::FloatVec>();
+      return VtValue(VtFloatArray(v.begin(), v.end()));
+    }
+    return VtValue();
+  }
+
+  static Kind KindOfSocket(const SocketType::Type type)
+  {
+    switch (type) {
+      case SocketType::FLOAT:
+      case SocketType::INT:
+      case SocketType::BOOLEAN:
+        return Kind::Float;
+      case SocketType::CLOSURE:
+        return Kind::Closure;
+      case SocketType::COLOR:
+      case SocketType::VECTOR:
+      case SocketType::POINT:
+      case SocketType::NORMAL:
+        return Kind::Vec3;
+      default:
+        return Kind::None;
+    }
+  }
+
+  /* A native Cycles node: connected inputs link the translated values, the others are set like
+   * in native Cycles networks. One Cycles node per MaterialX node, for all of its outputs. */
+  Val CyclesNode(const mx::NodePtr &node,
+                 const std::string &type,
+                 const std::string &output,
+                 const Scope *scope)
+  {
+    const NodeType *nodeType = NodeType::find(ustring(type));
+    if (!nodeType) {
+      Warn("unknown Cycles node " + type);
+      return Val();
+    }
+    /* MaterialX names have no dots (tex_mapping_scale is tex_mapping.scale). */
+    const auto norm = [](std::string name) {
+      std::replace(name.begin(), name.end(), '.', '_');
+      return NormalizeName(name);
+    };
+    ShaderNode *&cyclesNode = _cyclesNodes[{scope, node.get()}];
+    if (!cyclesNode) {
+      cyclesNode = _graph->create_node(nodeType);
+      for (const mx::InputPtr &in : node->getInputs()) {
+        const SocketType *socket = nullptr;
+        for (const SocketType &candidate : nodeType->inputs) {
+          if (norm(candidate.name.string()) == norm(in->getName())) {
+            socket = &candidate;
+            break;
+          }
+        }
+        if (!socket) {
+          Warn("no input " + in->getName() + " on Cycles node " + type);
+          continue;
+        }
+        if (in->hasNodeName() || in->hasNodeGraphString() || in->hasInterfaceName()) {
+          for (ShaderInput *shaderInput : cyclesNode->inputs) {
+            if (shaderInput->socket_type.name == socket->name) {
+              Link(Cast(Input(node, in->getName(), scope), KindOfSocket(socket->type)),
+                   shaderInput);
+              break;
+            }
+          }
+          continue;
+        }
+        const VtValue value = ToVtValue(in->getValue());
+        /* An empty color space is automatic detection, as in native networks. */
+        if (value.IsEmpty() || (socket->name == "colorspace" && value.IsHolding<TfToken>() &&
+                                value.UncheckedGet<TfToken>().IsEmpty()))
+        {
+          continue;
+        }
+        SetNodeValue(cyclesNode, *socket, value);
+      }
+    }
+
+    /* The terminal is evaluated as "out": the first closure output then. Outputs with the name
+     * of an input are <name>_out in the node definitions. */
+    std::string name = output;
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, "_out") == 0) {
+      name.resize(name.size() - 4);
+    }
+    ShaderOutput *out = nullptr;
+    for (ShaderOutput *candidate : cyclesNode->outputs) {
+      if (norm(candidate->socket_type.name.string()) == norm(name)) {
+        out = candidate;
+        break;
+      }
+    }
+    if (!out) {
+      for (ShaderOutput *candidate : cyclesNode->outputs) {
+        if (candidate->type() == SocketType::CLOSURE) {
+          out = candidate;
+          break;
+        }
+      }
+    }
+    if (!out && !cyclesNode->outputs.empty()) {
+      out = cyclesNode->outputs[0];
+    }
+    return out ? Of(out, KindOfSocket(out->type())) : Val();
+  }
+
   /* Value of a node input: its connection or value, or the default of the node definition. */
   Val Input(const mx::NodePtr &node, const std::string &name, const Scope *scope)
   {
@@ -719,6 +863,12 @@ class Translator {
     const Kind kind = KindOf(outType);
 
     const auto input = [&](const char *name) { return Input(node, name, scope); };
+
+    /* Native Cycles nodes (cycles_<node> node definitions, like the Maya plug-in's) in networks
+     * with MaterialX nodes. */
+    if (TfStringStartsWith(category, "cycles_")) {
+      return CyclesNode(node, category.substr(strlen("cycles_")), output, scope);
+    }
 
     /* Surface shaders map to the Principled BSDF, even when MaterialX defines them as node
      * graphs of its own BSDFs: Cycles has no layering of BSDFs. */
@@ -1624,7 +1774,9 @@ class Translator {
 /* The node of the document that the terminal connects to. */
 mx::NodePtr FindTerminalNode(const mx::DocumentPtr &doc, const std::string &name)
 {
-  if (mx::NodePtr node = doc->getNode(name)) {
+  /* HdMtlx names the material node after the material, which can be the name of the shader. */
+  mx::NodePtr node = doc->getNode(name);
+  if (node && node->getType() != mx::MATERIAL_TYPE_STRING) {
     return node;
   }
   for (const mx::NodePtr &material : doc->getMaterialNodes()) {
@@ -1647,14 +1799,11 @@ const TfTokenVector &MaterialXRenderContexts()
 
 bool IsMaterialXNetwork(const HdMaterialNetworkSchema &network)
 {
+  /* Any MaterialX node: native Cycles nodes (cycles_<node>) mixed with MaterialX nodes are
+   * translated with them. */
   HdMaterialNodeContainerSchema nodes = network.GetNodes();
-  HdMaterialConnectionContainerSchema terminals = network.GetTerminals();
-  for (const TfToken &terminalName : terminals.GetNames()) {
-    HdMaterialConnectionSchema terminal = terminals.Get(terminalName);
-    if (!terminal.GetUpstreamNodePath()) {
-      continue;
-    }
-    HdMaterialNodeSchema node = nodes.Get(terminal.GetUpstreamNodePath()->GetTypedValue(0.0f));
+  for (const TfToken &name : nodes.GetNames()) {
+    HdMaterialNodeSchema node = nodes.Get(name);
     if (node && node.GetNodeIdentifier() &&
         TfStringStartsWith(node.GetNodeIdentifier()->GetTypedValue(0.0f).GetString(), "ND_"))
     {
@@ -1734,6 +1883,12 @@ unique_ptr<ShaderGraph> BuildMaterialXShaderGraph(const SdfPath &materialId,
     Translator translator(graph.get(), doc, materialId);
     const Val result = translator.Eval(node, "out");
     if (result.out) {
+      /* A volume shader as the surface (Cycles volume nodes on a surface terminal). */
+      if (std::string(graphInput) == "Surface" &&
+          string_iequals(result.out->name().string(), "volume"))
+      {
+        graphInput = "Volume";
+      }
       graph->connect(result.out, graph->output()->input(graphInput));
       anyLinked = true;
     }

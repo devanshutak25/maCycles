@@ -785,6 +785,10 @@ static ShaderOutput *FindOutput(ShaderNode *node, const std::string &name)
       }
     }
   }
+  /* MaterialX node definitions name outputs that have the name of an input <name>_out. */
+  if (name.size() > 4 && name.compare(name.size() - 4, 4, "_out") == 0) {
+    return FindOutput(node, name.substr(0, name.size() - 4));
+  }
   return nullptr;
 }
 
@@ -1204,8 +1208,9 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
       const bool isNativeNode = nodeTypeId.starts_with("cycles_") ||
                                 nodeTypeId.starts_with("cycles:");
       if (isNativeNode) {
-        /* Native Cycles note embedded in USDShade. */
-        cyclesType = nodeTypeId.substr(strlen("cycles_"));
+        /* Native Cycles note embedded in USDShade. MaterialX node definitions of one node for
+         * several output types add a suffix, like cycles_principled_bsdf__BSDF. */
+        cyclesType = nodeTypeId.substr(strlen("cycles_"), nodeTypeId.find("__") - strlen("cycles_"));
         nodeDesc.mapping = sUsdToCyles->findCycles(cyclesType);
       }
       else {
@@ -1369,6 +1374,18 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
      * name that is known to exist. */
     if (!upstreamOutputName.IsEmpty() && nodeIt->second.mapping == nullptr) {
       outputName = upstreamOutputName.GetText();
+      /* MaterialX documents (UsdMtlx) name the output of the terminal node after the terminal
+       * ("surface"): use the first output of the terminal's type then. */
+      if (!FindOutput(node, outputName)) {
+        const SocketType::Type type = inputName == string("Displacement") ? SocketType::VECTOR :
+                                                                             SocketType::CLOSURE;
+        for (const ShaderOutput *out : node->outputs) {
+          if (out->type() == type) {
+            outputName = out->name().c_str();
+            break;
+          }
+        }
+      }
     }
 
     /* Houdini's material builder authors every Cycles shader as surface terminal, also volume
