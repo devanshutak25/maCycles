@@ -6,12 +6,14 @@
 
 #include "hydra/config.h"
 
+#include <pxr/imaging/hd/dataSourceLocator.h>
 #include <pxr/imaging/hd/filteringSceneIndex.h>
 #include <pxr/usd/sdf/path.h>
 
 #include <atomic>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -31,7 +33,10 @@ TF_DECLARE_WEAK_AND_REF_PTRS(HdCyclesResyncSceneIndex);
  * nothing else does for Cycles.
  *
  * Nothing forwards an edit of a light filter to the lights that use it ("light:filters"): this
- * dirties their light, which HdCyclesLight::Sync reads the filters with. */
+ * dirties their light, which HdCyclesLight::Sync reads the filters with.
+ *
+ * Hosts without a way to author light inputs or primvars on their prims (mayaHydra) set them with
+ * HdCyclesSetPrimOverrides(): GetPrim() overlays them, and a change dirties the prims it reaches. */
 class HdCyclesResyncSceneIndex final : public HdSingleInputFilteringSceneIndexBase {
  public:
   static HdCyclesResyncSceneIndexRefPtr New(const HdSceneIndexBaseRefPtr &inputSceneIndex);
@@ -40,6 +45,17 @@ class HdCyclesResyncSceneIndex final : public HdSingleInputFilteringSceneIndexBa
   SdfPathVector GetChildPrimPaths(const SdfPath &primPath) const override;
 
   void Resync(const HdSceneIndexObserver::DirtiedPrimEntries &entries);
+
+  /* A changed prim override: its Maya DAG path (MayaHydraDagPath) and the primvars it changes. */
+  struct MayaPathResync {
+    SdfPath dagPath;
+    HdDataSourceLocatorSet primvars;
+  };
+  /* Dirties the prims at and below these DAG paths in every Cycles scene index: the light of
+   * lights, the given primvars of other prims. */
+  static void ResyncMayaPaths(const std::vector<MayaPathResync> &dagPaths);
+
+  ~HdCyclesResyncSceneIndex() override;
 
   /* Frame rate of velocities, 0 to use the one of the scene globals. */
   void SetTimeCodesPerSecond(double timeCodesPerSecond);
@@ -67,5 +83,9 @@ class HdCyclesResyncSceneIndex final : public HdSingleInputFilteringSceneIndexBa
   std::unordered_map<SdfPath, SdfPathVector, SdfPath::Hash> _filterLights;
   bool _filterLightsValid = true;
 };
+
+/* The Maya DAG path ("|" as "/") of a mayaHydra prim, "/<delegate>/rprims|sprims/<DAG path>" and
+ * for rprims "/<render item>" after it, without the first two elements. Empty for other prims. */
+SdfPath MayaHydraDagPath(const SdfPath &primPath);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
