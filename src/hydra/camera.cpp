@@ -337,7 +337,7 @@ bool ReadKarmaLens(HdSceneDelegate *sceneDelegate,
   }
   const HdPathDataSourceHandle pathDs = binding.GetPath();
   const SdfPath path = pathDs ? pathDs->GetTypedValue(0.0f) : SdfPath();
-  const HdMaterialSchema material = HdMaterialSchema::GetFromParent(
+  HdMaterialSchema material = HdMaterialSchema::GetFromParent(
       path.IsPrimPath() ? GetPrim(sceneDelegate, path).dataSource : nullptr);
   if (const HdContainerDataSourceHandle networks = material.GetContainer()) {
     for (const TfToken &context : networks->GetNames()) {

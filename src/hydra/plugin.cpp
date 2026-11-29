@@ -24,7 +24,11 @@
 #  include <pxr/imaging/hdGp/generativeProceduralResolvingSceneIndex.h>
 #  include <pxr/imaging/hdsi/lightLinkingSceneIndex.h>
 #  include <pxr/imaging/hdsi/nurbsApproximatingSceneIndex.h>
-#  include <pxr/imaging/hdsi/renderPassPruneSceneIndex.h>
+/* USD 25.08 and later (MayaUSD's USD 25.05 has none). */
+#  if __has_include(<pxr/imaging/hdsi/renderPassPruneSceneIndex.h>)
+#    include <pxr/imaging/hdsi/renderPassPruneSceneIndex.h>
+#    define HD_CYCLES_RENDER_PASS_PRUNE
+#  endif
 #  include <pxr/imaging/hdsi/tetMeshConversionSceneIndex.h>
 #endif
 
@@ -130,8 +134,12 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
       [](const std::string & /*renderInstanceId*/,
          const HdSceneIndexBaseRefPtr &inputScene,
          const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
+#  ifdef HD_CYCLES_RENDER_PASS_PRUNE
         return HD_CYCLES_NS::HdCyclesRenderPassSceneIndex::New(
             HdsiRenderPassPruneSceneIndex::New(inputScene));
+#  else
+        return HD_CYCLES_NS::HdCyclesRenderPassSceneIndex::New(inputScene);
+#  endif
       },
       nullptr,
       0,
@@ -156,7 +164,9 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
   const VtArray<TfToken> geometryTypes = {HdPrimTypeTokens->mesh,
                                           HdPrimTypeTokens->basisCurves,
                                           HdPrimTypeTokens->points,
+#if PXR_VERSION >= 2511
                                           HdPrimTypeTokens->particleField,
+#endif
                                           HdPrimTypeTokens->volume};
   HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
       "Cycles",
@@ -182,8 +192,15 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
       "Cycles",
       [](const std::string & /*renderInstanceId*/,
          const HdSceneIndexBaseRefPtr &inputScene,
-         const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
+         const HdContainerDataSourceHandle &inputArgs) -> HdSceneIndexBaseRefPtr {
+#if PXR_VERSION >= 2511
+        (void)inputArgs;
         return HdGpGenerativeProceduralResolvingSceneIndex::New(inputScene);
+#else
+        /* Its constructor is not exported before USD 25.11: through hdGp's own plugin. */
+        return HdSceneIndexPluginRegistry::GetInstance().AppendSceneIndex(
+            TfToken("HdGpSceneIndexPlugin"), inputScene, inputArgs);
+#endif
       },
       nullptr,
       /* Registered after the implicit surfaces at the start of the same phase: first in the

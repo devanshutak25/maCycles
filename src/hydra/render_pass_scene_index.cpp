@@ -34,7 +34,11 @@ enum : uint8_t {
 
 bool IsGeometry(const TfToken &primType)
 {
+#if PXR_VERSION >= 2511
   return HdPrimTypeIsGprim(primType) || primType == HdPrimTypeTokens->particleField;
+#else
+  return HdPrimTypeIsGprim(primType);
+#endif
 }
 
 HdDataSourceBaseHandle ConstantBoolPrimvar(const bool value)

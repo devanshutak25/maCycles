@@ -190,9 +190,11 @@ mx::NodeDefPtr NodeDef(const mx::NodePtr &node)
   mx::NodeDefPtr nodeDef = node->getNodeDef();
   /* A node definition string resolves in the node's document only, which has copies of the
    * definitions of its categories, not of other ones (as set by version upgrades). */
+#if MATERIALX_MAJOR_VERSION > 1 || MATERIALX_MINOR_VERSION >= 39
   if (!nodeDef && node->hasNodeDefString() && node->getDocument()->hasDataLibrary()) {
     nodeDef = node->getDocument()->getDataLibrary()->getNodeDef(node->getNodeDefString());
   }
+#endif
   return nodeDef ? nodeDef : node->getNodeDef(mx::EMPTY_STRING, true);
 }
 
@@ -4938,6 +4940,8 @@ const mx::DocumentPtr &Libraries()
   return libraries;
 }
 
+/* Data libraries (MaterialX 1.39): MaterialX 1.38 documents get copies of the whole libraries. */
+#if MATERIALX_MAJOR_VERSION > 1 || MATERIALX_MINOR_VERSION >= 39
 /* The libraries without node definitions and implementations, except the material ones. */
 const mx::DocumentPtr &LibraryBase()
 {
@@ -4983,6 +4987,7 @@ mx::DocumentPtr NetworkLibrary(HdMaterialNetworkInterface &networkInterface,
   }
   return lib;
 }
+#endif
 
 /* The node of the document that the terminal connects to. */
 mx::NodePtr FindTerminalNode(const mx::DocumentPtr &doc, const std::string &name)
@@ -5172,7 +5177,11 @@ mx::NodePtr CreateDocument(HdDataSourceMaterialNetworkInterface &networkInterfac
         &networkInterface,
         terminalNode,
         networkInterface.GetNodeInputConnectionNames(terminalNode),
+#if MATERIALX_MAJOR_VERSION > 1 || MATERIALX_MINOR_VERSION >= 39
         NetworkLibrary(networkInterface, libraries));
+#else
+        libraries);
+#endif
   }
   catch (const mx::Exception &e) {
     TF_WARN("Could not create a MaterialX document for %s: %s", materialId.GetText(), e.what());
@@ -5181,7 +5190,9 @@ mx::NodePtr CreateDocument(HdDataSourceMaterialNetworkInterface &networkInterfac
   if (!doc) {
     return nullptr;
   }
+#if MATERIALX_MAJOR_VERSION > 1 || MATERIALX_MINOR_VERSION >= 39
   doc->setDataLibrary(libraries);
+#endif
   if (debug) {
     mx::XmlWriteOptions options;
     options.writeXIncludeEnable = false;

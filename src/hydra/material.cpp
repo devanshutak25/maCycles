@@ -1765,7 +1765,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
 
   if (dirtyResource || dirtyParams) {
     /* Prefer cycles network if it exists, then MaterialX, otherwise use universal network. */
-    const auto getNetwork = [](const HdMaterialSchema &matSchema) {
+    const auto getNetwork = [](HdMaterialSchema matSchema) {
       HdMaterialNetworkSchema network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles);
 #ifdef WITH_HYDRA_MATERIALX
       for (const TfToken &context : MaterialXRenderContexts()) {
