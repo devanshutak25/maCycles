@@ -3457,6 +3457,11 @@ class Translator {
                                   "linear");
     Link(input("texcoord"), In(image, "Vector"));
     const Val color = ImageColor(image);
+#ifdef WITH_HYDRA_MAYA
+    /* The file's values, as MaterialX defines image and Maya reads its file textures: straight
+     * alpha files keep straight colors. Karma (above) premultiplies them. */
+    SetEnum(image, "alpha_type", "channel_packed");
+#endif
     switch (kind) {
       case Kind::Float:
         return Component(color, 0);
