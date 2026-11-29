@@ -185,7 +185,7 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
 
     /* A mesh light has no kernel multipliers: only 0 (ray visibility) or 1. */
     for (const TfToken &name : {HdLightTokens->diffuse, HdLightTokens->specular}) {
-      const float value = GetTypedValue<float>(lightDs, name, 1.0f);
+      const float value = HdCyclesLightMultiplier(lightDs, name);
       if (value != 0.0f && value != 1.0f) {
         MaterialWarning("Light " + GetId().GetString() +
                             ": diffuse and specular multipliers other than 0 or 1 are not "

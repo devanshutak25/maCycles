@@ -414,13 +414,28 @@ void ApplyPrimvars(AttributeSet &attributes,
   std::memcpy(attr->data_for_write(), data, size);
 }
 
+float HdCyclesLightMultiplier(const HdContainerDataSourceHandle &light, const TfToken &name)
+{
+#ifdef WITH_HYDRA_MAYA
+  /* mayaHydra's lights (Maya's and those of USD stages) have diffuse and specular 0, which it
+   * does not map from Maya: as both 0 they turned off the light's diffuse and glossy rays, which
+   * rendered every surface black. Read both 0 as unauthored. */
+  if (GetTypedValue<float>(light, HdLightTokens->diffuse, 1.0f) == 0.0f &&
+      GetTypedValue<float>(light, HdLightTokens->specular, 1.0f) == 0.0f)
+  {
+    return 1.0f;
+  }
+#endif
+  return GetTypedValue<float>(light, name, 1.0f);
+}
+
 unsigned int LightMultiplierVisibility(const HdContainerDataSourceHandle &light)
 {
   unsigned int visibility = PATH_RAY_VISIBILITY_ALL;
-  if (GetTypedValue<float>(light, HdLightTokens->diffuse, 1.0f) == 0.0f) {
+  if (HdCyclesLightMultiplier(light, HdLightTokens->diffuse) == 0.0f) {
     visibility &= ~PATH_RAY_VISIBILITY_DIFFUSE;
   }
-  if (GetTypedValue<float>(light, HdLightTokens->specular, 1.0f) == 0.0f) {
+  if (HdCyclesLightMultiplier(light, HdLightTokens->specular) == 0.0f) {
     visibility &= ~PATH_RAY_VISIBILITY_GLOSSY;
   }
   return visibility;

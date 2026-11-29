@@ -173,6 +173,10 @@ void ApplyPrimvars(CCL_NS::AttributeSet &attributes,
                    CCL_NS::AttributeStandard std,
                    bool dropExtraValues = false);
 
+/* A light's diffuse or specular multiplier, 1 when not authored. */
+float HdCyclesLightMultiplier(const PXR_NS::HdContainerDataSourceHandle &light,
+                              const PXR_NS::TfToken &name);
+
 /* Ray visibility of a light from USD's diffuse and specular multipliers: a multiplier of 0 turns
  * off the diffuse or glossy rays. Used by cylinder lights (emissive meshes, no multipliers);
  * Cycles lights also scale by other values (HdCyclesLight::Sync). */

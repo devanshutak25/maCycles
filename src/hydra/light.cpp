@@ -708,8 +708,8 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
      * mixed material converges to its own factor. Only when both are 0 the light turns off its
      * diffuse and glossy rays instead (exact without a scaled lobe left, no kernel feature). The
      * world has no multipliers: 0 turns off its rays, other values are 1. */
-    float diffuse = max(GetTypedValue<float>(lightDs, HdLightTokens->diffuse, 1.0f), 0.0f);
-    float specular = max(GetTypedValue<float>(lightDs, HdLightTokens->specular, 1.0f), 0.0f);
+    float diffuse = max(HdCyclesLightMultiplier(lightDs, HdLightTokens->diffuse), 0.0f);
+    float specular = max(HdCyclesLightMultiplier(lightDs, HdLightTokens->specular), 0.0f);
     for (const HdCyclesLightFilter &filter : _filters) {
       diffuse *= max(FilterFloat(filter, _tokens->diffuse), 0.0f);
       specular *= max(FilterFloat(filter, _tokens->specular), 0.0f);

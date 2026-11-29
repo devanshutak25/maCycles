@@ -23,13 +23,31 @@ namespace {
 /* Cycles writes the distance along the camera axis (1e10 for background), which is the viewport's
  * "linear" depth style (UsdRenderers.json), Karma's: Houdini projects it with its own (also
  * reverse-Z) projection for the composite, tumble pivot and picking. Background is 0 there. */
-void convert_depth(float *depth, const size_t num_pixels)
+void convert_depth(float *depth, const size_t num_pixels, const GfMatrix4d &projection)
 {
+#ifdef WITH_HYDRA_MAYA
+  /* mayaHydra composites with window depth (0..1, like an OpenGL depth buffer): linear depth
+   * drew Maya's grid and wireframes over the render. */
+  for (size_t i = 0; i < num_pixels; ++i) {
+    if (depth[i] >= 1e9f) {
+      depth[i] = 1.0f;
+      continue;
+    }
+    // Point on the view axis at that distance (camera looks down -Z)
+    const double z = -depth[i];
+    const double clip_z = z * projection[2][2] + projection[3][2];
+    const double clip_w = z * projection[2][3] + projection[3][3];
+    const double ndc_z = clip_w != 0.0 ? clip_z / clip_w : 1.0;
+    depth[i] = float(std::clamp(ndc_z * 0.5 + 0.5, 0.0, 1.0));
+  }
+#else
+  (void)projection;
   for (size_t i = 0; i < num_pixels; ++i) {
     if (depth[i] >= 1e9f) {
       depth[i] = 0.0f;
     }
   }
+#endif
 }
 
 // Karma's sample count render var
@@ -126,7 +144,7 @@ void HdCyclesOutputDriver::convert_units(const HdRenderPassAovBinding &aovBindin
                                          const size_t channels) const
 {
   if (aovBinding.aovName == HdAovTokens->depth && channels == 1 && _renderParam->IsViewport()) {
-    convert_depth(data, num_pixels);
+    convert_depth(data, num_pixels, _renderParam->GetProjectionMatrix());
   }
   else if ((HdCyclesSession::GetAovSourceName(aovBinding) == kKarmaPrimId ||
             HdCyclesSession::GetAovSourceName(aovBinding) == kKarmaObjectId) &&

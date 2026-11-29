@@ -98,6 +98,11 @@ if(TARGET hdMtlx)
   list(APPEND SRC_HD_CYCLES_HEADERS materialx.h)
 endif()
 
+# Workarounds for what mayaHydra gives the render delegate (see HdCyclesLightMultiplier).
+if(WITH_CYCLES_HYDRA_MAYA_MODULE)
+  add_definitions(-DWITH_HYDRA_MAYA)
+endif()
+
 # Volumes from SOPs in a Houdini LOP stage and Houdini image formats (.rat), read through
 # Houdini's libraries.
 if(HOUDINI_FOUND)
