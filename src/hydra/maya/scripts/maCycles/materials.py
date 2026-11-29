@@ -1412,6 +1412,45 @@ def _luminance(doc, node, attr):
     return doc.luminance(value) if value is not None else None
 
 
+def _vector(doc, values, base):
+    """color3 of three floats or refs."""
+    if not any(isinstance(v, Ref) for v in values):
+        return tuple(values)
+    return doc.node('combine3', 'color3', [('in%d' % (i + 1), 'float', v)
+                                           for i, v in enumerate(values)], base)
+
+
+def _color_correct(doc, node, attr):
+    """lookdevKit's colorCorrect: hue shift (degrees), saturation and value gains, color gain,
+    offset and gamma, clamp."""
+    if attr != 'outColor' or not _has_inputs(node):
+        return None
+    # shortcut: un/premultiplying by the alpha is not translated.
+    color = doc.input(node, 'inColor', 'color3')
+    hue, sat, val = (doc.input(node, a, 'float') for a in ('hueShift', 'satGain', 'valGain'))
+    if not (_is(hue, 0.0) and _is(sat, 1.0) and _is(val, 1.0)):
+        hsv = doc.unary('rgbtohsv', 'color3', color, node + '_hsv')
+        hsv = doc.op('multiply', 'color3', hsv, _vector(doc, (1.0, sat, val), node + '_sv'),
+                     node + '_gains')
+        turns = hue / 360.0 if not isinstance(hue, Ref) else doc.op(
+            'multiply', 'float', hue, 1.0 / 360.0, node + '_turns')
+        hsv = doc.op('add', 'color3', hsv, _vector(doc, (turns, 0.0, 0.0), node + '_h'),
+                     node + '_shift')
+        color = doc.unary('hsvtorgb', 'color3', hsv, node + '_rgb')
+    color = _gain_offset(doc, color, doc.input(node, 'colGain', 'color3'),
+                         doc.input(node, 'colOffset', 'color3'), 'color3', node)
+    gamma = doc.input(node, 'colGamma', 'color3')
+    if not _is(gamma, 1.0):
+        exponent = doc.op('divide', 'color3', (1.0, 1.0, 1.0), gamma, node + '_exponent') \
+            if isinstance(gamma, Ref) else tuple(1.0 / g if g else 0.0 for g in gamma)
+        color = doc.op('power', 'color3', color, exponent, node + '_gamma')
+    if cmds.getAttr(node + '.colClamp'):
+        color = doc.node('clamp', 'color3', [
+            ('in', 'color3', color), ('low', 'color3', doc.input(node, 'colClampMin', 'color3')),
+            ('high', 'color3', doc.input(node, 'colClampMax', 'color3'))], node + '_clamp')
+    return _const(doc, color, 'color3', node)
+
+
 def _rgb_to_hsv(doc, node, attr):
     if attr != 'outHsv' or not _has_inputs(node):
         return None
@@ -1622,6 +1661,7 @@ TEXTURES = {
     'aiDivide': _math('divide', ('input1', 'input2'), 'outColor', 'color3'),
     'aiRange': _ai_range,
     'aiFacingRatio': _ai_facing_ratio,
+    'colorCorrect': _color_correct,
     'floatMath': _math(FLOAT_MATH, ('floatA', 'floatB'), 'outFloat', 'float'),
     'colorMath': _math(COLOR_MATH, ('colorA', 'colorB'), 'outColor', 'color3'),
 }
