@@ -252,6 +252,7 @@ function Invoke-Install {
         'PXR_PLUGINPATH_NAME+:=hydra'
         'PATH+:=.'
         'PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx'
+        'MAYA_RENDER_DESC_PATH+:=renderDesc'
     )
     Say "Maya module: $modFile"
 

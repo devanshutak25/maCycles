@@ -33,8 +33,9 @@ from . import GLOBALS, OVERRIDE, ensure_globals, get_setting, set_setting
 NAME = 'cycles'
 SAMPLES = 'maCyclesFinalSamples'
 DENOISE = 'maCyclesFinalDenoise'
-# Draws of one frame before giving up: the first draw of a scene can need a second one (resync).
-MAX_DRAWS = 4
+VIEWPORT = 'houdini:viewport'
+# Draws of one frame before giving up (render_frame).
+MAX_DRAWS = 6
 
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float)
 
@@ -67,8 +68,9 @@ def _camera_dof(camera):
 
 @contextmanager
 def final_settings(camera):
-    """Final samples, denoising and the render camera's depth of field for the delegate, the
-    viewport settings again afterwards. Not in the undo queue."""
+    """Final samples, denoising and the render camera's depth of field for the delegate, and its
+    final-frame path (houdini:viewport off: tiles, denoising at the end, final adaptive sampling
+    and denoiser settings), the viewport settings again afterwards. Not in the undo queue."""
     if not ensure_globals():
         raise RuntimeError('Cycles: mayaHydra is not loaded')
     ensure_final_globals()
@@ -79,6 +81,9 @@ def final_settings(camera):
         'cycles:camera:aperture_size': aperture,
         'cycles:camera:focal_distance': focus,
     }
+    from . import attr_name
+    if cmds.attributeQuery(attr_name(VIEWPORT), node=GLOBALS, exists=True):
+        values[VIEWPORT] = False
     undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
     cmds.undoInfo(stateWithoutFlush=False)
     old = {key: get_setting(key) for key in values}
@@ -125,33 +130,39 @@ def render_frame(camera, width, height, report, **flags):
 
     report(sample, samples, fraction) is called about every 0.1 s while Cycles renders and
     returns True to cancel (Cancelled is raised). flags go to ogsRender (layer, noRenderView).
+
+    mayaHydra applies some changes one draw late (a new camera, a new frame): a draw that
+    rendered is followed by another one, until a draw finds the render done and unchanged. The
+    first draw does not wait, so that the late changes come before the render that waits.
     """
-    cancelled = []
+    state = {'cancelled': False, 'rendered': False}
 
     def callback(sample, samples, fraction):
+        state['rendered'] = True
         try:
             if report(sample, samples, fraction):
-                cancelled.append(True)
+                state['cancelled'] = True
         except Exception as e:  # Exceptions cannot cross the delegate.
             om.MGlobal.displayWarning('Cycles: %s' % e)
-            cancelled.append(True)
-        return 1 if cancelled else 0
+            state['cancelled'] = True
+        return 1 if state['cancelled'] else 0
 
     # Keep the ctypes function alive while the delegate holds it.
     callback = _CALLBACK(callback)
     cmds.ogsRender(edit=True, activeRenderOverride=OVERRIDE)
     path = None
     try:
-        for _ in range(MAX_DRAWS):
+        for draw in range(MAX_DRAWS):
             # mayaHydra loads hdCycles.dll at its first draw: set the callback before each one.
             dll = _delegate()
             if dll:
-                dll.HdCyclesSetRenderCallback(callback)
+                dll.HdCyclesSetRenderCallback(callback if draw else _CALLBACK(0))
+            state['rendered'] = False
             path = cmds.ogsRender(camera=camera, width=width, height=height, currentFrame=True,
                                   **flags)
-            if cancelled:
+            if state['cancelled']:
                 raise Cancelled()
-            if dll and progress()[0] == 1:
+            if draw and dll and not state['rendered'] and progress()[0] == 1:
                 return path
         om.MGlobal.displayWarning('Cycles: the render of %s did not finish' % camera)
         return path
@@ -407,12 +418,27 @@ def render_sequence(*_):
         for frame in frames():
             cmds.currentTime(frame)
             for camera in cameras:
-                path = _gui_render(camera, width, height, 'Cycles frame %g' % frame)
+                path = _keep(_gui_render(camera, width, height, 'Cycles frame %g' % frame))
                 om.MGlobal.displayInfo('Cycles: frame %g %s: %s' % (frame, camera, path))
     except Cancelled:
         om.MGlobal.displayWarning('Cycles: render cancelled')
     finally:
         cmds.currentTime(current)
+
+
+def _keep(path):
+    """ogsRender in the GUI writes to the images/tmp folder, which Maya empties: copy the image
+    to the images folder, where batch renders write it."""
+    import shutil
+    images = cmds.workspace(expandName=cmds.workspace(fileRuleEntry='images') or 'images')
+    tmp = images.rstrip('/') + '/tmp/'
+    path = path.replace('\\', '/') if path else path
+    if not path or not path.startswith(tmp):
+        return path
+    target = images.rstrip('/') + '/' + path[len(tmp):]
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    shutil.copyfile(path, target)
+    return target
 
 
 # The Maya renderer
@@ -436,13 +462,48 @@ global proc maCyclesRenderSequence()
 }
 global proc maCyclesCreateGlobalsTab()
 {
-    python("import maCycles.settings; maCycles.settings.create_tab()");
+    python("import maCycles.render; maCycles.render.create_tab()");
 }
 global proc maCyclesUpdateGlobalsTab() {}
 '''
 
 
+def final_controls():
+    """The Final Render settings, in the current layout."""
+    ensure_final_globals()
+    cmds.frameLayout(label='Final Render', collapsable=True, marginWidth=6, marginHeight=4)
+    cmds.attrControlGrp(attribute='%s.%s' % (GLOBALS, SAMPLES), label='Samples')
+    cmds.attrControlGrp(attribute='%s.%s' % (GLOBALS, DENOISE), label='Denoise')
+    cmds.text(label='Render View, Render Sequence and batch renders (Render -r cycles). The other '
+                    'settings apply to them too.', align='left', wordWrap=True)
+    cmds.setParent('..')
+
+
+def create_tab():
+    """The Cycles tab of Maya's Render Settings window: the final render settings and the Cycles
+    render settings window."""
+    from . import settings
+    cmds.columnLayout('maCyclesGlobalsTab', adjustableColumn=True)
+    final_controls()
+    cmds.button(label='Cycles Render Settings...', command=settings.show)
+    cmds.setParent('..')
+
+
+def _add_menu_items():
+    from .settings import MENU
+    if cmds.about(batch=True) or not cmds.menu(MENU, exists=True):
+        return
+    cmds.setParent(MENU, menu=True)
+    cmds.menuItem(divider=True)
+    cmds.menuItem(label='Render Current Frame', command=lambda *_: render_view(),
+                  annotation='Final render of the current frame into the Render View')
+    cmds.menuItem(label='Render Sequence', command=render_sequence,
+                  annotation='Final render of the frame range of the render settings to image '
+                             'files')
+
+
 def register():
+    _add_menu_items()
     mel.eval(MEL)
     if cmds.renderer(NAME, exists=True):
         cmds.renderer(NAME, unregisterRenderer=True)
