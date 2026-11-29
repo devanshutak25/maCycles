@@ -5,6 +5,7 @@
 
 #include "hydra/session.h"
 #include "hydra/bake.h"
+#include "hydra/final_aovs.h"
 #include "hydra/light.h"
 #include "hydra/material.h"
 #include "hydra/render_buffer.h"
@@ -1407,10 +1408,14 @@ bool HdCyclesSession::AovDenoiseChanged() const
           Film::use_lightgroup_denoise(integrator) != _syncedLightgroupDenoise);
 }
 
-bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBindings)
+bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraAovBindings)
 {
   const auto lock = LockAovBindings();
   Scene *const scene = session->scene.get();
+  /* Passes for the bindings and the host's final AOVs, which have no render buffer. */
+  syncedFinalAovs = finalAovs;
+  const HdRenderPassAovBindingVector aovBindings = AddFinalAovBindings(
+      hydraAovBindings, scene, finalAovs);
   const bool neededUV = scene->need_global_attribute(ATTR_STD_UV);
 
   // Delete all existing passes
@@ -1420,7 +1425,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
   // Update passes with requested AOV bindings
   {
     const std::lock_guard<std::mutex> readLock(_aovBindingsReadMutex);
-    _aovBindings = aovBindings;
+    _aovBindings = hydraAovBindings;
   }
   _passNames.clear();
 
@@ -1682,6 +1687,8 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
   if (scene->need_global_attribute(ATTR_STD_UV) && !neededUV) {
     RequestResync(false, true);
   }
+
+  FinishFinalAovs(this, scene, finalAovs, _passNames);
 
   const bool primvarAovsChanged = primvarAovs != _primvarAovs;
   _primvarAovs = std::move(primvarAovs);

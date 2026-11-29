@@ -564,7 +564,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   // Returns true when the primvar AOVs changed: materials then need to be rebuilt, and geometry
   // to export the primvars.
-  bool SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
+  bool SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &hydraAovBindings);
+  /* The final AOVs (final_aovs.h) to sync the bindings with next, and the ones they were synced
+   * with, versions of the host's list (0: none). Set and read with the scene locked. */
+  unsigned int finalAovs = 0;
+  unsigned int syncedFinalAovs = 0;
   // Whether the denoising the AOV bindings were last synced with changed (the pass modes depend
   // on it). Called with the scene locked, like SyncAovBindings.
   bool AovDenoiseChanged() const;

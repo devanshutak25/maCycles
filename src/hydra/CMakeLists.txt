@@ -27,6 +27,7 @@ set(SRC_HD_CYCLES_HEADERS
   curves.h
   field.h
   file_reader.h
+  final_aovs.h
   geometry.h
   geometry.inl
   implicit_mesh.h
@@ -60,6 +61,7 @@ set(SRC_HD_CYCLES
   camera.cpp
   field.cpp
   file_reader.cpp
+  final_aovs.cpp
   geometry.cpp
   implicit_mesh.cpp
   instancer.cpp

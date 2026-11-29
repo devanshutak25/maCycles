@@ -242,21 +242,28 @@ def batch_render(option=None):
         raise RuntimeError('Cycles: no renderable camera')
     width, height = resolution()
     flags = {'layer': layer} if layer else {}
-    for frame in frames():
-        cmds.currentTime(frame)
-        for camera in cameras:
-            start = time.time()
-            last = [start]
+    from . import aovs
+    with aovs.final_aovs() as write_aovs:
+        for frame in frames():
+            cmds.currentTime(frame)
+            for camera in cameras:
+                start = time.time()
+                last = [start]
 
-            def report(sample, samples, fraction):
-                if time.time() - last[0] > 5.0:
-                    last[0] = time.time()
-                    _log('Cycles: frame %g %s: sample %d/%d' % (frame, camera, sample, samples))
-                return False
+                def report(sample, samples, fraction):
+                    if time.time() - last[0] > 5.0:
+                        last[0] = time.time()
+                        _log('Cycles: frame %g %s: sample %d/%d' % (frame, camera, sample,
+                                                                    samples))
+                    return False
 
-            with final_settings(camera, batch=True), motion.blur(camera, width, height, flags):
-                path = render_frame(camera, width, height, report, **flags)
-            _log('Cycles: frame %g %s: %s (%.1f s)' % (frame, camera, path, time.time() - start))
+                with final_settings(camera, batch=True), \
+                        motion.blur(camera, width, height, flags):
+                    path = render_frame(camera, width, height, report, **flags)
+                _log('Cycles: frame %g %s: %s (%.1f s)' % (frame, camera, path,
+                                                          time.time() - start))
+                for aov_path in write_aovs(camera, frame):
+                    _log('Cycles: frame %g %s: AOVs %s' % (frame, camera, aov_path))
 
 
 def _log(text):
@@ -421,12 +428,17 @@ def render_sequence(*_):
     width, height = resolution()
     current = cmds.currentTime(query=True)
     mel.eval('RenderViewWindow')
+    from . import aovs
     try:
-        for frame in frames():
-            cmds.currentTime(frame)
-            for camera in cameras:
-                path = _keep(_gui_render(camera, width, height, 'Cycles frame %g' % frame))
-                om.MGlobal.displayInfo('Cycles: frame %g %s: %s' % (frame, camera, path))
+        with aovs.final_aovs() as write_aovs:
+            for frame in frames():
+                cmds.currentTime(frame)
+                for camera in cameras:
+                    path = _keep(_gui_render(camera, width, height, 'Cycles frame %g' % frame))
+                    om.MGlobal.displayInfo('Cycles: frame %g %s: %s' % (frame, camera, path))
+                    for aov_path in write_aovs(camera, frame):
+                        om.MGlobal.displayInfo('Cycles: frame %g %s: AOVs %s'
+                                               % (frame, camera, aov_path))
     except Cancelled:
         om.MGlobal.displayWarning('Cycles: render cancelled')
     finally:
@@ -485,6 +497,8 @@ def final_controls():
                     'settings apply to them too.', align='left', wordWrap=True)
     cmds.setParent('..')
     motion.controls()
+    from . import aovs
+    aovs.controls()
 
 
 def create_tab():
