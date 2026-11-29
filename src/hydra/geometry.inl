@@ -8,6 +8,7 @@
 #include "hydra/material.h"
 #include "hydra/session.h"
 #include "hydra/node_util.h"
+#include "hydra/resync_scene_index.h"
 #include "hydra/util.h"
 #include "scene/geometry.h"
 #include "scene/integrator.h"
@@ -925,7 +926,13 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index)
 
   instance->set_color(index > 0 ? _instances[0]->get_color() : make_float3(0.8f, 0.8f, 0.8f));
   instance->set_alpha(index > 0 ? _instances[0]->get_alpha() : 1.0f);
-  instance->set_random_id(hash_uint2(hash_string(_geom->name.c_str()), index));
+  /* A mayaHydra rprim is a render item of a Maya shape, renumbered when the shading changes: the
+   * random number (Object Info) follows the shape. */
+  const SdfPath dagPath = MayaHydraDagPath(Base::GetId());
+  instance->set_random_id(
+      hash_uint2(hash_string(dagPath.IsEmpty() ? _geom->name.c_str() :
+                                                 dagPath.GetParentPath().GetText()),
+                 index));
   // Pass Index of the object, like in Blender (UpdateObjectSettings)
   if (index > 0) {
     instance->set_pass_id(_instances[0]->get_pass_id());
