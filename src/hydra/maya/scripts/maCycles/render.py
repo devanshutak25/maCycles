@@ -13,8 +13,11 @@ ogsRender draws once, while Cycles renders in its own thread: hdCycles.dll expor
 for hosts like this one, called with ctypes. HdCyclesSetRenderCallback makes a draw render to
 completion, calling back with the progress (which can cancel), and HdCyclesRenderProgress tells
 whether the frame is done or needs another draw (a resync after the first sync of a scene).
-Final renders use the final sample count and denoising of the Cycles render settings, and the
-depth of field of the render camera.
+In the GUI a draw returns every second or so (a slice), so ogsRender shows the image while Cycles
+renders; HdCyclesStopRender stops Cycles when the render is cancelled (Esc). Batch renders write
+the color AOV themselves (HdCyclesRenderPixels), since mayabatch's OpenGL context composites
+nothing. Final renders use the final sample count and denoising of the Cycles render settings, and
+the depth of field of the render camera.
 """
 
 import ctypes
@@ -38,6 +41,10 @@ VIEWPORT = 'houdini:viewport'
 RENDER_MODE = 'renderMode'
 # Draws of one frame before giving up (render_frame).
 MAX_DRAWS = 6
+# Progressive GUI renders: the first image after this many seconds, then slices of a tenth of the
+# time rendered so far (an ogsRender costs about 0.1 s), at most MAX_SLICE.
+MIN_SLICE = 0.5
+MAX_SLICE = 5.0
 
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float)
 
@@ -115,7 +122,19 @@ def _delegate():
     if not hasattr(dll, 'HdCyclesSetRenderCallback'):
         raise RuntimeError('Cycles: this hdCycles.dll cannot render final frames, update maCycles')
     dll.HdCyclesSetRenderCallback.argtypes = [_CALLBACK]
+    if hasattr(dll, 'HdCyclesRenderPixels'):
+        dll.HdCyclesRenderPixels.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                                             ctypes.POINTER(ctypes.c_int)]
+        dll.HdCyclesWriteImage.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int,
+                                           ctypes.c_int]
     return dll
+
+
+def stop():
+    """Stop the Cycles render: it pauses where it is, the next draw (e.g. a viewport's) renders
+    again. False with a delegate that cannot."""
+    dll = _delegate()
+    return bool(dll and hasattr(dll, 'HdCyclesStopRender') and dll.HdCyclesStopRender())
 
 
 def progress():
@@ -130,17 +149,22 @@ def progress():
     return (state, sample.value, samples.value, fraction.value)
 
 
-def render_frame(camera, width, height, report, **flags):
+def render_frame(camera, width, height, report, progressive=None, **flags):
     """Render the current frame with ogsRender until Cycles is done, return the image path.
 
     report(sample, samples, fraction) is called about every 0.1 s while Cycles renders and
-    returns True to cancel (Cancelled is raised). flags go to ogsRender (layer, noRenderView).
+    returns True to cancel: Cycles stops and Cancelled is raised. flags go to ogsRender (layer,
+    noRenderView).
+
+    progressive(path): draws also return while Cycles renders (slices); ogsRender writes and shows
+    the image so far, then this is called and the next draw waits again.
 
     mayaHydra applies some changes one draw late (a new camera, a new frame): a draw that
     rendered is followed by another one, until a draw finds the render done and unchanged. The
     first draw does not wait, so that the late changes come before the render that waits.
     """
-    state = {'cancelled': False, 'rendered': False}
+    state = {'cancelled': False, 'rendered': False, 'sliced': False, 'until': 0.0}
+    start = time.time()
 
     def callback(sample, samples, fraction):
         state['rendered'] = True
@@ -150,25 +174,38 @@ def render_frame(camera, width, height, report, **flags):
         except Exception as e:  # Exceptions cannot cross the delegate.
             om.MGlobal.displayWarning('Cycles: %s' % e)
             state['cancelled'] = True
-        return 1 if state['cancelled'] else 0
+        if state['cancelled']:
+            return 1
+        if progressive and time.time() > state['until']:
+            state['sliced'] = True  # Stop waiting, Cycles renders on.
+            return 1
+        return 0
 
     # Keep the ctypes function alive while the delegate holds it.
     callback = _CALLBACK(callback)
     cmds.ogsRender(edit=True, activeRenderOverride=OVERRIDE)
     path = None
     try:
-        for draw in range(MAX_DRAWS):
+        draw = 0
+        while draw < MAX_DRAWS:
             # mayaHydra loads hdCycles.dll at its first draw: set the callback before each one.
             dll = _delegate()
             if dll:
                 dll.HdCyclesSetRenderCallback(callback if draw else _CALLBACK(0))
-            state['rendered'] = False
+            state['rendered'] = state['sliced'] = False
+            state['until'] = time.time() + min(MAX_SLICE,
+                                               max(MIN_SLICE, 0.1 * (time.time() - start)))
             path = cmds.ogsRender(camera=camera, width=width, height=height, currentFrame=True,
                                   **flags)
             if state['cancelled']:
+                stop()
                 raise Cancelled()
+            if state['sliced']:
+                progressive(path)
+                continue  # The same render goes on: not another draw.
             if draw and dll and not state['rendered'] and progress()[0] == 1:
                 return path
+            draw += 1
         om.MGlobal.displayWarning('Cycles: the render of %s did not finish' % camera)
         return path
     finally:
@@ -229,11 +266,12 @@ def batch_render(option=None):
         option = mel.eval('global string $maCyclesBatchOption; $tmp = $maCyclesBatchOption')
     match = re.search(r'-layer\s+(\S+)', option or '')
     layer = match.group(1) if match else None
-    if os.path.basename(sys.executable).lower().startswith('mayabatch'):
-        _render_in_mayapy(layer)
-        return
     # The delegate renders into CPU buffers: its display driver cannot draw offscreen.
     os.environ['HDCYCLES_DISPLAY_DRIVER'] = '0'
+    # Render -device sets it with MEL putenv, which Python's environment does not see.
+    device = mel.eval('getenv "CYCLES_DEVICE"')
+    if device:
+        os.environ['CYCLES_DEVICE'] = device
     _prepare_scene()
     cameras = renderable_cameras()
     if not cameras:
@@ -254,6 +292,7 @@ def batch_render(option=None):
 
             with final_settings(camera, batch=True):
                 path = render_frame(camera, width, height, report, **flags)
+                write_image(path)
             _log('Cycles: frame %g %s: %s (%.1f s)' % (frame, camera, path, time.time() - start))
 
 
@@ -268,46 +307,77 @@ def release():
     cmds.file(new=True, force=True)
 
 
-def _render_in_mayapy(layer):
-    """Render -r cycles runs mayabatch, whose offscreen OpenGL context gives mayaHydra empty
-    images (also with Storm; mayapy's works): render a copy of the scene, as the Render flags
-    left it, with mayapy (main() below) and pass its log on."""
-    import shutil
-    import subprocess
-    import tempfile
-    folder = tempfile.mkdtemp(prefix='maCycles')
-    scene = os.path.join(folder, 'scene.mb').replace('\\', '/')
-    name = cmds.file(query=True, sceneName=True)
-    cmds.file(rename=scene)
-    try:
-        cmds.file(save=True, type='mayaBinary', force=True)
-    finally:
-        cmds.file(rename=name)
-    images = cmds.workspace(expandName=cmds.workspace(fileRuleEntry='images') or 'images')
-    command = [os.path.join(os.environ['MAYA_LOCATION'], 'bin', 'mayapy.exe'), '-m',
-               'maCycles.render', scene, '-proj', cmds.workspace(query=True, rootDirectory=True),
-               '-rd', images]
-    if layer:
-        command += ['-layer', layer]
-    env = dict(os.environ)
-    # Render -device sets it with MEL putenv, which os.environ does not see.
-    device = mel.eval('getenv "CYCLES_DEVICE"')
-    if device:
-        env['CYCLES_DEVICE'] = device
-    env['PYTHONPATH'] = os.pathsep.join([os.path.dirname(os.path.dirname(__file__)),
-                                         env.get('PYTHONPATH', '')])
-    _log('Cycles: rendering in mayapy: %s' % ' '.join(command))
-    try:
-        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True, errors='replace')
-        for line in process.stdout:
-            # Maya's start up and mayaHydra's warnings are in this log already.
-            if line.startswith(('Cycles:', 'Error', 'Traceback', '  ')):
-                _log(line.rstrip())
-        if process.wait() != 0:
-            raise RuntimeError('Cycles: mayapy render failed (exit %d)' % process.returncode)
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
+def _pixels():
+    """Cycles' color AOV as a numpy array (height, width, RGBA), rows bottom-up, linear."""
+    import numpy
+    dll = _delegate()
+    if not dll or not hasattr(dll, 'HdCyclesRenderPixels'):
+        raise RuntimeError('Cycles: this hdCycles.dll cannot write batch images, update maCycles')
+    width, height = ctypes.c_int(), ctypes.c_int()
+    dll.HdCyclesRenderPixels(None, ctypes.byref(width), ctypes.byref(height))
+    pixels = numpy.zeros((height.value, width.value, 4), numpy.float32)
+    if not pixels.size or not dll.HdCyclesRenderPixels(
+            pixels.ctypes.data, ctypes.byref(width), ctypes.byref(height)):
+        raise RuntimeError('Cycles: no image to write')
+    return pixels
+
+
+def _ocio_config():
+    path = cmds.colorManagementPrefs(query=True, configFilePath=True)
+    if not path or not cmds.colorManagementPrefs(query=True, cmConfigFileEnabled=True):
+        path = '<MAYA_RESOURCES>/OCIO-configs/Maya2022-default/config.ocio'
+    resources = os.path.join(os.environ['MAYA_LOCATION'], 'resources')
+    return os.path.expandvars(path.replace('<MAYA_RESOURCES>', resources))
+
+
+def _output_transform(pixels):
+    """Maya's color management of rendered images, in place: the output transform of the
+    renderer (Color Management: Apply Output Transform to Renderer) from the rendering space,
+    else the rendering space values as they are."""
+    if not cmds.colorManagementPrefs(query=True, cmEnabled=True) or not cmds.colorManagementPrefs(
+            query=True, outputTransformEnabled=True, outputTarget='renderer'):
+        return
+    import PyOpenColorIO as ocio
+    config = ocio.Config.CreateFromFile(_ocio_config())
+    source = cmds.colorManagementPrefs(query=True, renderingSpaceName=True)
+    if cmds.colorManagementPrefs(query=True, outputUseViewTransform=True,
+                                 outputTarget='renderer'):
+        target = cmds.colorManagementPrefs(query=True, viewTransformName=True)
+    else:
+        target = cmds.colorManagementPrefs(query=True, outputTransformName=True,
+                                           outputTarget='renderer')
+    # Maya names OCIO v2 views "<view> (<display>)"; legacy configs have output color spaces.
+    match = re.match(r'(.+) \((.+)\)$', target)
+    if config.getColorSpace(target) or not match:
+        processor = config.getProcessor(source, target)
+    else:
+        processor = config.getProcessor(source, match.group(2), match.group(1),
+                                        ocio.TRANSFORM_DIR_FORWARD)
+    processor.getDefaultCPUProcessor().applyRGBA(pixels)
+
+
+def write_image(path):
+    """Write the Cycles render over ogsRender's image, in its file format: floats for OpenEXR,
+    else 8 bits per channel after Maya's output transform. mayabatch's OpenGL context (core
+    profile) composites nothing into ogsRender's images; mayapy's does, but the same code writes
+    them, so that both write the same."""
+    import numpy
+    pixels = _pixels()
+    height, width = pixels.shape[:2]
+    _output_transform(pixels)
+    ext = os.path.splitext(path)[1].lower().lstrip('.')
+    if ext == 'exr':
+        # MImage fails on float EXR: the delegate's OpenImageIO writes them.
+        dll = _delegate()
+        if not dll.HdCyclesWriteImage(path.encode(), pixels.ctypes.data, width, height):
+            raise RuntimeError('Cycles: cannot write %s' % path)
+        return
+    data = (numpy.clip(pixels, 0.0, 1.0) * 255.0 + 0.5).astype(numpy.uint8)
+    image = om.MImage()
+    image.create(width, height, 4, om.MImage.kByte)
+    image.setRGBA(True)
+    ctypes.memmove(image.pixels(), data.ctypes.data, data.nbytes)
+    image.writeToFile(path, {'jpeg': 'jpg', 'tiff': 'tif'}.get(ext, ext))
 
 
 def main(argv=None):
@@ -362,6 +432,10 @@ if __name__ == '__main__':
 
 # GUI: Render View
 
+RENDER_VIEW = 'renderView'
+# Called with the image path at each progressive update of a GUI render (tests).
+UPDATE_HOOKS = []
+
 @contextmanager
 def _progress_bar(status):
     bar = mel.eval('$tmp = $gMainProgressBar')
@@ -373,15 +447,35 @@ def _progress_bar(status):
         cmds.progressBar(bar, edit=True, endProgress=True)
 
 
+def _caption(text):
+    if cmds.renderWindowEditor(RENDER_VIEW, exists=True):
+        cmds.renderWindowEditor(RENDER_VIEW, edit=True, pcaption=text)
+
+
 def _gui_render(camera, width, height, status):
+    """A final render into the Render View, which shows the image while Cycles renders."""
+    start = time.time()
+    caption = [status]
     with _progress_bar(status) as bar:
         def report(sample, samples, fraction):
-            cmds.progressBar(bar, edit=True, progress=int(fraction * 1000),
-                             status='%s: sample %d/%d' % (status, sample, samples))
+            caption[0] = '%s: sample %d/%d, %.0f s' % (status, sample, samples,
+                                                       time.time() - start)
+            cmds.progressBar(bar, edit=True, progress=int(fraction * 1000), status=caption[0])
             return cmds.progressBar(bar, query=True, isCancelled=True)
 
-        with final_settings(camera):
-            return render_frame(camera, width, height, report)
+        def progressive(path):
+            _caption(caption[0] + '  (Esc stops)')
+            for hook in UPDATE_HOOKS:
+                hook(path)
+
+        try:
+            with final_settings(camera):
+                path = render_frame(camera, width, height, report, progressive)
+        except Cancelled:
+            _caption(caption[0] + '  (stopped)')
+            raise
+        _caption('%s: %.1f s' % (status, time.time() - start))
+        return path
 
 
 def current_camera():
