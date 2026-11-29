@@ -117,6 +117,10 @@ class HdCyclesCamera final : public PXR_NS::HdCamera {
   static bool ApplyCyclesSettings(const CyclesSettings &settings,
                                   CCL_NS::Camera *cam,
                                   CCL_NS::Scene *scene);
+  /* The settings with the "cycles:camera:<setting>" render settings (HdCyclesSession) that
+   * differ from the defaults. */
+  static CyclesSettings OverrideCameraSettings(
+      CyclesSettings settings, const std::map<std::string, PXR_NS::VtValue> &overrides);
 
   CyclesSettings _settings;
   float _exposureScale = 1.0f;

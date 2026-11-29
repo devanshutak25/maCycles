@@ -831,13 +831,60 @@ void HdCyclesCamera::Finalize(HdRenderParam *renderParam)
   HdCamera::Finalize(renderParam);
 }
 
+/* The "cycles:camera:<setting>" render settings over the camera's own settings. A value equal to
+ * the default is no override: hosts that apply descriptor defaults (mayaHydra) send them all. */
+HdCyclesCamera::CyclesSettings HdCyclesCamera::OverrideCameraSettings(
+    CyclesSettings settings, const std::map<std::string, VtValue> &overrides)
+{
+  const CyclesSettings defaults;
+  const auto apply = [&](const char *name, auto &field, const auto &fallback) {
+    const auto it = overrides.find(name);
+    if (it == overrides.end()) {
+      return;
+    }
+    using T = std::decay_t<decltype(field)>;
+    T value = fallback;
+    if constexpr (std::is_same_v<T, std::string>) {
+      value = it->second.IsHolding<TfToken>() ? it->second.UncheckedGet<TfToken>().GetString() :
+                                                VtValue::Cast<std::string>(it->second)
+                                                    .GetWithDefault(fallback);
+    }
+    else {
+      value = VtValue::Cast<T>(it->second).GetWithDefault(fallback);
+    }
+    if (value != fallback) {
+      field = value;
+    }
+  };
+  apply("panorama_type", settings.panoramaType, defaults.panoramaType);
+  apply("fisheye_fov", settings.fisheyeFov, defaults.fisheyeFov);
+  apply("fisheye_lens", settings.fisheyeLens, defaults.fisheyeLens);
+  apply("latitude_min", settings.latitudeMin, defaults.latitudeMin);
+  apply("latitude_max", settings.latitudeMax, defaults.latitudeMax);
+  apply("longitude_min", settings.longitudeMin, defaults.longitudeMin);
+  apply("longitude_max", settings.longitudeMax, defaults.longitudeMax);
+  apply("blades", settings.blades, defaults.blades);
+  apply("blades_rotation", settings.bladesRotation, defaults.bladesRotation);
+  apply("aperture_ratio", settings.apertureRatio, defaults.apertureRatio);
+  apply("rolling_shutter_type", settings.rollingShutterType, defaults.rollingShutterType);
+  apply("rolling_shutter_duration",
+        settings.rollingShutterDuration,
+        defaults.rollingShutterDuration);
+  settings.blades = std::max(0, settings.blades);
+  return settings;
+}
+
 void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
                                          Camera *cam,
                                          CameraUtilConformWindowPolicy windowPolicy,
                                          float aspectRatio) const
 {
   Scene *const scene = static_cast<HdCyclesSession *>(renderParam)->session->scene.get();
-  const bool panorama = ApplyCyclesSettings(_settings, cam, scene);
+  const bool panorama = ApplyCyclesSettings(
+      OverrideCameraSettings(_settings,
+                             static_cast<HdCyclesSession *>(renderParam)->GetCameraOverrides()),
+      cam,
+      scene);
   ApplyCameraSettings(
       renderParam, _data, windowPolicy, cam, aspectRatio, panorama, &_lensSamples);
 
@@ -1032,8 +1079,12 @@ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
   data.SetFromViewAndProjectionMatrix(worldToViewMatrix, projectionMatrix);
 
   Scene *const scene = static_cast<HdCyclesSession *>(renderParam)->session->scene.get();
-  ApplyCyclesSettings(CyclesSettings(), cam, scene);
-  ApplyCameraSettings(renderParam, data, CameraUtilFit, cam, aspectRatio);
+  const bool panorama = ApplyCyclesSettings(
+      OverrideCameraSettings(CyclesSettings(),
+                             static_cast<HdCyclesSession *>(renderParam)->GetCameraOverrides()),
+      cam,
+      scene);
+  ApplyCameraSettings(renderParam, data, CameraUtilFit, cam, aspectRatio, panorama);
 
   // No camera prim: no motion blur, not the transforms and shutter of the camera rendered before
   if (!SetInteractiveCameraMotion(scene, cam)) {

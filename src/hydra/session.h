@@ -141,6 +141,26 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return _dofFocusDistance;
   }
 
+  // Cycles camera settings from "cycles:camera:<setting>" render settings, which replace those of
+  // the rendered camera (its "primvars:cycles:camera:<setting>"), for hosts whose cameras carry
+  // none (mayaHydra's). An empty value removes one.
+  void SetCameraOverride(const std::string &setting, const PXR_NS::VtValue &value)
+  {
+    const std::lock_guard<std::mutex> lock(_cameraOverridesMutex);
+    if (value.IsEmpty()) {
+      _cameraOverrides.erase(setting);
+    }
+    else {
+      _cameraOverrides[setting] = value;
+    }
+  }
+
+  std::map<std::string, PXR_NS::VtValue> GetCameraOverrides() const
+  {
+    const std::lock_guard<std::mutex> lock(_cameraOverridesMutex);
+    return _cameraOverrides;
+  }
+
   // Projection of the camera being rendered, for the near clip offset of Karma's ray:hitdist
   PXR_NS::GfMatrix4d GetProjectionMatrix() const
   {
@@ -757,6 +777,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   float _dofApertureSize = -1.0f;
   float _dofFocusDistance = 0.0f;
+  mutable std::mutex _cameraOverridesMutex;
+  std::map<std::string, PXR_NS::VtValue> _cameraOverrides;
   bool _customWorld = false;
   bool _worldDirty = false;
   std::pair<float, float> GetShutter() const

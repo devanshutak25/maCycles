@@ -1616,6 +1616,29 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       HdCyclesRenderSettingsTokens->dofFocusDistance,
       VtValue(0.0f),
   });
+  /* Cycles settings of the rendered camera (primvars:cycles:camera:<setting>), with their
+   * defaults (HdCyclesCamera::CyclesSettings). Angles in degrees. */
+  const std::tuple<const char *, const char *, VtValue> cameraSettings[] = {
+      {"panorama_type",
+       "Panorama Type (none, equirectangular, equiangular_cubemap_face, mirrorball, "
+       "fisheye_equidistant, fisheye_equisolid, fisheye_lens_polynomial, "
+       "panorama_central_cylindrical)",
+       VtValue(std::string("none"))},
+      {"fisheye_fov", "Fisheye Field of View", VtValue(180.0f)},
+      {"fisheye_lens", "Fisheye Lens (mm)", VtValue(10.5f)},
+      {"latitude_min", "Latitude Min", VtValue(-90.0f)},
+      {"latitude_max", "Latitude Max", VtValue(90.0f)},
+      {"longitude_min", "Longitude Min", VtValue(-180.0f)},
+      {"longitude_max", "Longitude Max", VtValue(180.0f)},
+      {"blades", "Aperture Blades", VtValue(0)},
+      {"blades_rotation", "Aperture Rotation", VtValue(0.0f)},
+      {"aperture_ratio", "Aperture Ratio", VtValue(1.0f)},
+      {"rolling_shutter_type", "Rolling Shutter (none, top)", VtValue(std::string("none"))},
+      {"rolling_shutter_duration", "Rolling Shutter Duration", VtValue(0.1f)},
+  };
+  for (const auto &[name, label, value] : cameraSettings) {
+    descriptors.push_back({label, TfToken(std::string("cycles:camera:") + name), value});
+  }
 
   /* The settings the delegate reads itself, with the values it uses when they are not set: hosts
    * that apply descriptor defaults (mayaHydra sends every one) render as without them. Menus are
@@ -1696,6 +1719,10 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       {"Instantaneous Shutter", t.instantaneousShutter, VtValue(false)},
       {"Motion Steps", t.motionSteps, VtValue(1)},
       {"Disable Depth of Field", t.disableDepthOfField, VtValue(false)},
+      /* Shutter of the render camera in frames (0 and 0: no motion blur), for cameras without one
+       * in Hydra (mayaHydra's). */
+      {"Shutter Open", t.shutterOpen, VtValue(0.0f)},
+      {"Shutter Close", t.shutterClose, VtValue(0.0f)},
       // Override and farm
       {"Material Override (clay or a material path)",
        t.materialOverride,
@@ -1917,6 +1944,11 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     };
     _renderParam->SetDofOverride(get(HdCyclesRenderSettingsTokens->dofApertureSize, -1.0f),
                                  get(HdCyclesRenderSettingsTokens->dofFocusDistance, 0.0f));
+    ++_settingsVersion;
+  }
+  else if (TfStringStartsWith(key.GetString(), "cycles:camera:")) {
+    /* Applied to the rendered camera by the render pass (HdCyclesCamera::ApplyCameraSettings). */
+    _renderParam->SetCameraOverride(key.GetString().substr(strlen("cycles:camera:")), value);
     ++_settingsVersion;
   }
   else if (key == HdCyclesRenderSettingsTokens->disableMotionBlur ||
