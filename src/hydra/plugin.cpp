@@ -6,6 +6,7 @@
 #include "hydra/plugin.h"
 #include "hydra/implicit_mesh.h"
 #include "hydra/mesh_light.h"
+#include "hydra/motion_capture_scene_index.h"
 #include "hydra/render_delegate.h"
 #include "hydra/render_pass_scene_index.h"
 #include "hydra/resync_scene_index.h"
@@ -106,6 +107,20 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
   HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
       "Cycles",
       TfToken("HdCycles_ImplicitSurfaceSceneIndexPlugin"),
+      nullptr,
+      0,
+      HdSceneIndexPluginRegistry::InsertionOrderAtStart);
+
+  /* Motion samples recorded from hosts without time samples (mayaHydra), near the start of the
+   * chain, before the velocity resolving (HdCyclesResyncSceneIndex). Registered here, so the
+   * linker keeps its object file and C exports. */
+  HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
+      "Cycles",
+      [](const std::string & /*renderInstanceId*/,
+         const HdSceneIndexBaseRefPtr &inputScene,
+         const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
+        return HD_CYCLES_NS::HdCyclesMotionCaptureSceneIndex::New(inputScene);
+      },
       nullptr,
       0,
       HdSceneIndexPluginRegistry::InsertionOrderAtStart);

@@ -39,6 +39,7 @@ set(SRC_HD_CYCLES_HEADERS
   mesh.h
   mesh_attributes.h
   mesh_light.h
+  motion_capture_scene_index.h
   node_util.h
   output_driver.h
   parallax_occlusion.h
@@ -69,6 +70,7 @@ set(SRC_HD_CYCLES
   material.cpp
   mesh.cpp
   mesh_light.cpp
+  motion_capture_scene_index.cpp
   node_util.cpp
   output_driver.cpp
   parallax_occlusion.cpp
