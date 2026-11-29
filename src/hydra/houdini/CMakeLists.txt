@@ -19,6 +19,10 @@ delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "UsdRenderers.json" "${CMAKE_INSTA
 
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/icons/ DESTINATION houdini/icons)
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/toolbar/ DESTINATION houdini/toolbar)
+# Python modules of the shelf tools and node menu entries (Houdini adds pythonX.Ylibs to sys.path).
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python3.13libs/ DESTINATION houdini/python3.13libs
+        PATTERN "__pycache__" EXCLUDE)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/OPmenu.xml DESTINATION houdini)
 # Shader translator for the Cycles shader nodes, found through the package's HOUDINI_PATH.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/husdplugins/ DESTINATION houdini/husdplugins)
 
@@ -47,7 +51,8 @@ if(WITH_CYCLES_OSL)
 endif()
 cycles_external_libraries_append(LIB)
 
-add_executable(shaders_node_dump src/shaders.cpp)
+# With the delegate's own shader nodes, expanded into Cycles nodes by the translator.
+add_executable(shaders_node_dump src/shaders.cpp ../dome_texture.cpp ../parallax_occlusion.cpp)
 target_include_directories(shaders_node_dump PRIVATE ../..)
 target_link_libraries(shaders_node_dump PRIVATE ${LIB})
 target_compile_definitions(shaders_node_dump PRIVATE $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX=1>)
@@ -137,6 +142,28 @@ install(CODE "
   )
   if(NOT _script_result EQUAL 0)
     message(WARNING \"script2hda.py failed with exit code \${_script_result}\")
+  endif()
+
+  message(STATUS \"Generating Cycles Sun & Sky LOP\")
+  execute_process(
+    COMMAND \"${HYTHON_EXECUTABLE}\"
+            \"${CMAKE_CURRENT_SOURCE_DIR}/src/cyclessky2hda.py\"
+            --hda-install-dir \"\${CMAKE_INSTALL_PREFIX}/houdini/otls\"
+    RESULT_VARIABLE _sky_result
+  )
+  if(NOT _sky_result EQUAL 0)
+    message(WARNING \"cyclessky2hda.py failed with exit code \${_sky_result}\")
+  endif()
+
+  message(STATUS \"Generating Cycles World LOP\")
+  execute_process(
+    COMMAND \"${HYTHON_EXECUTABLE}\"
+            \"${CMAKE_CURRENT_SOURCE_DIR}/src/cyclesworld2hda.py\"
+            --hda-install-dir \"\${CMAKE_INSTALL_PREFIX}/houdini/otls\"
+    RESULT_VARIABLE _world_result
+  )
+  if(NOT _world_result EQUAL 0)
+    message(WARNING \"cyclesworld2hda.py failed with exit code \${_world_result}\")
   endif()
 
   # Houdini backs up an HDA file on every edit of its definition; the generators make hundreds.

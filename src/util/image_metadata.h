@@ -53,13 +53,16 @@ class ImageMetaData {
   bool is_unassociated_alpha = false;
   bool ignore_alpha = false;
   bool is_channel_packed = false;
+  /* Associate unassociated alpha after the conversion to scene linear, instead of before. */
+  bool associate_alpha_scene_linear = false;
 
   /* Constructor */
   ImageMetaData();
   bool operator==(const ImageMetaData &other) const;
 
-  /* Finalize image metadata, with optional user provided alpha type and colorspace. */
-  void finalize(const ImageAlphaType alpha_type = IMAGE_ALPHA_AUTO);
+  /* Finalize image metadata, with optional user provided alpha type and colorspace.
+   * `decode_srgb_tile`: decode sRGB like premultiplied images, for a tile of a UDIM set. */
+  void finalize(const ImageAlphaType alpha_type = IMAGE_ALPHA_AUTO, bool decode_srgb_tile = false);
 
   /* Image info. */
   bool is_float() const;

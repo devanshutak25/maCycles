@@ -56,6 +56,13 @@ ccl_device_inline bool is_nanovdb_type(int type)
   return (type >= IMAGE_DATA_TYPE_NANOVDB_FLOAT && type <= IMAGE_DATA_TYPE_NANOVDB_EMPTY);
 }
 
+ccl_device_forceinline int image_dimension_at_mip_level(int size, int miplevel)
+{
+  /* Shift to divide by power 2^miplevel. For the case where the other dimension
+   * is large, clamp so this dimension stays at 1 while the other keeps halving. */
+  return max(1, size >> miplevel);
+}
+
 /* Alpha types
  * How to treat alpha in images. */
 enum ImageAlphaType {
@@ -64,6 +71,10 @@ enum ImageAlphaType {
   IMAGE_ALPHA_CHANNEL_PACKED = 2,
   IMAGE_ALPHA_IGNORE = 3,
   IMAGE_ALPHA_AUTO = 4,
+  /* Like auto, but the colors are converted to scene linear as stored, unassociated alpha is
+   * associated after that, and the color is never unassociated in the shader. Matches
+   * OpenImageIO texture lookups. */
+  IMAGE_ALPHA_AUTO_SCENE_LINEAR = 5,
 
   IMAGE_ALPHA_NUM_TYPES,
 };
@@ -114,13 +125,13 @@ struct KernelImageUDIM {
 
 /* Tile descriptor load status. Values lower than these mean the tile has been
  * successfully loaded, and the value encodes where the tile is stored.
- * - LOAD_NONE: Tile has never been accessed and is not in memory.
- * - LOAD_REQUEST: Kernel requests this tile to be loaded.
+ * - LOAD_NONE: Tile is not in memory.
  * - LOAD_FAILED: Tile loading failed, will not try again.
+ * - LOAD_IN_PROGRESS: A host thread is loading this tile.
  */
 #define KERNEL_TILE_LOAD_NONE 0xFFFFFFFFU
-#define KERNEL_TILE_LOAD_REQUEST (KERNEL_TILE_LOAD_NONE - 1)
-#define KERNEL_TILE_LOAD_FAILED (KERNEL_TILE_LOAD_NONE - 2)
+#define KERNEL_TILE_LOAD_FAILED (KERNEL_TILE_LOAD_NONE - 1)
+#define KERNEL_TILE_LOAD_IN_PROGRESS (KERNEL_TILE_LOAD_NONE - 2)
 
 /* Tile access state, written by the kernel and read back by the host.
  * - NONE: Tile has not been accessed since the last clear.
@@ -186,7 +197,7 @@ ccl_device_inline uint kernel_tile_descriptor_offset(const KernelTileDescriptor 
 
 ccl_device_inline bool kernel_tile_descriptor_loaded(const KernelTileDescriptor tile)
 {
-  return tile < KERNEL_TILE_LOAD_FAILED;
+  return tile < KERNEL_TILE_LOAD_IN_PROGRESS;
 }
 
 #ifndef __KERNEL_GPU__

@@ -23,6 +23,18 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
 );
 // clang-format on
 
+namespace {
+
+/* A menu setting: Houdini authors tokens, other clients strings. Empty if not authored. */
+std::string GetMenuSetting(const VtValue &value)
+{
+  return value.IsHolding<TfToken>() ? value.UncheckedGet<TfToken>().GetString() :
+                                      VtValue::Cast<std::string>(value).GetWithDefault(
+                                          std::string());
+}
+
+}  // namespace
+
 HdCyclesVolume::HdCyclesVolume(const SdfPath &rprimId) : HdCyclesGeometry(rprimId) {}
 
 HdCyclesVolume::~HdCyclesVolume() = default;
@@ -38,24 +50,31 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
 {
   Scene *const scene = (Scene *)_geom->get_owner();
 
-  /* USD/Hydra convention is that volume density is in object space. */
-  _geom->set_object_space(true);
+  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
 
   /* Motion blur from a velocity field: the kernel moves the density by velocity times
-   * velocity_scale over the shutter, with velocities per second like Blender's default. The
-   * frame rate is the one velocities of points use (HdsiVelocityMotionResolvingSceneIndex). */
-  const std::vector<float> motionTimes = _session->GetMotionTimes();
+   * velocity_scale over the shutter. Blender's volume Velocity Scale and Unit, with Blender's
+   * defaults (1, Second): velocities per second are scaled by the shutter length in seconds, at
+   * the frame rate velocities of points use (HdsiVelocityMotionResolvingSceneIndex); like
+   * Blender, velocities per frame are not scaled by the shutter length. A deformation, so with
+   * the deformation samples. */
+  const std::vector<float> motionTimes = GetObjectMotionTimes(nullptr, true);
   float velocityScale = 0.0f;
-  if (!motionTimes.empty()) {
-    double fps = 24.0;
-    if (HdDoubleDataSourceHandle fpsDs =
-            HdSceneGlobalsSchema::GetFromSceneIndex(
-                sceneDelegate->GetRenderIndex().GetTerminalSceneIndex())
-                .GetTimeCodesPerSecond())
-    {
-      fps = fpsDs->GetTypedValue(0.0f);
+  if (motionTimes.size() > 1) {
+    velocityScale = VtValue::Cast<float>(GetObjectSetting(primvars, "volume_velocity_scale"))
+                        .GetWithDefault(1.0f);
+    if (GetMenuSetting(GetObjectSetting(primvars, "volume_velocity_unit")) != "frame") {
+      double fps = 24.0;
+      if (HdDoubleDataSourceHandle fpsDs =
+              HdSceneGlobalsSchema::GetFromSceneIndex(
+                  sceneDelegate->GetRenderIndex().GetTerminalSceneIndex())
+                  .GetTimeCodesPerSecond())
+      {
+        fps = fpsDs->GetTypedValue(0.0f);
+      }
+      velocityScale *= float((motionTimes.back() - motionTimes.front()) / fps);
     }
-    velocityScale = float((motionTimes.back() - motionTimes.front()) / fps);
   }
   /* The velocity field is only loaded with motion blur. */
   const bool motionChanged = (velocityScale != 0.0f) != (_geom->get_velocity_scale() != 0.0f);
@@ -63,10 +82,45 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   /* Cycles only compiles the kernel with object motion for objects or geometry with motion. */
   _geom->set_use_motion_blur(velocityScale != 0.0f);
 
-  if ((dirtyBits & HdChangeTracker::DirtyVolumeField) || motionChanged) {
-    const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+  /* Blender's volume Clipping (density below it is empty space) and Precision of the NanoVDB
+   * grids of scalar fields (Full 32 bits, Half 16, Variable), with Blender's defaults. */
+  const float clipping = std::max(
+      0.0f,
+      VtValue::Cast<float>(GetObjectSetting(primvars, "volume_clipping")).GetWithDefault(0.001f));
+  const std::string precisionName = GetMenuSetting(
+      GetObjectSetting(primvars, "volume_precision"));
+  const int precision = precisionName == "full" ? 32 : precisionName == "variable" ? 0 : 16;
+  /* Blender's Simplify Volume Resolution: viewport only (BKE_volume_simplify_level). */
+  const HdCyclesSession::DicingSettings &simplify = _session->GetDicing();
+  const float resolution = simplify.simplify && _session->IsViewport() ?
+                               simplify.previewVolumeResolution :
+                               1.0f;
+  const bool gridsChanged = clipping != _clipping || precision != _precision ||
+                            resolution != _resolution;
+  _clipping = clipping;
+  _precision = precision;
+  _resolution = resolution;
+
+  if ((dirtyBits & HdChangeTracker::DirtyVolumeField) || motionChanged || gridsChanged) {
     HdVolumeFieldBindingSchema bindings = HdVolumeFieldBindingSchema::GetFromParent(
         prim.dataSource);
+
+    /* Only the fields the shaders read now: the volume mesh is built from all voxel attributes,
+     * which the volume keeps when it is rebuilt. */
+    for (auto it = _geom->attributes.attributes.begin(); it != _geom->attributes.attributes.end();)
+    {
+      if (it->element & ATTR_ELEMENT_VOXEL) {
+        _geom->attributes.remove(it++);
+      }
+      else {
+        ++it;
+      }
+    }
+
+    /* A field kept for the bounds when the shaders need none (density first). */
+    bool anyLoaded = false;
+    HdCyclesField *boundsField = nullptr;
+    ustring boundsName;
 
     for (const TfToken &fieldName : bindings.GetVolumeFieldBindingNames()) {
       auto pathDs = bindings.GetVolumeFieldBinding(fieldName);
@@ -105,14 +159,32 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
           Attribute *const attr = (std != ATTR_STD_NONE) ?
                                       _geom->attributes.add(std) :
                                       _geom->attributes.add(name, TypeFloat, ATTR_ELEMENT_VOXEL);
-          attr->data_voxel_for_write() = openvdbAsset->GetImageHandle();
+          attr->data_voxel_for_write() = openvdbAsset->GetImageHandle(
+              scene, clipping, precision, resolution);
+          anyLoaded = true;
         }
         /* Shaders can also read a velocity field by its own name. */
         if (name != authored && _geom->need_attribute(scene, authored)) {
           _geom->attributes.add(authored, TypeFloat, ATTR_ELEMENT_VOXEL)->data_voxel_for_write() =
-              openvdbAsset->GetImageHandle();
+              openvdbAsset->GetImageHandle(scene, clipping, precision, resolution);
+          anyLoaded = true;
+        }
+        if (!boundsField || std == ATTR_STD_VOLUME_DENSITY) {
+          boundsField = openvdbAsset;
+          boundsName = name;
         }
       }
+    }
+
+    /* Cycles builds the volume mesh from the loaded fields: with none (an absorption or emission
+     * shader reading no field) the volume rendered empty, Karma fills the field's extent. */
+    if (!anyLoaded && boundsField) {
+      const AttributeStandard std = Attribute::name_volume_standard(boundsName);
+      Attribute *const attr = (std != ATTR_STD_NONE) ?
+                                  _geom->attributes.add(std) :
+                                  _geom->attributes.add(boundsName, TypeFloat, ATTR_ELEMENT_VOXEL);
+      attr->data_voxel_for_write() = boundsField->GetImageHandle(
+          scene, clipping, precision, resolution);
     }
 
     _geom->merge_grids(scene);
@@ -124,8 +196,13 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   if (dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyInstancer |
                    HdChangeTracker::DirtyMaterialId))
   {
-    const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
-    const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+    /* Blender's volume Step Size, in object space: 0 is automatic (from the voxel size). */
+    _geom->set_step_size(std::max(
+        0.0f,
+        VtValue::Cast<float>(GetObjectSetting(primvars, "volume_step_size")).GetWithDefault(0.0f)));
+    /* Blender's volume Space: the step size in object space (default, the USD/Hydra convention
+     * for density) or world space. */
+    _geom->set_object_space(GetMenuSetting(GetObjectSetting(primvars, "volume_space")) != "world");
 
     /* Constant primvars are object attributes: Cycles clears the other attributes of a volume when
      * it builds the volume mesh. Fields of the same name win, like any geometry attribute. Set

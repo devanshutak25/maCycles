@@ -20,6 +20,8 @@
 #include "util/task.h"
 #include "util/types_image.h"
 
+#include <algorithm>
+
 CCL_NAMESPACE_BEGIN
 
 /* Image Handle */
@@ -101,6 +103,11 @@ bool ImageHandle::empty() const
   return image_texture == nullptr;
 }
 
+int ImageHandle::num_users() const
+{
+  return image_texture ? int(image_texture->users) : 0;
+}
+
 int ImageHandle::num_tiles() const
 {
   if (image_texture && image_texture->type == ImageTexture::UDIM) {
@@ -117,10 +124,12 @@ ImageMetaData ImageHandle::metadata(Progress &progress)
     if (image_texture->type == ImageTexture::SINGLE) {
       ImageSingle *img = static_cast<ImageSingle *>(image_texture);
       manager->load_image_metadata(img, progress);
+      const thread_scoped_lock image_lock(img->mutex);
       return img->metadata;
     }
     if (image_texture->type == ImageTexture::UDIM) {
       ImageUDIM *udim = static_cast<ImageUDIM *>(image_texture);
+      manager->conform_udim_tiles(udim, progress);
       return udim->tiles[0].second.metadata(progress);
     }
   }
@@ -261,13 +270,16 @@ void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
    * application processing. */
   isolate_task([&]() {
     /* Change image to use tx file if supported. */
+    bool metadata_incomplete = false;
     const ImageLoaderParams params = {.use_texture_cache = use_texture_cache,
                                       .auto_texture_cache = auto_texture_cache,
                                       .texture_cache_path = texture_cache_path,
                                       .colorspace = img->params.colorspace,
                                       .alpha_type = img->params.alpha_type,
+                                      .decode_srgb = img->decode_srgb,
                                       .load_failure_num = load_failure_num,
-                                      .tx_failure_num = tx_failure_num};
+                                      .tx_failure_num = tx_failure_num,
+                                      .metadata_incomplete = metadata_incomplete};
 
     ImageMetaData &metadata = img->metadata;
     metadata = ImageMetaData();
@@ -280,10 +292,94 @@ void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
       metadata.type = IMAGE_DATA_TYPE_BYTE4;
     }
 
-    metadata.finalize(img->params.alpha_type);
+    metadata.finalize(img->params.alpha_type, img->decode_srgb);
 
-    img->need_metadata = false;
+    /* Load again next update if cancelled, tx generation might be incomplete. */
+    if (!metadata_incomplete) {
+      img->need_metadata = false;
+    }
   });
+}
+
+void ImageManager::conform_udim_tiles(ImageUDIM *udim, Progress &progress)
+{
+  if (udim->conformed) {
+    return;
+  }
+  /* Tile metadata first, outside of the lock, like other images.
+   * shortcut: with the automatic texture cache, a tile decoded below already made its tx file
+   * compressed here (made twice, the first one unused); decide from the file header before
+   * resolving the tx file if that cost matters. */
+  for (auto &tile : udim->tiles) {
+    tile.second.metadata(progress);
+  }
+
+  /* The kernel takes the sRGB compression of a UDIM set from its first tile, so when one tile is
+   * decoded on load (premultiplied alpha), decode the others too. The others stay compressed,
+   * filtered in sRGB like the same image without UDIM. Sets share tiles (tiles culled per shader),
+   * so decoding a tile makes the sets that already decided with it compressed decide again, until
+   * all agree. Tiles are only ever decoded, never compressed again, so this ends. */
+  const thread_scoped_lock udim_lock(udim_mutex);
+  /* Conformed only once the tiles are decoded (the early-out above does not lock) and their
+   * metadata is complete (loaded again when cancelled). */
+  const auto finish = [](ImageUDIM *set) {
+    set->conformed = std::all_of(set->tiles.begin(), set->tiles.end(), [](const auto &tile) {
+      return !static_cast<const ImageSingle *>(tile.second.image_texture)->need_metadata;
+    });
+  };
+  vector<ImageUDIM *> queue = {udim};
+  while (!queue.empty()) {
+    ImageUDIM *current = queue.back();
+    queue.pop_back();
+    if (current->conformed) {
+      continue;
+    }
+
+    bool compressed = false;
+    bool decoded = false;
+    for (auto &tile : current->tiles) {
+      const ImageSingle *img = static_cast<const ImageSingle *>(tile.second.image_texture);
+      if (img->params.alpha_type == IMAGE_ALPHA_AUTO_SCENE_LINEAR) {
+        (tile.second.metadata(progress).is_compressible_as_srgb ? compressed : decoded) = true;
+      }
+    }
+    if (!compressed || !decoded) {
+      finish(current);
+      continue;
+    }
+
+    for (auto &tile : current->tiles) {
+      ImageSingle *img = static_cast<ImageSingle *>(tile.second.image_texture);
+      {
+        const thread_scoped_lock image_lock(img->mutex);
+        if (img->decode_srgb) {
+          continue;
+        }
+        img->decode_srgb = true;
+        img->need_metadata = true;
+        /* Already on the device (an interactive update): load it again. */
+        img->need_reload = !img->need_load;
+      }
+      load_image_metadata(img, progress);
+      tag_update();
+
+      /* Shaders compiled with the metadata of a set that decided before have its old
+       * compression. */
+      const thread_scoped_lock images_lock(images_mutex);
+      for (ImageUDIM *other : image_udims) {
+        if (other && other != current && other->conformed &&
+            std::any_of(other->tiles.begin(), other->tiles.end(), [img](const auto &other_tile) {
+              return other_tile.second.image_texture == img;
+            }))
+        {
+          other->conformed = false;
+          udim_compression_changed = true;
+          queue.push_back(other);
+        }
+      }
+    }
+    finish(current);
+  }
 }
 
 ImageHandle ImageManager::add_image(const string &filename, const ImageParams &params)
@@ -300,6 +396,8 @@ ImageHandle ImageManager::add_image(const string &filename,
     return add_image(filename, params);
   }
 
+  ImageParams tile_params = params;
+  tile_params.udim_tile = true;
   vector<std::pair<int, ImageHandle>> udim_tiles;
   for (const int tile : tiles) {
     string tile_filename = filename;
@@ -313,7 +411,7 @@ ImageHandle ImageManager::add_image(const string &filename,
     string_replace(tile_filename, "<UVTILE>", string_printf("u%d_v%d", u + 1, v + 1));
 
     ImageSingle *image = add_image_texture(
-        make_unique<OIIOImageLoader>(tile_filename), params, false);
+        make_unique<OIIOImageLoader>(tile_filename), tile_params, false);
     udim_tiles.emplace_back(tile, ImageHandle(image, this));
   }
 
@@ -332,12 +430,14 @@ ImageHandle ImageManager::add_image(unique_ptr<ImageLoader> &&loader,
 ImageHandle ImageManager::add_image(vector<unique_ptr<ImageLoader>> &&loaders,
                                     const ImageParams &params)
 {
+  ImageParams tile_params = params;
+  tile_params.udim_tile = true;
   vector<std::pair<int, ImageHandle>> udim_tiles;
 
   for (unique_ptr<ImageLoader> &loader : loaders) {
     unique_ptr<ImageLoader> local_loader;
     std::swap(loader, local_loader);
-    ImageSingle *image = add_image_texture(std::move(local_loader), params, true);
+    ImageSingle *image = add_image_texture(std::move(local_loader), tile_params, true);
     udim_tiles.emplace_back(image->loader->get_tile_number(), ImageHandle(image, this));
   }
 
@@ -479,6 +579,11 @@ void ImageManager::device_load_image(Device *device,
 
   load_image_metadata(img, progress);
 
+  /* Metadata may be incomplete if cancelled, don't load pixels then. */
+  if (progress.get_cancel()) {
+    return;
+  }
+
   KernelImageTexture tex;
   tex.width = img->metadata.width;
   tex.height = img->metadata.height;
@@ -542,6 +647,21 @@ void ImageManager::device_free_image(Scene *scene, size_t image_texture_id)
   }
 
   images.steal(image_texture_id);
+}
+
+void ImageManager::device_free_reloads(Scene *scene)
+{
+  /* UDIM tiles conform_udim_tiles() decoded after they were loaded. */
+  for (ImageSingle *img : images) {
+    if (img && img->need_reload) {
+      KernelImageTexture &tex = scene->dscene.image_textures[img->image_texture_id];
+      image_cache.free_image(scene->dscene, tex);
+      tex = KernelImageTexture();
+      scene->dscene.image_textures.tag_modified();
+      img->need_reload = false;
+      img->need_load = true;
+    }
+  }
 }
 
 void ImageManager::device_cpu_load_requested(Device *device,
@@ -654,6 +774,7 @@ void ImageManager::device_update(Device *device, Scene *scene, Progress &progres
 
   /* Resize devices arrays to match. */
   device_resize_image_textures(scene);
+  device_free_reloads(scene);
 
   /* Free and load images. */
   TaskPool pool;
@@ -675,7 +796,10 @@ void ImageManager::device_update(Device *device, Scene *scene, Progress &progres
   /* Copy device arrays. */
   device_copy_image_textures(device, scene);
 
-  need_update_ = false;
+  /* Load remaining images next update if cancelled. */
+  if (!progress.get_cancel()) {
+    need_update_ = false;
+  }
 }
 
 void ImageManager::device_load_images(Device *device,
@@ -694,6 +818,7 @@ void ImageManager::device_load_images(Device *device,
 
   /* Resize devices arrays to match number of images. */
   device_resize_image_textures(scene);
+  device_free_reloads(scene);
 
   /* Load handles. */
   TaskPool pool;

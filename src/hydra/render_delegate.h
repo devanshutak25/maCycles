@@ -11,12 +11,26 @@
 #include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hgi/hgi.h>
 
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace CCL_NS {
+class Integrator;
+}  // namespace CCL_NS
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 // clang-format off
+/* stageMetersPerUnit and stageUpAxis are not part of the USD standard and are set by 
+ * Cycles standalone app when loading USD files. */
 #define HD_CYCLES_RENDER_SETTINGS_TOKENS \
     (stageMetersPerUnit) \
+    (stageUpAxis) \
     ((device, "cycles:device")) \
+    ((useCpuToo, "cycles:use_cpu_too")) \
+    ((gpuDevices, "cycles:gpu_devices")) \
     ((threads, "cycles:threads")) \
     ((shadingSystem, "cycles:shading_system")) \
     ((useResolutionDivider, "cycles:use_resolution_divider")) \
@@ -25,6 +39,23 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((autoTextureCache, "cycles:auto_texture_cache")) \
     ((textureCachePath, "cycles:texture_cache_path")) \
     ((textureLimit, "cycles:texture_limit")) \
+    ((tileSize, "cycles:tile_size")) \
+    ((pixelSize, "cycles:pixel_size")) \
+    ((useSpatialSplits, "cycles:use_spatial_splits")) \
+    ((useCompactBvh, "cycles:use_compact_bvh")) \
+    ((curveSubdivisions, "cycles:curve_subdivisions")) \
+    ((useSimplify, "cycles:use_simplify")) \
+    ((textureResolution, "cycles:texture_resolution")) \
+    ((textureResolutionRender, "cycles:texture_resolution_render")) \
+    ((bvhTimeSteps, "cycles:bvh_time_steps")) \
+    ((useCurvesBvh, "cycles:use_curves_bvh")) \
+    ((simplifySubdivision, "cycles:simplify_subdivision")) \
+    ((simplifySubdivisionRender, "cycles:simplify_subdivision_render")) \
+    ((volumeResolution, "cycles:volume_resolution")) \
+    ((useCameraCull, "cycles:use_camera_cull")) \
+    ((useDistanceCull, "cycles:use_distance_cull")) \
+    ((cameraCullMargin, "cycles:camera_cull_margin")) \
+    ((distanceCullMargin, "cycles:distance_cull_margin")) \
     ((timeLimit, "cycles:time_limit")) \
     ((samples, "cycles:samples")) \
     ((sampleOffset, "cycles:sample_offset")) \
@@ -33,12 +64,40 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((fastGiMethod, "cycles:fast_gi_method")) \
     ((aoBounces, "cycles:ao_bounces")) \
     ((aoFactor, "cycles:ao_factor")) \
+    ((houdiniFrame, "houdini:frame")) \
+    ((samplingPattern, "cycles:integrator:sampling_pattern")) \
+    ((scramblingDistance, "cycles:integrator:scrambling_distance")) \
+    ((seed, "cycles:integrator:seed")) \
+    ((autoScramblingDistance, "cycles:auto_scrambling_distance")) \
+    ((previewScramblingDistance, "cycles:preview_scrambling_distance")) \
+    ((useAdaptiveSampling, "cycles:integrator:use_adaptive_sampling")) \
+    ((adaptiveThreshold, "cycles:integrator:adaptive_threshold")) \
+    ((adaptiveMinSamples, "cycles:integrator:adaptive_min_samples")) \
+    ((usePreviewAdaptiveSampling, "cycles:use_preview_adaptive_sampling")) \
+    ((previewAdaptiveThreshold, "cycles:preview_adaptive_threshold")) \
+    ((previewAdaptiveMinSamples, "cycles:preview_adaptive_min_samples")) \
+    ((useAnimatedSeed, "cycles:use_animated_seed")) \
+    ((denoisingInputPasses, "cycles:denoising_input_passes")) \
+    ((previewDenoisingInputPasses, "cycles:preview_denoising_input_passes")) \
+    ((previewDenoisingPrefilter, "cycles:preview_denoising_prefilter")) \
+    ((previewDenoisingQuality, "cycles:preview_denoising_quality")) \
+    ((previewDenoisingUpscaleQuality, "cycles:preview_denoising_upscale_quality")) \
     ((houdiniViewport, "houdini:viewport")) \
     (resolution) \
     (pixelAspectRatio) \
+    (aspectRatioConformPolicy) \
+    (renderMode) \
     ((houdiniFps, "houdini:fps")) \
     (disableMotionBlur) \
-    ((motionSteps, "cycles:motion_steps")) \
+    (instantaneousShutter) \
+    (disableDepthOfField) \
+    ((motionSteps, "cycles:motion_steps"))     ((dicingRate, "cycles:dicing_rate"))     ((previewDicingRate, "cycles:preview_dicing_rate"))     ((maxSubdivisions, "cycles:max_subdivisions"))     ((offscreenDicingScale, "cycles:offscreen_dicing_scale"))     ((dicingCamera, "cycles:dicing_camera"))     ((bakeObject, "cycles:bake_object"))     ((bakeInstance, "cycles:bake_instance"))     ((bakeUVMap, "cycles:bake_uv_map"))     ((bakeSelectedToActive, "cycles:bake_use_selected_to_active"))     ((bakeSource, "cycles:bake_source"))     ((bakeCageObject, "cycles:bake_cage_object"))     ((bakeCageExtrusion, "cycles:bake_cage_extrusion"))     ((bakeMaxRayDistance, "cycles:bake_max_ray_distance"))     ((bakeUdim, "cycles:bake_udim"))     ((bakeMargin, "cycles:bake_margin"))     ((bakeNormalSpace, "cycles:bake_normal_space")) \
+    ((bakeNormalR, "cycles:bake_normal_r")) \
+    ((bakeNormalG, "cycles:bake_normal_g")) \
+    ((bakeNormalB, "cycles:bake_normal_b")) \
+    ((abortNoGpu, "cycles:abort_no_gpu")) \
+    ((abortMissingTexture, "cycles:abort_missing_texture")) \
+    ((materialOverride, "cycles:material_override")) \
     ((dofApertureSize, "cycles:camera:aperture_size")) \
     ((dofFocusDistance, "cycles:camera:focal_distance")) \
     ((shutterOpen, "shutter:open")) \
@@ -46,6 +105,8 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 // clang-format on
 
 TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+
+struct SceneLock;
 
 class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
  public:
@@ -132,6 +193,9 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   PXR_NS::HdRenderIndex *_renderIndex = nullptr;
   HdCyclesResyncSceneIndexPtr _resyncSceneIndex;
 
+  /* The part of CommitResources that needs the scene lock: COP images, UpdateScene. */
+  void CommitLocked(const SceneLock &lock);
+
   /* Blender's Fast GI settings, which set the integrator's AO sockets together. */
   bool _fastGi = false;
   std::string _fastGiMethod = "replace";
@@ -139,11 +203,40 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   float _aoFactor = 1.0f;
 
   /* Set the integrator's denoising sockets from the settings, with what DLSS needs when it
-   * denoises, or another denoiser when it cannot. */
-  void UpdateDenoiser();
+   * denoises, or another denoiser when it cannot. Returns whether they changed. */
+  bool UpdateDenoiser();
+  /* The same on a scratch integrator, which UpdateDenoiser copies with the scene locked. */
+  void SetDenoiserSockets(CCL_NS::Integrator *integrator);
   /* Build the world shader from the "cycles:world:" settings. */
   void UpdateWorld();
   bool _dlssWarned = false;
+
+  /* Set the integrator's adaptive sampling, sampling pattern, scrambling distance and seed from
+   * the settings, like Blender's sync (viewport adaptive sampling, Automatic pattern, automatic
+   * scrambling distance, animated seed). Returns whether they changed. Call after
+   * UpdateDenoiser (DLSS turns scrambling off). */
+  bool UpdateSampling();
+
+  /* Set the session's dicing settings (Blender's Subdivision panel and Simplify Max Subdivision)
+   * and its Simplify culling settings from the settings. */
+  void UpdateDicing();
+
+  /* Set the Cycles settings that have a Karma fallback (GetKarmaFallbacks) using the Karma or
+   * Cycles setting `key`, from Karma's settings while the Cycles setting is not authored. */
+  void ApplyKarmaFallbacks(const PXR_NS::TfToken &key);
+  /* Cycles settings in the settings map that were set from Karma's. */
+  PXR_NS::TfToken::Set _karmaFallbacks;
+
+  /* Farm aborts of GetRenderStats: the texture files last checked, the first of them missing,
+   * and whether the abort was reported. */
+  mutable std::mutex _abortMutex;
+  mutable std::vector<std::string> _checkedTextures;
+  mutable std::string _missingTexture;
+  mutable std::atomic<bool> _abortReported = false;
+
+  /* houdini:cop_texture_changed arrived: the next CommitResources converts the op: images
+   * again. */
+  std::atomic<bool> _copTexturesChanged = false;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

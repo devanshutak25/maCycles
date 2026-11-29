@@ -29,6 +29,7 @@ set(SRC
   string.cpp
   system.cpp
   task.cpp
+  task_limiter.cpp
   thread.cpp
   time.cpp
   transform.cpp
@@ -54,6 +55,7 @@ set(SRC_HEADERS
   array.h
   atomic.h
   boundbox.h
+  boundbox_overlap.h
   cache_limiter.h
   color.h
   colorspace.h
@@ -118,6 +120,7 @@ set(SRC_HEADERS
   string.h
   system.h
   task.h
+  task_limiter.h
   tbb.h
   thread.h
   time.h

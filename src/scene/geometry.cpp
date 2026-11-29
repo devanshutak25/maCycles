@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <stdexcept>
+
 #include "bvh/bvh.h"
 
 #include "device/device.h"
@@ -207,6 +209,10 @@ void Geometry::tag_update(Scene *scene, bool rebuild)
   if (rebuild) {
     need_update_rebuild = true;
     scene->light_manager->tag_update(scene, LightManager::MESH_NEED_REBUILD);
+  }
+  else if (used_shaders_is_modified()) {
+    /* The previously used shaders may have been emissive. */
+    scene->light_manager->tag_update(scene, LightManager::EMISSIVE_MESH_MODIFIED);
   }
   else {
     for (Node *node : used_shaders) {
@@ -574,6 +580,11 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
       scene->volume_manager->tag_update({geom});
     }
 
+    if (geom->has_volume != prev_has_volume) {
+      /* Camera inside volume detection depends on which geometry has volumes. */
+      scene->camera->need_flags_update = true;
+    }
+
     if (geom->is_hair()) {
       Hair *hair = static_cast<Hair *>(geom);
 
@@ -623,8 +634,11 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
   /* tag the device arrays for reallocation or modification */
   DeviceScene *dscene = &scene->dscene;
 
-  if (device_update_flags & (DEVICE_MESH_DATA_NEEDS_REALLOC | DEVICE_CURVE_DATA_NEEDS_REALLOC |
-                             DEVICE_POINT_DATA_NEEDS_REALLOC))
+  /* Attribute tables have independent storage. A new shader attribute must not
+   * discard unchanged primitive arrays or the acceleration structure. Composite
+   * flags above still request both domains for real topology changes. */
+  if (device_update_flags & (MESH_DATA_NEED_REALLOC | CURVE_DATA_NEED_REALLOC |
+                             POINT_DATA_NEED_REALLOC))
   {
     scene->bvh.reset();
 
@@ -637,17 +651,20 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
     dscene->prim_object.tag_realloc();
     dscene->prim_time.tag_realloc();
 
-    if (device_update_flags & DEVICE_MESH_DATA_NEEDS_REALLOC) {
+    if (device_update_flags & MESH_DATA_NEED_REALLOC) {
+      dscene->tri_verts.tag_realloc();
       dscene->tri_vindex.tag_realloc();
       dscene->tri_shader.tag_realloc();
     }
 
-    if (device_update_flags & DEVICE_CURVE_DATA_NEEDS_REALLOC) {
+    if (device_update_flags & CURVE_DATA_NEED_REALLOC) {
+      dscene->curve_keys.tag_realloc();
       dscene->curves.tag_realloc();
       dscene->curve_segments.tag_realloc();
     }
 
-    if (device_update_flags & DEVICE_POINT_DATA_NEEDS_REALLOC) {
+    if (device_update_flags & POINT_DATA_NEED_REALLOC) {
+      dscene->points.tag_realloc();
       dscene->points_shader.tag_realloc();
     }
   }
@@ -675,9 +692,6 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
   if (device_update_flags & ATTR_FLOAT3_NEEDS_REALLOC) {
     dscene->attributes_map.tag_realloc();
     dscene->attributes_float3.tag_realloc();
-    dscene->tri_verts.tag_realloc();
-    dscene->curve_keys.tag_realloc();
-    dscene->points.tag_realloc();
   }
   else if (device_update_flags & ATTR_FLOAT3_MODIFIED) {
     dscene->attributes_float3.tag_modified();
@@ -907,71 +921,86 @@ void GeometryManager::device_update(Device *device,
     return;
   }
 
-  /* Tessellate meshes that are using subdivision */
-  const scoped_callback_timer timer([scene, num_tessellation](double time) {
-    if (scene->update_stats) {
-      scene->update_stats->geometry.times.add_entry(
-          {(num_tessellation) ? "device_update (tessellation and tangents)" :
-                                "device_update (tangents)",
-           time});
-    }
-  });
+  /* Tessellate meshes that are using subdivision. The timer is scoped to this block, at
+   * function scope it also measured all later stages of the update. */
+  {
+    const scoped_callback_timer timer([scene, num_tessellation](double time) {
+      if (scene->update_stats) {
+        scene->update_stats->geometry.times.add_entry(
+            {(num_tessellation) ? "device_update (tessellation and tangents)" :
+                                  "device_update (tangents)",
+             time});
+      }
+    });
 
-  Camera *dicing_camera = scene->dicing_camera;
-  if (num_tessellation) {
-    dicing_camera->set_screen_size(dicing_camera->get_full_width(),
-                                   dicing_camera->get_full_height());
-    dicing_camera->update(scene);
+    Camera *dicing_camera = scene->dicing_camera;
+    if (num_tessellation) {
+      dicing_camera->set_screen_size(dicing_camera->get_full_width(),
+                                     dicing_camera->get_full_height());
+      dicing_camera->update(scene);
+    }
+
+    size_t i = 0;
+    thread_mutex status_mutex;
+    parallel_for_each(scene->geometry.begin(), scene->geometry.end(), [&](Geometry *geom) {
+      if (progress.get_cancel()) {
+        return;
+      }
+
+      if (!(geom->is_modified() && geom->is_mesh())) {
+        return;
+      }
+
+      Mesh *mesh = static_cast<Mesh *>(geom);
+      /* Apply generated attribute if needed or remove if not needed */
+      mesh->update_generated(scene);
+
+      if (num_tessellation && mesh->need_tessellation()) {
+        {
+          const thread_scoped_lock status_lock(status_mutex);
+          string msg = "Tessellating ";
+          if (mesh->name.empty()) {
+            msg += string_printf("%u/%u", (uint)(i + 1), (uint)num_tessellation);
+          }
+          else {
+            msg += string_printf(
+                "%s %u/%u", mesh->name.c_str(), (uint)(i + 1), (uint)num_tessellation);
+          }
+
+          progress.set_status("Updating Mesh", msg);
+          i++;
+        }
+
+        SubdParams subd_params(mesh);
+        subd_params.dicing_rate = mesh->get_subd_dicing_rate();
+        subd_params.max_level = mesh->get_subd_max_level();
+        if (mesh->get_subd_adaptive_space() == Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL) {
+          subd_params.objecttoworld = mesh->get_subd_objecttoworld();
+          subd_params.camera = dicing_camera;
+        }
+
+        try {
+          mesh->tessellate(subd_params);
+        }
+        catch (const std::overflow_error &e) {
+          /* The split stops before the mesh is resized, so the mesh keeps its previous state. */
+          LOG_ERROR << mesh->name << ": " << e.what();
+          progress.set_error(string(e.what()) + " for " + mesh->name.string());
+        }
+      }
+
+      /* A failed or cancelled tessellation is not finished: do not build tangents on it. */
+      if (progress.get_cancel() || progress.get_error()) {
+        return;
+      }
+
+      /* Apply tangents for generated and UVs (if any need them) or remove if not needed */
+      mesh->update_tangents(scene, true);
+      if (!mesh->has_true_displacement()) {
+        mesh->update_tangents(scene, false);
+      }
+    });
   }
-
-  size_t i = 0;
-  thread_mutex status_mutex;
-  parallel_for_each(scene->geometry.begin(), scene->geometry.end(), [&](Geometry *geom) {
-    if (progress.get_cancel()) {
-      return;
-    }
-
-    if (!(geom->is_modified() && geom->is_mesh())) {
-      return;
-    }
-
-    Mesh *mesh = static_cast<Mesh *>(geom);
-    /* Apply generated attribute if needed or remove if not needed */
-    mesh->update_generated(scene);
-
-    if (num_tessellation && mesh->need_tessellation()) {
-      {
-        const thread_scoped_lock status_lock(status_mutex);
-        string msg = "Tessellating ";
-        if (mesh->name.empty()) {
-          msg += string_printf("%u/%u", (uint)(i + 1), (uint)num_tessellation);
-        }
-        else {
-          msg += string_printf(
-              "%s %u/%u", mesh->name.c_str(), (uint)(i + 1), (uint)num_tessellation);
-        }
-
-        progress.set_status("Updating Mesh", msg);
-        i++;
-      }
-
-      SubdParams subd_params(mesh);
-      subd_params.dicing_rate = mesh->get_subd_dicing_rate();
-      subd_params.max_level = mesh->get_subd_max_level();
-      if (mesh->get_subd_adaptive_space() == Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL) {
-        subd_params.objecttoworld = mesh->get_subd_objecttoworld();
-        subd_params.camera = dicing_camera;
-      }
-
-      mesh->tessellate(subd_params);
-    }
-
-    /* Apply tangents for generated and UVs (if any need them) or remove if not needed */
-    mesh->update_tangents(scene, true);
-    if (!mesh->has_true_displacement()) {
-      mesh->update_tangents(scene, false);
-    }
-  });
 
   if (progress.get_cancel()) {
     return;
@@ -1120,6 +1149,15 @@ void GeometryManager::device_update(Device *device,
    * change. */
   bool need_update_scene_bvh = (scene->bvh == nullptr ||
                                 (update_flags & (TRANSFORM_MODIFIED | VISIBILITY_MODIFIED)) != 0);
+  /* Memory the device keeps between the builds below is released once the object and scene
+   * structures are built, also when this update is cancelled or fails on the way. */
+  struct BVHBuildMemoryRelease {
+    Device *device;
+    ~BVHBuildMemoryRelease()
+    {
+      device->release_bvh_build_memory();
+    }
+  } bvh_build_memory_release{device};
   {
     const scoped_callback_timer timer([scene](double time) {
       if (scene->update_stats) {
@@ -1168,9 +1206,14 @@ void GeometryManager::device_update(Device *device,
         scene->update_stats->geometry.times.add_entry({"device_update (compute bounds)", time});
       }
     });
-    for (Object *object : scene->objects) {
-      object->compute_bounds(motion_blur);
-    }
+    /* Each object only writes its own bounds. With motion blur every moving object samples its
+     * transform 128 times, so compute them in parallel. */
+    parallel_for(blocked_range<size_t>(0, scene->objects.size(), 32),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t i = r.begin(); i != r.end(); i++) {
+                     scene->objects[i]->compute_bounds(motion_blur);
+                   }
+                 });
   }
 
   if (progress.get_cancel()) {
@@ -1188,6 +1231,10 @@ void GeometryManager::device_update(Device *device,
       return;
     }
   }
+
+  /* Release memory kept between the builds above before the attribute buffers are allocated
+   * below, so the two never overlap. */
+  device->release_bvh_build_memory();
 
   /* Always set BVH layout again after displacement where it was set to none,
    * to avoid ray-tracing at that stage. */
@@ -1266,6 +1313,12 @@ void GeometryManager::device_update(Device *device,
 
 void GeometryManager::device_free(Device *device, DeviceScene *dscene, bool force_free)
 {
+  if (force_free) {
+    attribute_layout_valid = false;
+    for (auto &layout : attribute_layout) {
+      layout.clear();
+    }
+  }
   dscene->bvh_nodes.free_if_need_realloc(force_free);
   dscene->bvh_leaf_nodes.free_if_need_realloc(force_free);
   dscene->object_node.free_if_need_realloc(force_free);

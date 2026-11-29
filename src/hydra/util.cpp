@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/util.h"
+#include "hydra/material.h"
+#include "kernel/types.h"
 #include "scene/attribute.h"
 #include "scene/geometry.h"
 #include "scene/object.h"
+#include "util/colorspace.h"
+#include "util/md5.h"
 
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec2f.h>
@@ -14,10 +18,24 @@
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
+#include <pxr/imaging/hd/light.h>
 #include <pxr/imaging/hd/primvarSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/tokens.h>
+#include <pxr/usd/ar/asset.h>
+#include <pxr/usd/ar/packageUtils.h>
+#include <pxr/usd/ar/resolvedPath.h>
+#include <pxr/usd/ar/resolver.h>
+
+#include <OpenImageIO/filesystem.h>
+
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -157,6 +175,13 @@ VtValue PrimvarAsFloats(const VtValue &value)
     const VtBoolArray &bools = value.UncheckedGet<VtBoolArray>();
     VtFloatArray result(bools.size());
     std::transform(bools.begin(), bools.end(), result.begin(), [](bool b) { return float(b); });
+    return VtValue(std::move(result));
+  }
+  if (value.IsHolding<VtInt64Array>()) {
+    /* Nor for int64 arrays, like the ids of USD points. */
+    const VtInt64Array &ints = value.UncheckedGet<VtInt64Array>();
+    VtFloatArray result(ints.size());
+    std::transform(ints.begin(), ints.end(), result.begin(), [](int64_t i) { return float(i); });
     return VtValue(std::move(result));
   }
 
@@ -387,6 +412,329 @@ void ApplyPrimvars(AttributeSet &attributes,
 
   assert(size == attr->data_sizeof() * attr->size);
   std::memcpy(attr->data_for_write(), data, size);
+}
+
+unsigned int LightMultiplierVisibility(const HdContainerDataSourceHandle &light)
+{
+  unsigned int visibility = PATH_RAY_VISIBILITY_ALL;
+  if (GetTypedValue<float>(light, HdLightTokens->diffuse, 1.0f) == 0.0f) {
+    visibility &= ~PATH_RAY_VISIBILITY_DIFFUSE;
+  }
+  if (GetTypedValue<float>(light, HdLightTokens->specular, 1.0f) == 0.0f) {
+    visibility &= ~PATH_RAY_VISIBILITY_GLOSSY;
+  }
+  return visibility;
+}
+
+float3 LightShadowColor(const HdContainerDataSourceHandle &light,
+                        const SdfPath &id,
+                        const bool withShadowDistance)
+{
+  if (!withShadowDistance && LightShadowDistance(light) != FLT_MAX) {
+    MaterialWarning("Light " + id.GetString() +
+                        ": shadow distance is not supported on geometry and cylinder lights, "
+                        "shadows are unlimited",
+                    id.GetString() + "\nshadow distance");
+  }
+  /* -1 is no falloff. */
+  if (GetTypedValue<float>(light, HdLightTokens->shadowFalloff, -1.0f) > 0.0f) {
+    MaterialWarning("Light " + id.GetString() +
+                        ": shadow falloff is not supported, shadows do not fade with distance",
+                    id.GetString() + "\nshadow falloff");
+  }
+  if (!GetTypedValue<bool>(light, HdLightTokens->shadowEnable, true)) {
+    return one_float3();
+  }
+  const GfVec3f color = GetTypedValue<GfVec3f>(light, HdLightTokens->shadowColor, GfVec3f(0.0f));
+  return max(make_float3(color[0], color[1], color[2]), zero_float3());
+}
+
+float LightShadowDistance(const HdContainerDataSourceHandle &light)
+{
+  /* -1 is no limit. */
+  const float distance = GetTypedValue<float>(light, HdLightTokens->shadowDistance, -1.0f);
+  return distance >= 0.0f ? distance : FLT_MAX;
+}
+
+SdfPathVector LightFilterPaths(const HdContainerDataSourceHandle &light)
+{
+  const HdSampledDataSourceHandle ds = light ? HdSampledDataSource::Cast(
+                                                   light->Get(HdTokens->filters)) :
+                                               nullptr;
+  const VtValue value = ds ? ds->GetValue(0.0f) : VtValue();
+  if (value.IsHolding<SdfPathVector>()) {
+    return value.UncheckedGet<SdfPathVector>();
+  }
+  if (value.IsHolding<VtArray<SdfPath>>()) {
+    const VtArray<SdfPath> &paths = value.UncheckedGet<VtArray<SdfPath>>();
+    return SdfPathVector(paths.begin(), paths.end());
+  }
+  return {};
+}
+
+static bool KarmaRayVisible(const std::string &pattern, const std::string &ray)
+{
+  const auto trim = [](std::string text) {
+    const size_t begin = text.find_first_not_of(" \t");
+    const size_t end = text.find_last_not_of(" \t");
+    return begin == std::string::npos ? std::string() : text.substr(begin, end - begin + 1);
+  };
+  /* An empty expression makes the object unrenderable, like in Karma. */
+  if (trim(pattern).empty()) {
+    return false;
+  }
+  /* Alternatives ("|") of terms that must all hold ("&"). */
+  size_t start = 0;
+  while (start <= pattern.size()) {
+    const size_t bar = std::min(pattern.find('|', start), pattern.size());
+    const std::string alternative = pattern.substr(start, bar - start);
+    bool all = true;
+    size_t termStart = 0;
+    while (termStart <= alternative.size()) {
+      const size_t amp = std::min(alternative.find('&', termStart), alternative.size());
+      std::string term = trim(alternative.substr(termStart, amp - termStart));
+      bool negate = false;
+      while (!term.empty() && (term[0] == '-' || term[0] == '!' || term[0] == '+')) {
+        negate ^= term[0] != '+';
+        term = trim(term.substr(1));
+      }
+      const bool match = term == "*" || term == ray;
+      all = all && (negate ? !match : match);
+      termStart = amp + 1;
+    }
+    if (all) {
+      return true;
+    }
+    start = bar + 1;
+  }
+  return false;
+}
+
+ustring UsdImageColorSpace(const std::string &colorSpace)
+{
+  if (colorSpace.empty() || colorSpace == "auto") {
+    return u_colorspace_auto;
+  }
+  /* Cycles' builtin sRGB transform (__builtin_srgb, not an OCIO color space) for float images,
+   * which automatic detection reads as linear. Byte images keep automatic detection. */
+  if (colorSpace == "sRGB") {
+    return u_colorspace_srgb_float;
+  }
+  if (colorSpace == "raw" || colorSpace == "identity") {
+    return u_colorspace_data;
+  }
+  /* USD's standard names (UsdColorSpaceAPI): aliases in Houdini's configurations, Cycles' own
+   * spaces in configurations without them (else OpenColorIO reads them as scene linear). */
+  if (!ColorSpaceManager::colorspace_exists(colorSpace.c_str())) {
+    if (colorSpace == "srgb_rec709_scene") {
+      return u_colorspace_srgb;
+    }
+    if (colorSpace == "unknown") {
+      return u_colorspace_auto;
+    }
+    if (colorSpace == "lin_rec709_scene") {
+      /* No conversion: right only when scene linear is Rec.709. */
+      if (std::string(ColorSpaceManager::get_scene_linear_interop_id()) != colorSpace) {
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+          TF_WARN("Image color space lin_rec709_scene is not in the OpenColorIO configuration, "
+                  "whose scene linear is not Rec.709: read as scene linear");
+        });
+      }
+      return u_colorspace_scene_linear;
+    }
+    if (colorSpace == "lin_ap1_scene" && ColorSpaceManager::colorspace_exists("ACEScg")) {
+      return ustring("ACEScg");
+    }
+    /* The other standard names (lin_ap0_scene, g22_rec709_scene, ...), once per name. */
+    if (colorSpace.size() > 6 && colorSpace.compare(colorSpace.size() - 6, 6, "_scene") == 0) {
+      static std::mutex mutex;
+      static std::set<std::string> warned;
+      const std::lock_guard lock(mutex);
+      if (warned.insert(colorSpace).second) {
+        TF_WARN("Image color space %s is not in the OpenColorIO configuration: read as scene "
+                "linear",
+                colorSpace.c_str());
+      }
+    }
+  }
+  return ustring(colorSpace);
+}
+
+unsigned int KarmaRenderVisibility(const std::string &pattern)
+{
+  static const std::pair<const char *, unsigned int> rays[] = {
+      {"primary", PATH_RAY_VISIBILITY_CAMERA},
+      {"shadow", PATH_RAY_VISIBILITY_SHADOW},
+      {"diffuse", PATH_RAY_VISIBILITY_DIFFUSE},
+      {"reflect", PATH_RAY_VISIBILITY_GLOSSY},
+      {"refract", PATH_RAY_VISIBILITY_TRANSMIT},
+      {"volume", PATH_RAY_VISIBILITY_VOLUME_SCATTER},
+  };
+  unsigned int visibility = 0;
+  for (const auto &[ray, bit] : rays) {
+    if (KarmaRayVisible(pattern, ray)) {
+      visibility |= bit;
+    }
+  }
+  return visibility;
+}
+
+int VelocityBlurMode(const VtValue &value)
+{
+  if (value.IsHolding<TfToken>() || value.IsHolding<std::string>()) {
+    const std::string label = value.IsHolding<TfToken>() ?
+                                  value.UncheckedGet<TfToken>().GetString() :
+                                  value.UncheckedGet<std::string>();
+    return label == "No Velocity Blur"  ? 0 :
+           label == "Velocity Blur"     ? 1 :
+           label == "Acceleration Blur" ? 2 :
+                                          -1;
+  }
+  const int mode = VtValue::Cast<int>(value).GetWithDefault(-1);
+  return mode >= 0 && mode <= 2 ? mode : -1;
+}
+
+unsigned int KarmaLightContributions(const HdContainerDataSourceHandle &light)
+{
+  static const TfToken contribs("inputs:karma:light:contribs");
+  const std::string pattern = GetTypedValue<std::string>(light, contribs, "*");
+  /* Coat is a Cycles glossy closure; SSS has no light ray type in Cycles. */
+  static const std::pair<const char *, unsigned int> components[] = {
+      {"diffuse", PATH_RAY_VISIBILITY_DIFFUSE},
+      {"reflect", PATH_RAY_VISIBILITY_GLOSSY},
+      {"coat", PATH_RAY_VISIBILITY_GLOSSY},
+      {"refract", PATH_RAY_VISIBILITY_TRANSMIT},
+      {"volume", PATH_RAY_VISIBILITY_VOLUME_SCATTER},
+  };
+  unsigned int visibility = 0;
+  for (const auto &[component, bit] : components) {
+    if (KarmaRayVisible(pattern, component)) {
+      visibility |= bit;
+    }
+  }
+  return visibility;
+}
+
+/* Write the packaged file at path to destination, unless it is there already. Other threads and
+ * processes may write the same file: write a file of our own, then move it. */
+static bool ExtractPackagedFile(const std::string &path, const std::filesystem::path &destination)
+{
+  std::error_code ec;
+  if (std::filesystem::exists(destination, ec)) {
+    return true;
+  }
+  /* No ArResolverContextBinder: the context only affects Resolve, OpenAsset reads an already
+   * resolved path (ArResolver::OpenAsset, ArPackageResolver::OpenAsset take no context); the
+   * outer package opens through the primary resolver, the inner file through the usdz one. */
+  const std::shared_ptr<ArAsset> asset = ArGetResolver().OpenAsset(ArResolvedPath(path));
+  const std::shared_ptr<const char> buffer = asset ? asset->GetBuffer() : nullptr;
+  if (!buffer) {
+    return false;
+  }
+  std::filesystem::create_directories(destination.parent_path(), ec);
+  const std::filesystem::path temporary = OIIO::Filesystem::unique_path(
+      destination.string() + ".%%%%%%%%.tmp");
+  /* Closed and checked before the move: a short write (disk full) must not become the copy. */
+  std::ofstream file(temporary, std::ios::binary);
+  file.write(buffer.get(), std::streamsize(asset->GetSize()));
+  file.close();
+  if (!file) {
+    std::filesystem::remove(temporary, ec);
+    return false;
+  }
+  std::filesystem::rename(temporary, destination, ec);
+  if (ec) {
+    std::filesystem::remove(temporary, ec);
+    return std::filesystem::exists(destination, ec);
+  }
+  return true;
+}
+
+/* Copies rather than an ImageLoader reading through the resolver: Cycles' OIIO loader then
+ * handles these files like any other (color space, UDIM tiles, texture cache, IES and gobo files
+ * read by name), and houdini_image.cpp converts the .rat files of a package the same way (from
+ * the copy, to its own hdCycles_houdini_images directory). Reload Textures reaches this through
+ * HdCyclesMaterial::SetUdimTiles on every shader, so a changed package is copied again there. */
+std::string ResolvePackagedFile(const std::string &filename)
+{
+  /* Source of each copy, so that resolving a copy again (Reload Textures) copies a changed
+   * package again; also skips probing the tiles of a pattern again. Copies that failed, so that
+   * every sync does not open the package again (and warn), until the package changes. */
+  static std::mutex mutex;
+  static std::unordered_map<std::string, std::string> sources;
+  static std::unordered_set<std::string> failed;
+  std::string source = filename;
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (const auto it = sources.find(filename); it != sources.end()) {
+      source = it->second;
+    }
+  }
+  if (!ArIsPackageRelativePath(source)) {
+    return filename;
+  }
+
+  /* Named by the path and the outermost package's size and time, so a changed package is copied
+   * again. */
+  const std::filesystem::path package(ArSplitPackageRelativePathOuter(source).first);
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(package, ec);
+  const auto mtime = std::filesystem::last_write_time(package, ec).time_since_epoch().count();
+  MD5Hash md5;
+  md5.append(source + "|" + std::to_string(size) + "|" + std::to_string(mtime));
+  const std::filesystem::path temp = std::filesystem::temp_directory_path(ec);
+  if (ec || temp.empty()) {
+    TF_WARN("No temporary directory to copy %s from its package to", source.c_str());
+    return filename;
+  }
+  const std::filesystem::path directory = temp / "hdcycles_usdz" / md5.get_hex();
+  const std::string name =
+      std::filesystem::path(ArSplitPackageRelativePathInner(source).second).filename().string();
+  const std::string resolved = (directory / name).string();
+  const bool udim = name.find("<UDIM>") != std::string::npos;
+  const std::string token = udim ? "<UDIM>" : "<UVTILE>";
+  const bool tiles = udim || name.find(token) != std::string::npos;
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (failed.count(resolved)) {
+      return filename;
+    }
+    /* Copied before and still there (a pattern: its directory), else copied again. */
+    if (sources.count(resolved) && std::filesystem::exists(tiles ? directory : resolved, ec)) {
+      return resolved;
+    }
+  }
+
+  bool found = false;
+  if (tiles) {
+    /* The token of the innermost file name is the last one of the path.
+     * shortcut: probes tiles 1001-1100 (u1-u10, v1-v10) like UsdImaging's UDIM resolve, list the
+     * package's files when a scene has more. */
+    const size_t inPath = source.rfind(token);
+    const size_t inName = name.find(token);
+    for (int i = 0; i < 100; i++) {
+      const std::string tile = udim ? std::to_string(1001 + i) :
+                                      "u" + std::to_string(i % 10 + 1) + "_v" +
+                                          std::to_string(i / 10 + 1);
+      const std::string tileSource = std::string(source).replace(inPath, token.size(), tile);
+      const std::string tileName = std::string(name).replace(inName, token.size(), tile);
+      found |= ExtractPackagedFile(tileSource, directory / tileName);
+    }
+  }
+  else {
+    found = ExtractPackagedFile(source, directory / name);
+  }
+  const std::lock_guard<std::mutex> lock(mutex);
+  if (!found) {
+    TF_WARN("Could not read %s from its package to %s",
+            source.c_str(),
+            directory.string().c_str());
+    failed.insert(resolved);
+    return filename;
+  }
+  sources[resolved] = source;
+  return resolved;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

@@ -305,7 +305,7 @@ void PointCloud::update_gsplat_radii()
    *
    * Calculation is based on
    *
-   *     Nicolas Moenne-Loccoz et. al.
+   *     Nicolas Moenne-Loccoz et al.
    *     "3D Gaussian Ray Tracing: Fast Tracing of Particle Scenes" (2024)
    *     ACM Transactions on Graphics and SIGGRAPH Asia
    *     https://gaussiantracer.github.io/
@@ -329,9 +329,9 @@ void PointCloud::update_gsplat_radii()
   float *radius_data = get_radius_for_write();
 
   auto estimate_gsplat_radius = [](const float opacity, const float3 scale) -> float {
-    /* Minimum response of the Gaussian splat which must be captured.
-     * The value comes from the paper. */
-    constexpr float ALPHA_MIN = 0.01f;
+    /* Minimum response of the Gaussian splat which must be captured: 1/255 like 3DGS. The 0.01
+     * of the paper loses about 10% of the opacity of scans with low opacities (median 0.07). */
+    constexpr float ALPHA_MIN = 1.0f / 255.0f;
 
     if (opacity < ALPHA_MIN) {
       return 0.0f;

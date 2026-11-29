@@ -28,6 +28,8 @@ void BakeManager::set_baking(Scene *scene, const bool use)
   /* create device and update scene */
   scene->film->tag_modified();
   scene->integrator->tag_update(scene, Integrator::UPDATE_ALL);
+  /* Bake targets catch shadows also when invisible to the camera. */
+  scene->tag_shadow_catcher_modified();
 
   need_update_ = true;
 }
@@ -63,6 +65,8 @@ void BakeManager::device_update(Device * /*device*/,
   memset(kbake, 0, sizeof(*kbake));
 
   kbake->use_camera = use_camera_;
+  kbake->num_objects = int(dscene->objects.size());
+  kbake->num_triangles = int(dscene->tri_vindex.size());
 
   if (use_baking_) {
     const scoped_callback_timer timer([scene](double time) {

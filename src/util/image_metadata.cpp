@@ -18,6 +18,7 @@
 #include "util/log.h"
 #include "util/param.h"
 #include "util/path.h"
+#include "util/tbb.h"
 #include "util/types_image.h"
 
 CCL_NAMESPACE_BEGIN
@@ -121,16 +122,42 @@ size_t ImageMetaData::memory_size() const
   return width * height * pixel_memory_size();
 }
 
-void ImageMetaData::finalize(const ImageAlphaType alpha_type)
+void ImageMetaData::finalize(const ImageAlphaType alpha_type, const bool decode_srgb_tile)
 {
   /* Convert used specified color spaces to one we know how to handle. */
   colorspace = ColorSpaceManager::detect_known_colorspace(
       colorspace, colorspace_file_hint.c_str(), colorspace_file_format, is_float());
+  /* A Blender tx file is stored as make_tx tagged it: half and float files as scene linear (or
+   * scene linear sRGB). Byte files (TIFF) can not keep the tag, they are as the image would be
+   * loaded: sRGB compressed or not by the color space. */
+  if (!tile_need_conform && !ColorSpaceManager::colorspace_is_data(colorspace) &&
+      (colorspace_file_hint == u_colorspace_scene_linear.string() ||
+       colorspace_file_hint == u_colorspace_scene_linear_srgb.string()))
+  {
+    colorspace = ustring(colorspace_file_hint);
+  }
 
-  if (colorspace == u_colorspace_scene_linear || colorspace == u_colorspace_data) {
+  /* Convert the colors as stored, like OpenImageIO texture lookups do for associated alpha too,
+   * then associate unassociated alpha in scene linear. Not for Blender tx files, which are
+   * already converted. */
+  const bool scene_linear_alpha = alpha_type == IMAGE_ALPHA_AUTO_SCENE_LINEAR &&
+                                  channels != 1 && channels != 3 && tile_need_conform &&
+                                  !ColorSpaceManager::colorspace_is_data(colorspace);
+  associate_alpha_scene_linear = scene_linear_alpha && is_unassociated_alpha;
+  /* Premultiplied colors can not be stored sRGB encoded: decode on load, to half float like
+   * other conversions. Other images stay sRGB compressed, except the tiles of a UDIM set where
+   * another tile is decoded (`decode_srgb_tile`): the kernel takes the compression from the first
+   * tile (ImageManager::conform_udim_tiles). Not tx files, which are stored converted. */
+  const bool decode_srgb = alpha_type == IMAGE_ALPHA_AUTO_SCENE_LINEAR && tile_need_conform &&
+                           colorspace == u_colorspace_scene_linear_srgb &&
+                           (associate_alpha_scene_linear || decode_srgb_tile);
+
+  if ((colorspace == u_colorspace_scene_linear && !associate_alpha_scene_linear) ||
+      colorspace == u_colorspace_data)
+  {
     /* Nothing to do. */
   }
-  else if (colorspace == u_colorspace_scene_linear_srgb) {
+  else if (colorspace == u_colorspace_scene_linear_srgb && !decode_srgb) {
     /* Keep sRGB colorspace stored as sRGB, to save memory and/or loading time
      * for the common case of 8bit sRGB images like PNG. */
     is_compressible_as_srgb = true;
@@ -153,7 +180,7 @@ void ImageMetaData::finalize(const ImageAlphaType alpha_type)
   }
 
   ignore_alpha = alpha_type == IMAGE_ALPHA_IGNORE;
-  is_channel_packed = alpha_type == IMAGE_ALPHA_CHANNEL_PACKED;
+  is_channel_packed = alpha_type == IMAGE_ALPHA_CHANNEL_PACKED || scene_linear_alpha;
 
   /* No alpha conversion needed for data, associated, no alpha or channel packed. */
   if (ColorSpaceManager::colorspace_is_data(colorspace) || alpha_type == IMAGE_ALPHA_ASSOCIATED ||
@@ -180,6 +207,9 @@ void ImageMetaData::finalize(const ImageAlphaType alpha_type)
       ColorSpaceManager::to_scene_linear(
           colorspace, &average_color.x, 1, 1, 0, true, false, ignore_alpha || is_channel_packed);
     }
+  }
+  if (associate_alpha_scene_linear) {
+    average_color *= make_float4(average_color.w, average_color.w, average_color.w, 1.0f);
   }
 }
 
@@ -540,7 +570,8 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
 
     /* Associate alpha, after conversion to RGBA so it works for
      * grayscale + alpha too. */
-    if (metadata.is_unassociated_alpha && channels != 3) {
+    if (metadata.is_unassociated_alpha && !metadata.associate_alpha_scene_linear && channels != 3)
+    {
       for (int64_t j = 0; j < height; j++) {
         StorageType *pixel = pixels + j * out_y_stride;
         for (int64_t i = 0; i < width; i++, pixel += 4) {
@@ -554,17 +585,18 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
 
     /* Disable alpha if requested by the user. */
     if (metadata.ignore_alpha) {
-      for (int64_t j = 0; j < height; j++) {
+      parallel_for((int64_t)0, height, [&](const int64_t j) {
         StorageType *out_pixels = pixels + j * out_y_stride;
         for (int64_t i = 0; i < width; i++) {
           out_pixels[i * 4 + 3] = one;
         }
-      }
+      });
     }
   }
 
   if (metadata.colorspace != u_colorspace_scene_linear &&
-      metadata.colorspace != u_colorspace_scene_linear_srgb &&
+      !(metadata.colorspace == u_colorspace_scene_linear_srgb &&
+        metadata.is_compressible_as_srgb) &&
       metadata.colorspace != u_colorspace_data)
   {
     /* Convert to scene linear. */
@@ -578,13 +610,26 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
                                        metadata.ignore_alpha || metadata.is_channel_packed);
   }
 
+  /* Associate alpha in scene linear, the storage type is half or float. */
+  if (metadata.associate_alpha_scene_linear) {
+    parallel_for((int64_t)0, height, [&](const int64_t j) {
+      StorageType *pixel = pixels + j * out_y_stride;
+      for (int64_t i = 0; i < width; i++, pixel += 4) {
+        const StorageType alpha = pixel[3];
+        pixel[0] = util_image_multiply_native(pixel[0], alpha);
+        pixel[1] = util_image_multiply_native(pixel[1], alpha);
+        pixel[2] = util_image_multiply_native(pixel[2], alpha);
+      }
+    });
+  }
+
   /* Make sure we don't have buggy values. */
   if constexpr (std::is_same_v<float, StorageType> || std::is_same_v<half, StorageType>) {
     /* For RGBA buffers we put all channels to 0 if either of them is not
      * finite. This way we avoid possible artifacts caused by fully changed
      * hue. */
     if (is_rgba) {
-      for (int64_t j = 0; j < height; j++) {
+      parallel_for((int64_t)0, height, [&](const int64_t j) {
         StorageType *pixel = pixels + j * out_y_stride;
         for (int64_t i = 0; i < width; i++, pixel += 4) {
           if (!util_image_is_finite(pixel[0]) || !util_image_is_finite(pixel[1]) ||
@@ -596,17 +641,17 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
             pixel[3] = 0;
           }
         }
-      }
+      });
     }
     else {
-      for (int64_t j = 0; j < height; j++) {
+      parallel_for((int64_t)0, height, [&](const int64_t j) {
         StorageType *pixel = pixels + j * out_y_stride;
         for (int64_t i = 0; i < width; i++, pixel++) {
           if (!util_image_is_finite(pixel[0])) {
             pixel[0] = 0;
           }
         }
-      }
+      });
     }
   }
 }

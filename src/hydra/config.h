@@ -43,6 +43,8 @@ class Session;
 class SessionParams;
 class Shader;
 class ShaderGraph;
+class ShaderInput;
+class ShaderOutput;
 class ShaderNode;
 class Volume;
 }  // namespace CCL_NS

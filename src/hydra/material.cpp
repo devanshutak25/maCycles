@@ -7,7 +7,12 @@
 #ifdef WITH_HYDRA_MATERIALX
 #  include "hydra/materialx.h"
 #endif
+#ifdef WITH_HOUDINI_IMAGES
+#  include "hydra/houdini_image.h"
+#endif
+#include "hydra/dome_texture.h"
 #include "hydra/node_util.h"
+#include "hydra/parallax_occlusion.h"
 #include "hydra/session.h"
 #include "hydra/util.h"
 #ifdef WITH_OSL
@@ -15,15 +20,24 @@
 #endif
 #include "scene/scene.h"
 #include "scene/shader.h"
+// After shader.h, so that Background::set_shader uses the correct set()
+#include "scene/background.h"
 #include "scene/shader_graph.h"
+#include "session/session.h"
 #include "scene/shader_nodes.h"
+#include "scene/shader_nodes_mx.h"
 #include "util/colorspace.h"
+#include "util/log.h"
 #include "util/md5.h"
 #include "util/path.h"
 #include "util/string.h"
+#include "util/time.h"
 
 #include <pxr/base/js/json.h>
+#include <pxr/base/tf/getenv.h>
+#include <pxr/base/tf/stopwatch.h>
 #include <pxr/imaging/hd/material.h>
+#include <pxr/imaging/hd/dataSourceHash.h>
 #include <pxr/imaging/hd/materialConnectionSchema.h>
 #include <pxr/imaging/hd/materialNetworkSchema.h>
 #include <pxr/imaging/hd/materialNodeParameterSchema.h>
@@ -38,8 +52,66 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <map>
+#include <set>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+/* The session and material of the material sync on this thread, for MaterialWarning(). */
+static thread_local std::pair<HdCyclesSession *, const SdfPath *> t_warningScope = {nullptr,
+                                                                                    nullptr};
+
+void MaterialWarning(const std::string &text, const std::string &key)
+{
+  std::string message = text;
+  std::string id = key.empty() ? text : key;
+  bool first;
+  if (HdCyclesSession *const session = t_warningScope.first) {
+    /* Named by the prim being synced (node paths are relative to the material), and kept per
+     * prim: the same node name in two materials gives two warnings. */
+    const SdfPath &path = *t_warningScope.second;
+    const std::string &prim = path.GetString();
+    /* The console line starts with the full path. The render stats keep the kind of warning
+     * first and the path (its last 2 elements) after, so a deep path is not what gets cut. */
+    std::string suffix;
+    if (message.find(prim) == std::string::npos) {
+      message = prim + ": " + message;
+      suffix = " (" +
+               (path.GetPathElementCount() > 2 ?
+                    ".../" + path.GetParentPath().GetName() + "/" + path.GetName() :
+                    prim) +
+               ")";
+    }
+    id = prim + "\n" + id;
+    first = session->AddMaterialWarning(prim, id, suffix.empty() ? message : text, suffix);
+  }
+  else {
+    /* Outside a material or light sync (geometry, settings): once per process. */
+    static thread_mutex mutex;
+    static std::set<std::string> warned;
+    const std::lock_guard<thread_mutex> lock(mutex);
+    /* Bounded: past 1024 keys, warnings print again. */
+    if (warned.size() >= 1024) {
+      warned.clear();
+    }
+    first = warned.insert(id).second;
+  }
+  if (first) {
+    TF_WARN("%s", message.c_str());
+    /* husk hides TF warnings, the Cycles log reaches its output. */
+    LOG_WARNING << message;
+  }
+}
+
+MaterialWarningScope::MaterialWarningScope(HdCyclesSession *session, const SdfPath &id)
+    : _previous(std::exchange(t_warningScope, std::make_pair(session, &id)))
+{
+}
+
+MaterialWarningScope::~MaterialWarningScope()
+{
+  t_warningScope = _previous;
+}
 
 /* Normalize a material network node name to a full SdfPath. The schema may
  * provide either a full path or a bare identifier. */
@@ -346,6 +418,30 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
     (metallic)
     (fallback)
     (opacityThreshold)
+    (kma_hair)
+    (kma_fur)
+    (kma_fur_2)
+    (medulla_radius)
+    (medulla_phase)
+    (medulla_diffuse)
+    (medulla_opacity)
+    (medulla_pigment)
+    (wetness)
+    (wetness_color)
+    (wetness_ior)
+    (wetness_roughness)
+    (shift)
+    (roughnessAnisotropic)
+    (roughnessAzimuthal)
+    (roughness_advanced)
+    (base)
+    (thicknessScale)
+    (tint)
+    (diffuse)
+    (diffuseColor)
+    (in)
+    (rotation)
+    (translation)
 );
 // clang-format on
 
@@ -412,9 +508,10 @@ class UsdToCyclesMapping {
     return true;
   }
 
-  /* Add the nodes that an input needs besides its socket, once the graph is linked. */
+  /* Add the nodes that an input needs besides its socket, once the graph is linked. A node whose
+   * closure needs more nodes after it replaces `node` by the last one, for the terminals. */
   virtual void finalize(ShaderGraph * /*graph*/,
-                        ShaderNode * /*node*/,
+                        ShaderNode *& /*node*/,
                         const HdMaterialNodeParameterContainerSchema & /*params*/) const
   {
   }
@@ -432,7 +529,7 @@ class UsdToCyclesMapping {
       if (name == CyclesMaterialTokens->rgb) {
         return "color";
       }
-      /* TODO: Is there a better mapping than 'color'? */
+      /* UsdUVTexture's channels of the color, separated by UsdToCyclesTexture::channel(). */
       if (name == CyclesMaterialTokens->r || name == CyclesMaterialTokens->g ||
           name == CyclesMaterialTokens->b)
       {
@@ -460,6 +557,15 @@ class UsdToCyclesMapping {
     /* Simple mapping case */
     const auto it = _paramMap.find(name);
     return it != _paramMap.end() ? it->second.string() : name.GetString();
+  }
+
+  /* The output a USD output links from, given the one parameterName() found: for outputs that
+   * need a node after it. */
+  virtual ShaderOutput *channel(ShaderGraph * /*graph*/,
+                                ShaderOutput *output,
+                                const TfToken & /*name*/) const
+  {
+    return output;
   }
 
  private:
@@ -492,6 +598,37 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
     return UsdToCyclesMapping::parameterName(name, inputConnection, value);
   }
 
+  /* The r, g and b outputs are the channels of the color, from one Separate Color node per
+   * texture: linked to a float input, the color would convert to its luminance. A single channel
+   * texture repeats its value in all three, like the spec says (Cycles loads it as gray). */
+  ShaderOutput *channel(ShaderGraph *graph,
+                        ShaderOutput *output,
+                        const TfToken &name) const override
+  {
+    const char *socket = name == CyclesMaterialTokens->r ? "Red" :
+                         name == CyclesMaterialTokens->g ? "Green" :
+                         name == CyclesMaterialTokens->b ? "Blue" :
+                                                           nullptr;
+    if (!socket || !output) {
+      return output;
+    }
+    SeparateColorNode *separate = nullptr;
+    for (ShaderInput *link : output->links) {
+      if (link->parent->type == SeparateColorNode::get_node_type() &&
+          static_cast<SeparateColorNode *>(link->parent)->get_color_type() ==
+              NODE_COMBSEP_COLOR_RGB)
+      {
+        separate = static_cast<SeparateColorNode *>(link->parent);
+        break;
+      }
+    }
+    if (!separate) {
+      separate = graph->create_node<SeparateColorNode>();
+      graph->connect(output, separate->input("Color"));
+    }
+    return separate->output(socket);
+  }
+
   bool isInputUsed(const TfToken &name,
                    const HdMaterialNodeParameterContainerSchema & /*params*/) const override
   {
@@ -501,7 +638,7 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
   }
 
   void finalize(ShaderGraph *graph,
-                ShaderNode *node,
+                ShaderNode *&node,
                 const HdMaterialNodeParameterContainerSchema &params) const override
   {
     /* A missing file or UDIM tile reads the fallback, (0, 0, 0, 1) by default, like in Karma and
@@ -511,16 +648,16 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
     image->set_missing(make_float3(fallback[0], fallback[1], fallback[2]));
     image->set_missing_alpha(fallback[3]);
 
-    /* The outputs are the texture values times scale plus bias, e.g. to unpack normal maps.
+    /* The outputs are the texture values times scale plus bias, e.g. to unpack normal maps, also
+     * the channels of channel() after them.
      * shortcut: authored values only, a connected scale or bias is ignored; add it when an asset
      * needs it. */
     const GfVec4f scale = GetParameter(params, CyclesMaterialTokens->scale, GfVec4f(1.0f));
     const GfVec4f bias = GetParameter(params, CyclesMaterialTokens->bias, GfVec4f(0.0f));
-    if (scale == GfVec4f(1.0f) && bias == GfVec4f(0.0f)) {
-      return;
-    }
+    const bool scaled = scale != GfVec4f(1.0f) || bias != GfVec4f(0.0f);
     ShaderOutput *color = node->output("Color");
-    if (!color->links.empty()) {
+    ShaderOutput *alpha = node->output("Alpha");
+    if (scaled && !color->links.empty()) {
       VectorMathNode *math = graph->create_node<VectorMathNode>();
       math->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
       math->set_vector2(make_float3(scale[0], scale[1], scale[2]));
@@ -528,8 +665,7 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
       graph->relink(color, math->output("Vector"));
       graph->connect(color, math->input("Vector1"));
     }
-    ShaderOutput *alpha = node->output("Alpha");
-    if (!alpha->links.empty()) {
+    if (scaled && !alpha->links.empty()) {
       MathNode *math = graph->create_node<MathNode>();
       math->set_math_type(NODE_MATH_MULTIPLY_ADD);
       math->set_value2(scale[3]);
@@ -537,6 +673,10 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
       graph->relink(alpha, math->output("Value"));
       graph->connect(alpha, math->input("Value1"));
     }
+
+    /* Karma's colors have associated alpha, straight files premultiplied per texel in linear
+     * space, also when the alpha is used. The scale and bias apply to these colors. */
+    image->set_alpha_type(IMAGE_ALPHA_AUTO_SCENE_LINEAR);
   }
 };
 
@@ -572,12 +712,15 @@ class UsdToCyclesPreviewSurface : public UsdToCyclesMapping {
     if (name == CyclesMaterialTokens->ior || name == CyclesMaterialTokens->metallic) {
       return !isSpecularWorkflow(params);
     }
-    /* Applied to the opacity in finalize(). */
-    return name != CyclesMaterialTokens->opacityThreshold;
+    /* Applied to the opacity in finalize(), and as the displacement terminal. The workflow is
+     * read from the parameters (isSpecularWorkflow()). */
+    return name != CyclesMaterialTokens->opacityThreshold &&
+           name != HdMaterialTerminalTokens->displacement &&
+           name != CyclesMaterialTokens->useSpecularWorkflow;
   }
 
   void finalize(ShaderGraph *graph,
-                ShaderNode *node,
+                ShaderNode *&node,
                 const HdMaterialNodeParameterContainerSchema &params) const override
   {
     PrincipledBsdfNode *bsdf = static_cast<PrincipledBsdfNode *>(node);
@@ -653,7 +796,7 @@ class UsdToCyclesPrimvarReader : public UsdToCyclesMapping {
   }
 
   void finalize(ShaderGraph * /*graph*/,
-                ShaderNode *node,
+                ShaderNode *&node,
                 const HdMaterialNodeParameterContainerSchema &params) const override
   {
     /* Geometry without the primvar reads the fallback (e.g. 1 for a displayOpacity reader into
@@ -662,6 +805,289 @@ class UsdToCyclesPrimvarReader : public UsdToCyclesMapping {
     const GfVec4f fallback = GetFallback(params, GfVec4f(0.0f, 0.0f, 0.0f, 1.0f));
     attribute->set_missing(make_float3(fallback[0], fallback[1], fallback[2]));
     attribute->set_missing_alpha(fallback[3]);
+  }
+};
+
+/* UsdTransform2d as a point Mapping node, R * (in * S) + L: scale, then rotate counterclockwise
+ * by `rotation` degrees, both about the UV origin, then translate. */
+class UsdToCyclesTransform2d : public UsdToCyclesMapping {
+ public:
+  using UsdToCyclesMapping::UsdToCyclesMapping;
+
+  bool isInputUsed(const TfToken &name,
+                   const HdMaterialNodeParameterContainerSchema & /*params*/) const override
+  {
+    /* rotation, scale and translation are float2 or float values, applied in finalize(). */
+    return name == CyclesMaterialTokens->in;
+  }
+
+  std::string parameterName(const TfToken &name,
+                            const ShaderInput *inputConnection,
+                            VtValue *value) const override
+  {
+    if (value && name == CyclesMaterialTokens->in) {
+      const GfVec2f in = VtValue::Cast<GfVec2f>(*value).GetWithDefault(GfVec2f(0.0f));
+      *value = VtValue(GfVec3f(in[0], in[1], 0.0f));
+    }
+    if (inputConnection && name == CyclesMaterialTokens->result) {
+      return "vector";
+    }
+    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
+  }
+
+  void finalize(ShaderGraph * /*graph*/,
+                ShaderNode *&node,
+                const HdMaterialNodeParameterContainerSchema &params) const override
+  {
+    MappingNode *mapping = static_cast<MappingNode *>(node);
+    const GfVec2f scale = GetParameter(params, CyclesMaterialTokens->scale, GfVec2f(1.0f));
+    const float rotation = GetParameter(params, CyclesMaterialTokens->rotation, 0.0f);
+    const GfVec2f translation = GetParameter(
+        params, CyclesMaterialTokens->translation, GfVec2f(0.0f));
+    mapping->set_scale(make_float3(scale[0], scale[1], 1.0f));
+    mapping->set_rotation(make_float3(0.0f, 0.0f, rotation * (M_PI_F / 180.0f)));
+    mapping->set_location(make_float3(translation[0], translation[1], 0.0f));
+  }
+};
+
+/* Karma Hair (kma_hair, Chiang et al.) as the Chiang Principled Hair BSDF with melanin, with
+ * Karma's defaults. Base Color is a dye like the Principled Hair Tint, Base darkens it, Thickness
+ * Scale scales the absorption, Diffuse mixes in a Diffuse BSDF and Tint weights the result.
+ * Absorption and the hair ID and seed have no Cycles input and are ignored, Cycles' TT/TRT
+ * roughness scales are fixed at Karma's defaults. */
+class UsdToCyclesKarmaHair : public UsdToCyclesMapping {
+ public:
+  using UsdToCyclesMapping::UsdToCyclesMapping;
+
+  void initialize(ShaderNode *node) const override
+  {
+    PrincipledHairBsdfNode *hair = static_cast<PrincipledHairBsdfNode *>(node);
+    hair->set_model(NODE_PRINCIPLED_HAIR_CHIANG);
+    hair->set_parametrization(NODE_PRINCIPLED_HAIR_PIGMENT_CONCENTRATION);
+    hair->set_melanin(0.4f);
+    hair->set_melanin_redness(0.1f);
+    hair->set_offset(0.03f * M_PI_2_F);
+  }
+
+  bool isInputUsed(const TfToken &name,
+                   const HdMaterialNodeParameterContainerSchema &params) const override
+  {
+    if (name == CyclesMaterialTokens->roughnessAzimuthal) {
+      return GetParameter(params, CyclesMaterialTokens->roughnessAnisotropic, 0) != 0;
+    }
+    return hasParameterMapping(name);
+  }
+
+  std::string parameterName(const TfToken &name,
+                            const ShaderInput *inputConnection,
+                            VtValue *value) const override
+  {
+    /* Shift -1..1 is the cuticle angle -90..90 degrees, Offset is in radians. */
+    if (value && name == CyclesMaterialTokens->shift) {
+      *value = VtValue(VtValue::Cast<float>(*value).GetWithDefault(0.03f) * M_PI_2_F);
+    }
+    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
+  }
+
+  void finalize(ShaderGraph *graph,
+                ShaderNode *&node,
+                const HdMaterialNodeParameterContainerSchema &params) const override
+  {
+    PrincipledHairBsdfNode *hair = static_cast<PrincipledHairBsdfNode *>(node);
+    /* Without Roughness Anisotropic, Roughness is also the azimuthal roughness. */
+    if (GetParameter(params, CyclesMaterialTokens->roughnessAnisotropic, 0) == 0) {
+      hair->set_radial_roughness(hair->get_roughness());
+      if (ShaderOutput *link = hair->input("Roughness")->link) {
+        graph->connect(link, hair->input("Radial Roughness"));
+      }
+    }
+    if (GetParameter(params, CyclesMaterialTokens->roughness_advanced, 0) != 0) {
+      MaterialWarning("Karma Hair TT and TRT roughness scales are fixed at 0.25 and 4 in Cycles");
+    }
+
+    /* Base scales the dye towards black. Thickness Scale k scales the absorption, which is
+     * -log(1 - melanin) for the melanin and log(dye)^2 / f(roughness) for the dye: melanin
+     * becomes 1 - (1 - melanin)^k, the dye dye^sqrt(k).
+     * shortcut: authored values only, Base and Thickness Scale leave a linked Base Color or
+     * Melanin as is; add math nodes when an asset needs it. */
+    const float base = GetParameter(params, CyclesMaterialTokens->base, 1.0f);
+    const float thickness = std::max(
+        GetParameter(params, CyclesMaterialTokens->thicknessScale, 1.0f), 0.0f);
+    if (!hair->input("Tint")->link) {
+      const float3 dye = max(hair->get_tint() * base, zero_float3());
+      const float e = sqrtf(thickness);
+      hair->set_tint(make_float3(powf(dye.x, e), powf(dye.y, e), powf(dye.z, e)));
+    }
+    if (!hair->input("Melanin")->link) {
+      const float melanin = std::clamp(hair->get_melanin(), 0.0f, 1.0f);
+      hair->set_melanin(1.0f - powf(1.0f - melanin, thickness));
+    }
+
+    /* Diffuse moves the hair towards a Diffuse BSDF of Diffuse Color.
+     * shortcut: authored values only for Diffuse, Diffuse Color and Tint, like Base. */
+    ShaderOutput *closure = medulla(graph, hair, params, hair->output("BSDF"));
+    const float diffuse = std::clamp(
+        GetParameter(params, CyclesMaterialTokens->diffuse, 0.0f), 0.0f, 1.0f);
+    if (diffuse > 0.0f) {
+      const GfVec3f color = GetParameter(
+          params, CyclesMaterialTokens->diffuseColor, GfVec3f(1.0f));
+      DiffuseBsdfNode *bsdf = graph->create_node<DiffuseBsdfNode>();
+      bsdf->set_color(make_float3(color[0], color[1], color[2]));
+      MixClosureNode *mix = graph->create_node<MixClosureNode>();
+      mix->set_fac(diffuse);
+      graph->connect(closure, mix->input("Closure1"));
+      graph->connect(bsdf->output("BSDF"), mix->input("Closure2"));
+      closure = mix->output("Closure");
+    }
+    closure = wetness(graph, params, closure);
+
+    /* Tint multiplies the lighting.
+     * shortcut: closures only have scalar weights in Cycles, so the average of Tint weights the
+     * closure and values above 1 are clamped; a colored Tint only darkens. */
+    const GfVec3f tint = GetParameter(params, CyclesMaterialTokens->tint, GfVec3f(1.0f));
+    const float weight = std::clamp((tint[0] + tint[1] + tint[2]) / 3.0f, 0.0f, 1.0f);
+    if (weight < 1.0f) {
+      MixClosureNode *mix = graph->create_node<MixClosureNode>();
+      mix->set_fac(weight);
+      graph->connect(closure, mix->input("Closure2"));
+      closure = mix->output("Closure");
+    }
+    node = closure->parent;
+  }
+
+ protected:
+  /* Karma Fur's layers: under the diffuse and over it. */
+  virtual ShaderOutput *medulla(ShaderGraph * /*graph*/,
+                                PrincipledHairBsdfNode * /*hair*/,
+                                const HdMaterialNodeParameterContainerSchema & /*params*/,
+                                ShaderOutput *closure) const
+  {
+    return closure;
+  }
+  virtual ShaderOutput *wetness(ShaderGraph * /*graph*/,
+                                const HdMaterialNodeParameterContainerSchema & /*params*/,
+                                ShaderOutput *closure) const
+  {
+    return closure;
+  }
+};
+
+/* Karma Fur (kma_fur 1.0 and 2.0) as Karma Hair, plus an approximation of the medulla and the
+ * wetness layer of 2.0. Cuticle Reflectance, the extra R lobe of 1.0 and the custom cortex and
+ * medulla normals have no Cycles input and are ignored (warned). */
+class UsdToCyclesKarmaFur : public UsdToCyclesKarmaHair {
+ public:
+  /* The inputs of Karma Hair. */
+  explicit UsdToCyclesKarmaFur(const UsdToCyclesKarmaHair &hair) : UsdToCyclesKarmaHair(hair) {}
+
+ protected:
+  /* The medulla core, approximated: rays at offset h refract to the inner offset h / IOR, so a
+   * fraction min(Radius x IOR, 1) of the fiber (times Opacity) scatters in the medulla instead of
+   * the Chiang TT and TRT lobes. That part keeps the cuticle reflection R (a copy of the hair that
+   * absorbs everything inside) and adds a medulla lobe: Diffuse (back) and Translucent (forward)
+   * split by the Henyey-Greenstein Phase g as (1 - g) / 2 back, Medulla Diffuse moving it all to
+   * the back. Its color is kma_melanin's color of the cortex melanin times the dye, darkened by
+   * Medulla Pigment.
+   * shortcut: authored values only, a linked Melanin, Base Color or medulla input uses the
+   * authored or default value; per-strand randomness does not reach the medulla lobe. Compare
+   * with Karma renders. */
+  ShaderOutput *medulla(ShaderGraph *graph,
+                        PrincipledHairBsdfNode *hair,
+                        const HdMaterialNodeParameterContainerSchema &params,
+                        ShaderOutput *closure) const override
+  {
+    const auto param = [&](const TfToken &name, const float fallback) {
+      return std::clamp(GetParameter(params, name, fallback), 0.0f, 1.0f);
+    };
+    const float fraction = std::min(param(CyclesMaterialTokens->medulla_radius, 0.5f) *
+                                        std::max(hair->get_ior(), 1.0f),
+                                    1.0f) *
+                           param(CyclesMaterialTokens->medulla_opacity, 1.0f);
+    for (const char *name : {"cuticle_reflectance", "cortex_blendN", "medulla_blendN"}) {
+      const float fallback = string(name) == "cuticle_reflectance" ? 1.0f : 0.0f;
+      if (GetParameter(params, TfToken(name), fallback) != fallback) {
+        MaterialWarning(string_printf(
+            "Karma Fur input '%s' is not supported in Cycles and is ignored", name));
+      }
+    }
+    if (GetParameter(params, TfToken("color_R2"), GfVec3f(0.0f)) != GfVec3f(0.0f)) {
+      MaterialWarning(
+          "Karma Fur extra R lobe (color_R2) is not supported in Cycles and is ignored");
+    }
+    if (fraction <= 0.0f) {
+      return closure;
+    }
+
+    PrincipledHairBsdfNode *cuticle = static_cast<PrincipledHairBsdfNode *>(hair->clone(graph));
+    for (ShaderInput *in : hair->inputs) {
+      if (in->link) {
+        graph->connect(in->link, cuticle->input(in->name()));
+      }
+    }
+    cuticle->set_parametrization(NODE_PRINCIPLED_HAIR_DIRECT_ABSORPTION);
+    cuticle->set_absorption_coefficient(make_float3(1000.0f));
+
+    /* kma_melanin's color (materialx.cpp): exp(-5.969 sqrt(absorption)) of Cycles' melanin. */
+    const float melanin = -logf(std::max(1.0f - hair->get_melanin(), 0.0001f));
+    const float redness = hair->get_melanin_redness();
+    const float3 absorption = melanin * (1.0f - redness) * make_float3(0.506f, 0.841f, 1.653f) +
+                              melanin * redness * make_float3(0.343f, 0.733f, 1.924f);
+    /* Pigment 0: only the cortex absorbs, half of it; 1: the medulla as much again. */
+    const float pigment = 0.5f + 0.5f * param(CyclesMaterialTokens->medulla_pigment, 1.0f);
+    const float3 color = exp(-5.969f * pigment * sqrt(absorption)) * hair->get_tint();
+
+    const float g = std::clamp(GetParameter(params, CyclesMaterialTokens->medulla_phase, 0.0f),
+                               -1.0f,
+                               1.0f);
+    const float forward = (1.0f - param(CyclesMaterialTokens->medulla_diffuse, 0.0f)) *
+                          (1.0f + g) * 0.5f;
+    DiffuseBsdfNode *back = graph->create_node<DiffuseBsdfNode>();
+    back->set_color(color);
+    TranslucentBsdfNode *through = graph->create_node<TranslucentBsdfNode>();
+    through->set_color(color);
+    MixClosureNode *lobe = graph->create_node<MixClosureNode>();
+    lobe->set_fac(forward);
+    graph->connect(back->output("BSDF"), lobe->input("Closure1"));
+    graph->connect(through->output("BSDF"), lobe->input("Closure2"));
+    AddClosureNode *core = graph->create_node<AddClosureNode>();
+    graph->connect(cuticle->output("BSDF"), core->input("Closure1"));
+    graph->connect(lobe->output("Closure"), core->input("Closure2"));
+
+    MixClosureNode *mix = graph->create_node<MixClosureNode>();
+    mix->set_fac(fraction);
+    graph->connect(closure, mix->input("Closure1"));
+    graph->connect(core->output("Closure"), mix->input("Closure2"));
+    return mix->output("Closure");
+  }
+
+  /* Wetness (2.0): a GGX layer over all lobes, weighted by its Fresnel.
+   * shortcut: authored values only, like Diffuse. */
+  ShaderOutput *wetness(ShaderGraph *graph,
+                        const HdMaterialNodeParameterContainerSchema &params,
+                        ShaderOutput *closure) const override
+  {
+    const float weight = std::clamp(
+        GetParameter(params, CyclesMaterialTokens->wetness, 0.0f), 0.0f, 1.0f);
+    if (weight <= 0.0f) {
+      return closure;
+    }
+    const GfVec3f color = GetParameter(
+        params, CyclesMaterialTokens->wetness_color, GfVec3f(1.0f));
+    GlossyBsdfNode *wet = graph->create_node<GlossyBsdfNode>();
+    wet->set_distribution(CLOSURE_BSDF_MICROFACET_GGX_ID);
+    wet->set_color(make_float3(color[0], color[1], color[2]));
+    wet->set_roughness(GetParameter(params, CyclesMaterialTokens->wetness_roughness, 0.01f));
+    FresnelNode *fresnel = graph->create_node<FresnelNode>();
+    fresnel->set_IOR(GetParameter(params, CyclesMaterialTokens->wetness_ior, 1.333f));
+    MathNode *fac = graph->create_node<MathNode>();
+    fac->set_math_type(NODE_MATH_MULTIPLY);
+    fac->set_value2(weight);
+    graph->connect(fresnel->output("Fac"), fac->input("Value1"));
+    MixClosureNode *mix = graph->create_node<MixClosureNode>();
+    graph->connect(fac->output("Value"), mix->input("Fac"));
+    graph->connect(closure, mix->input("Closure1"));
+    graph->connect(wet->output("BSDF"), mix->input("Closure2"));
+    return mix->output("Closure");
   }
 };
 
@@ -691,6 +1117,23 @@ class UsdToCycles {
       }};
   const UsdToCyclesPrimvarReader UsdPrimvarReader = {
       "attribute", {{TfToken("varname"), ustring("attribute")}}};
+  const UsdToCyclesTransform2d UsdTransform2d = {"mapping",
+                                                 {{CyclesMaterialTokens->in, ustring("vector")}}};
+  const UsdToCyclesKarmaHair KarmaHair = {
+      "principled_hair_bsdf",
+      {
+          {TfToken("baseColor"), ustring("tint")},
+          {TfToken("melanin"), ustring("melanin")},
+          {TfToken("melaninRedness"), ustring("melanin_redness")},
+          {TfToken("melaninRandomize"), ustring("random_color")},
+          {CyclesMaterialTokens->shift, ustring("offset")},
+          {CyclesMaterialTokens->ior, ustring("ior")},
+          {TfToken("roughness"), ustring("roughness")},
+          {CyclesMaterialTokens->roughnessAzimuthal, ustring("radial_roughness")},
+          {TfToken("roughnessRandomize"), ustring("random_roughness")},
+          {TfToken("coat"), ustring("coat")},
+      }};
+  const UsdToCyclesKarmaFur KarmaFur{KarmaHair};
 
  public:
   const UsdToCyclesMapping *findUsd(const TfToken &usdNodeType)
@@ -700,6 +1143,17 @@ class UsdToCycles {
     }
     if (usdNodeType == CyclesMaterialTokens->UsdUVTexture) {
       return &UsdUVTexture;
+    }
+    if (usdNodeType == CyclesMaterialTokens->kma_hair) {
+      return &KarmaHair;
+    }
+    if (usdNodeType == CyclesMaterialTokens->kma_fur ||
+        usdNodeType == CyclesMaterialTokens->kma_fur_2)
+    {
+      return &KarmaFur;
+    }
+    if (usdNodeType == CyclesMaterialTokens->UsdTransform2d) {
+      return &UsdTransform2d;
     }
     if (usdNodeType == CyclesMaterialTokens->UsdPrimvarReader_float ||
         usdNodeType == CyclesMaterialTokens->UsdPrimvarReader_float2 ||
@@ -794,12 +1248,115 @@ static ShaderOutput *FindOutput(ShaderNode *node, const std::string &name)
 
 }  // namespace
 
-/* Settings like Blender's Material Properties > Settings, from "config:cycles:<socket>"
- * attributes of the material prim (Houdini's Cycles Material Builder authors them). Unset
- * settings get the Cycles defaults, which are Blender's. */
-static void ApplyMaterialSettings(Shader *shader, const HdMaterialNetworkSchema &network)
+/* Karma Material Properties (kma_material_properties): Houdini's Material Library LOP authors them
+ * as "karma:<property>" inputs on the shaders of the terminals. Returns the Cycles material
+ * settings of those that have one, used when the setting is not authored; the others are ignored
+ * with a warning, once per property. */
+static std::map<std::string, VtValue> GetKarmaMaterialSettings(
+    const SdfPath &id, const HdMaterialNetworkSchema &network)
 {
-  static const char *const settings[] = {"displacement_method",
+  std::map<std::string, VtValue> settings;
+  const HdMaterialNodeContainerSchema nodes = network.GetNodes();
+  const HdMaterialConnectionContainerSchema terminals = network.GetTerminals();
+  if (!nodes || !terminals) {
+    return settings;
+  }
+  /* Once per material, property and kind of message: the stats count each material. */
+  const auto warn = [&](const std::string &key, const TfToken &name, const char *reason) {
+    MaterialWarning(string_printf("Material %s: Karma material property %s is ignored (%s)",
+                                  id.GetText(),
+                                  name.GetText(),
+                                  reason),
+                    "karma:" + id.GetString() + ":" + key);
+  };
+  /* The surface shader's properties win over the volume's and displacement's. */
+  TfTokenVector order = terminals.GetNames();
+  std::stable_partition(order.begin(), order.end(), [](const TfToken &terminal) {
+    return terminal == HdMaterialTerminalTokens->surface;
+  });
+  for (const TfToken &terminal : order) {
+    const HdTokenDataSourceHandle upstream = terminals.Get(terminal).GetUpstreamNodePath();
+    const HdMaterialNodeParameterContainerSchema params =
+        upstream ? nodes.Get(upstream->GetTypedValue(0.0f)).GetParameters() :
+                   HdMaterialNodeParameterContainerSchema(nullptr);
+    if (!params) {
+      continue;
+    }
+    for (const TfToken &name : params.GetNames()) {
+      if (!name.GetString().starts_with("karma:")) {
+        continue;
+      }
+      const HdSampledDataSourceHandle ds = params.Get(name).GetValue();
+      const VtValue value = ds ? ds->GetValue(0.0f) : VtValue();
+      const std::string property = name.GetString().substr(6);
+      if (value.IsEmpty() && (property == "treat_as_lightsource" || property == "volumesteprate" ||
+                              property == "dielectricpriority"))
+      {
+        warn(property + ":connected", name, "a connection is not supported");
+        continue;
+      }
+      if (property == "treat_as_lightsource") {
+        /* Efficient Emission Sampling: No, Yes (as a light, both sides), Auto. */
+        static const char *const methods[] = {"none", "front_back", "auto"};
+        const int method = value.CanCast<int>() ? VtValue::Cast<int>(value).UncheckedGet<int>() :
+                                                  -1;
+        if (method >= 0 && method <= 2) {
+          settings.emplace("emission_sampling_method", VtValue(std::string(methods[method])));
+        }
+        else {
+          warn(property + ":invalid", name, "not an integer 0 (No), 1 (Yes) or 2 (Auto)");
+        }
+        continue;
+      }
+      if (property == "volumesteprate") {
+        /* Karma samples `rate` times per voxel, Cycles steps `rate` voxels. */
+        const float rate = value.CanCast<float>() ?
+                               VtValue::Cast<float>(value).UncheckedGet<float>() :
+                               0.0f;
+        if (rate > 0.0f) {
+          settings.emplace("volume_step_rate", VtValue(1.0f / rate));
+        }
+        else {
+          warn(property + ":invalid", name, "not a number above 0");
+        }
+        continue;
+      }
+      if (property == "dielectricpriority") {
+        if (value.CanCast<int>()) {
+          settings.emplace(
+              "volume_stack_priority",
+              VtValue(KarmaDielectricPriority(VtValue::Cast<int>(value).UncheckedGet<int>())));
+        }
+        else {
+          warn(property + ":invalid", name, "not an integer");
+        }
+        continue;
+      }
+      warn(property,
+           name,
+           property == "volumeuniform" ?
+               "Cycles finds homogeneous volumes from the shader, it has no setting for them" :
+               "no Cycles equivalent");
+    }
+  }
+  return settings;
+}
+
+/* Settings like Blender's Material Properties > Settings, from "config:cycles:<socket>"
+ * attributes of the material prim (Houdini's Cycles Material Builder authors them), else from
+ * Karma Material Properties. Unset settings get the Cycles defaults, which are Blender's, except
+ * that the displacement of non-Cycles networks (MaterialX, UsdPreviewSurface) displaces the
+ * surface as in Karma (with bump mapping for details finer than the dicing). */
+static void ApplyMaterialSettings(HdCyclesSession *session,
+                                  Shader *shader,
+                                  const SdfPath &id,
+                                  const HdMaterialNetworkSchema &network,
+                                  const bool cyclesNetwork)
+{
+  const std::map<std::string, VtValue> karma = GetKarmaMaterialSettings(id, network);
+  static const char *const settings[] = {"pass_id",
+                                         "volume_stack_priority",
+                                         "displacement_method",
                                          "emission_sampling_method",
                                          "use_transparent_shadow",
                                          "use_bump_map_correction",
@@ -812,8 +1369,19 @@ static void ApplyMaterialSettings(Shader *shader, const HdMaterialNetworkSchema 
     const HdSampledDataSourceHandle value = config ?
                                                 config.Get(TfToken(string("cycles:") + name)) :
                                                 nullptr;
+    const auto karmaIt = karma.find(name);
+    if (socket->name == "volume_stack_priority") {
+      /* Dielectrics without a Karma priority take Karma's default, see UpdateObjectSettings(). */
+      session->SetKarmaDielectricPriority(id, !value && karmaIt != karma.end());
+    }
     if (value) {
       SetNodeValue(shader, *socket, value->GetValue(0.0f));
+    }
+    else if (karmaIt != karma.end()) {
+      SetNodeValue(shader, *socket, karmaIt->second);
+    }
+    else if (!cyclesNetwork && socket->name == "displacement_method") {
+      shader->set_displacement_method(DISPLACE_BOTH);
     }
     else {
       shader->set_default_value(*socket);
@@ -821,26 +1389,193 @@ static void ApplyMaterialSettings(Shader *shader, const HdMaterialNetworkSchema 
   }
 }
 
-static void AddInstanceIdAOV(ShaderGraph *graph)
+void HdCyclesMaterial::AddIdAOVs(ShaderGraph *graph)
 {
-  /* Instance AOV is provided for every network, to make picking work. */
-  const ustring instanceId(HdAovTokens->instanceId.GetString());
+  /* Instance and prim ID AOVs are provided for every network, to make picking work. They are
+   * object attributes (HdCyclesGeometry::InitializeInstance). */
+  for (const TfToken &aov : {HdAovTokens->instanceId, HdAovTokens->primId}) {
+    const ustring name(aov.GetString());
 
-  OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
-  aovNode->set_name(instanceId);
+    OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
+    aovNode->set_name(name);
 
-  AttributeNode *instanceIdNode = graph->create_node<AttributeNode>();
-  instanceIdNode->set_attribute(instanceId);
+    AttributeNode *attributeNode = graph->create_node<AttributeNode>();
+    attributeNode->set_attribute(name);
 
-  graph->connect(instanceIdNode->output("Fac"), aovNode->input("Value"));
+    graph->connect(attributeNode->output("Fac"), aovNode->input("Value"));
+  }
+}
+
+ShaderNode *HdCyclesMaterial::AddKarmaAOV(ShaderGraph *graph, const string &name)
+{
+  /* Cycles adds the values of all AOV outputs of a name. */
+  for (ShaderNode *node : graph->nodes) {
+    if (node->type->name == "aov_output" &&
+        static_cast<OutputAOVNode *>(node)->get_name() == name)
+    {
+      return nullptr;
+    }
+  }
+  /* The render var of the AOV would show that pass (also with source type "raw", which the
+   * Cycles render vars use for their passes), and the AOV output is removed. */
+  if (HdCyclesSession::GetPassType(TfToken(name)) != PASS_NONE) {
+    /* Once per name, not on every rebuild of every material. */
+    static thread_mutex mutex;
+    static std::set<string> warned;
+    const std::lock_guard<thread_mutex> lock(mutex);
+    if (warned.insert(name).second) {
+      TF_WARN("AOV '%s' has the name of a Cycles or Hydra pass, which its render var shows",
+              name.c_str());
+    }
+  }
+  OutputAOVNode *aov = graph->create_node<OutputAOVNode>();
+  aov->set_name(ustring(name));
+  return aov;
+}
+
+namespace {
+
+const char *const kGeometryAOVs[] = {
+    "ray:hitNg",
+    "ray:hitN_facing",
+    "ray:hitNg_facing",
+    "ray:hitN_facingratio",
+    "ray:hitNg_facingratio",
+    "ray:hitP_camera",
+    "ray:hitN_camera",
+    "ray:hitNg_camera",
+    "ray:hitdist",
+    "ray:direction",
+    "ray:primid",
+    "ray:element",
+    "ray:hituv",
+};
+
+/* Karma's geometry value `name` of the primary hit, from the Geometry node. */
+void AddGeometryAOV(ShaderGraph *graph, OutputAOVNode *aovNode, const string &name)
+{
+  /* The polygon (face) index plus one, which ID AOVs subtract (-1 for the background). Curves
+   * and points have none: -1 like the background. Karma's ray:element is the same polygon
+   * index, 0 for curves and the background (output driver). */
+  if (name == "ray:primid" || name == "ray:element" || name == "ray:hituv") {
+    graph->connect(HdCyclesMaterial::AddKarmaFaceValue(graph, name),
+                   aovNode->input(name == "ray:hituv" ? "Color" : "Value"));
+    return;
+  }
+  /* World distance from the camera ray's origin to the hit. */
+  if (name == "ray:hitdist") {
+    LightPathNode *lightPath = graph->create_node<LightPathNode>();
+    graph->connect(lightPath->output("Ray Length"), aovNode->input("Value"));
+    graph->connect(lightPath->output("Ray Length"), aovNode->input("Color"));
+    return;
+  }
+
+  GeometryNode *geometry = graph->create_node<GeometryNode>();
+  ShaderOutput *normal = geometry->output(name.find("Ng") != string::npos ? "True Normal" :
+                                                                            "Normal");
+
+  if (string_endswith(name, "_facingratio")) {
+    VectorMathNode *dot = graph->create_node<VectorMathNode>();
+    dot->set_math_type(NODE_VECTOR_MATH_DOT_PRODUCT);
+    graph->connect(normal, dot->input("Vector1"));
+    graph->connect(geometry->output("Incoming"), dot->input("Vector2"));
+    MathNode *abs = graph->create_node<MathNode>();
+    abs->set_math_type(NODE_MATH_ABSOLUTE);
+    graph->connect(dot->output("Value"), abs->input("Value1"));
+    graph->connect(abs->output("Value"), aovNode->input("Value"));
+    graph->connect(abs->output("Value"), aovNode->input("Color"));
+    return;
+  }
+
+  ShaderOutput *vector = normal;
+  if (name == "ray:hitP_camera") {
+    vector = geometry->output("Position");
+  }
+  else if (name == "ray:direction") {
+    /* The camera ray's direction (world), Incoming points back along it. */
+    VectorMathNode *negate = graph->create_node<VectorMathNode>();
+    negate->set_math_type(NODE_VECTOR_MATH_SCALE);
+    negate->set_scale(-1.0f);
+    graph->connect(geometry->output("Incoming"), negate->input("Vector1"));
+    vector = negate->output("Vector");
+  }
+  else if (!string_endswith(name, "_facing")) {
+    /* Cycles flips the normals of back faces toward the ray, Karma's N and Ng are not flipped:
+     * times 1 - 2 * backfacing. */
+    MathNode *sign = graph->create_node<MathNode>();
+    sign->set_math_type(NODE_MATH_MULTIPLY_ADD);
+    sign->set_value2(-2.0f);
+    sign->set_value3(1.0f);
+    graph->connect(geometry->output("Backfacing"), sign->input("Value1"));
+    VectorMathNode *scale = graph->create_node<VectorMathNode>();
+    scale->set_math_type(NODE_VECTOR_MATH_SCALE);
+    graph->connect(normal, scale->input("Vector1"));
+    graph->connect(sign->output("Value"), scale->input("Scale"));
+    vector = scale->output("Vector");
+  }
+
+  if (string_endswith(name, "_camera")) {
+    VectorTransformNode *transform = graph->create_node<VectorTransformNode>();
+    transform->set_transform_type(name == "ray:hitP_camera" ? NODE_VECTOR_TRANSFORM_TYPE_POINT :
+                                                              NODE_VECTOR_TRANSFORM_TYPE_NORMAL);
+    transform->set_convert_from(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_WORLD);
+    transform->set_convert_to(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_CAMERA);
+    graph->connect(vector, transform->input("Vector"));
+    /* Cycles' camera looks down +Z, USD's (and Karma's camera space) down -Z. */
+    VectorMathNode *flip = graph->create_node<VectorMathNode>();
+    flip->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
+    flip->set_vector2(make_float3(1.0f, 1.0f, -1.0f));
+    graph->connect(transform->output("Vector"), flip->input("Vector1"));
+    vector = flip->output("Vector");
+  }
+
+  graph->connect(vector, aovNode->input("Color"));
+}
+
+}  // namespace
+
+ShaderOutput *HdCyclesMaterial::AddKarmaFaceValue(ShaderGraph *graph, const string &name)
+{
+  if (name != "ray:hituv") {
+    AttributeNode *attribute = graph->create_node<AttributeNode>();
+    attribute->set_attribute(ustring(kFaceIndexAttribute));
+    return attribute->output("Fac");
+  }
+  /* Karma's face parameters: the corner attribute of meshes (mesh.cpp), (0, along the whole
+   * curve) on curves. Each is 0 on the other geometry type, so their sum. Points get 0. */
+  AttributeNode *attribute = graph->create_node<AttributeNode>();
+  attribute->set_attribute(ustring(kHitUvAttribute));
+  HairInfoNode *hairInfo = graph->create_node<HairInfoNode>();
+  CombineXYZNode *curve = graph->create_node<CombineXYZNode>();
+  graph->connect(hairInfo->output("Intercept"), curve->input("Y"));
+  VectorMathNode *add = graph->create_node<VectorMathNode>();
+  add->set_math_type(NODE_VECTOR_MATH_ADD);
+  graph->connect(attribute->output("Vector"), add->input("Vector1"));
+  graph->connect(curve->output("Vector"), add->input("Vector2"));
+  return add->output("Vector");
+}
+
+bool HdCyclesMaterial::IsGeometryAOV(const string &sourceName)
+{
+  return std::find(std::begin(kGeometryAOVs), std::end(kGeometryAOVs), sourceName) !=
+         std::end(kGeometryAOVs);
 }
 
 void HdCyclesMaterial::AddPrimvarAOVs(ShaderGraph *graph,
-                                      const std::vector<std::pair<string, string>> &aovs)
+                                      const std::vector<std::pair<string, string>> &aovs,
+                                      const bool world)
 {
   for (const auto &[passName, primvar] : aovs) {
+    if (world && IsGeometryAOV(primvar)) {
+      continue;
+    }
     OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
     aovNode->set_name(ustring(passName));
+
+    if (IsGeometryAOV(primvar)) {
+      AddGeometryAOV(graph, aovNode, primvar);
+      continue;
+    }
 
     AttributeNode *attributeNode = graph->create_node<AttributeNode>();
     attributeNode->set_attribute(ustring(primvar));
@@ -854,13 +1589,37 @@ void HdCyclesMaterial::AddPrimvarAOVs(ShaderGraph *graph,
  * to it on disk. shortcut: only the <UDIM> token, add <UVTILE> when a scene uses it. */
 void HdCyclesMaterial::SetUdimTiles(ShaderGraph *graph)
 {
+  /* Files inside USDZ packages and Houdini's .rat textures, as files OpenImageIO reads (before the
+   * UDIM tiles are listed). */
+  const auto resolve = [](auto *node) {
+    std::string filename = ResolvePackagedFile(node->get_filename().string());
+#ifdef WITH_HOUDINI_IMAGES
+    filename = HdCycles::ResolveHoudiniImage(filename);
+#endif
+    node->set_filename(ustring(filename));
+  };
+  for (ShaderNode *node : graph->nodes) {
+    if (node->type == ImageTextureNode::get_node_type()) {
+      resolve(static_cast<ImageTextureNode *>(node));
+    }
+    else if (node->type == EnvironmentTextureNode::get_node_type()) {
+      resolve(static_cast<EnvironmentTextureNode *>(node));
+    }
+    else if (node->type == IESLightNode::get_node_type()) {
+      IESLightNode *ies = static_cast<IESLightNode *>(node);
+      ies->set_filename(ustring(ResolvePackagedFile(ies->get_filename().string())));
+    }
+  }
   for (ShaderNode *node : graph->nodes) {
     if (node->type != ImageTextureNode::get_node_type()) {
       continue;
     }
     ImageTextureNode *image = static_cast<ImageTextureNode *>(node);
     const string filename = image->get_filename().string();
-    const size_t udim = filename.find("<UDIM>");
+    /* Mari's <UDIM> (1001, 1002, ...) or Mudbox's <UVTILE> (u1_v1, u2_v1, ...) tiles. */
+    const bool uvtile = filename.find("<UVTILE>") != string::npos;
+    const string token = uvtile ? "<UVTILE>" : "<UDIM>";
+    const size_t udim = filename.find(token);
     if (udim == string::npos) {
       continue;
     }
@@ -876,13 +1635,32 @@ void HdCyclesMaterial::SetUdimTiles(ShaderGraph *graph)
     const size_t slash = filename.find_last_of("/\\", udim);
     const size_t start = (slash == string::npos) ? 0 : slash + 1;
     const string prefix = fold(filename.substr(start, udim - start));
-    const string suffix = fold(filename.substr(udim + strlen("<UDIM>")));
+    const string suffix = fold(filename.substr(udim + token.size()));
     std::vector<string> files;
     OIIO::Filesystem::get_directory_entries(path_dirname(filename), files);
 
     array<int> tiles;
     for (const string &file : files) {
       const string name = fold(path_filename(file));
+      if (uvtile) {
+        /* u<U>_v<V>: tile 1001 + (U - 1) + 10 (V - 1), U in 1..10. */
+        if (name.size() <= prefix.size() + suffix.size() || !string_startswith(name, prefix) ||
+            !string_endswith(name, suffix))
+        {
+          continue;
+        }
+        const string middle = name.substr(prefix.size(),
+                                          name.size() - prefix.size() - suffix.size());
+        int u = 0;
+        int v = 0;
+        char end = 0;
+        if (std::sscanf(middle.c_str(), "u%d_v%d%c", &u, &v, &end) == 2 && u >= 1 && u <= 10 &&
+            v >= 1)
+        {
+          tiles.push_back_slow(1001 + (u - 1) + 10 * (v - 1));
+        }
+        continue;
+      }
       if (name.size() != prefix.size() + 4 + suffix.size() || !string_startswith(name, prefix) ||
           !string_endswith(name, suffix))
       {
@@ -912,6 +1690,65 @@ HdDirtyBits HdCyclesMaterial::GetInitialDirtyBitsMask() const
   return DirtyBits::DirtyResource | DirtyBits::DirtyParams;
 }
 
+/* Cycles' sky and environment textures have their pole on +Z and their center on +X, USD dome
+ * lights on their +Y and +Z, like the dome light textures (light.cpp): look up light space
+ * (x, y, z) as (z, x, y), in the texture mapping, so that Cycles still samples the sun of a sky
+ * texture directly (LightManager::device_update_background).
+ * Texture Mapping parameters set on such a node apply after this, in the texture's space (like
+ * Blender): the rotation then goes into a Mapping node before the node instead. */
+static float3 EulerAngles(const Transform &r)
+{
+  /* Euler angles of transform_euler() (Z * Y * X) and the Mapping node. */
+  return make_float3(
+      atan2f(r.z.y, r.z.z), asinf(clamp(-r.z.x, -1.0f, 1.0f)), atan2f(r.y.x, r.x.x));
+}
+
+static void OrientWorldTextures(ShaderGraph *graph, const Transform &lightRotation)
+{
+  const Transform swap = make_transform(0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0);
+  /* swap * inverse(light) = r * swap. */
+  const Transform r = swap * transform_inverse(lightRotation) * transform_inverse(swap);
+  const float3 euler = EulerAngles(r);
+  const vector<ShaderNode *> nodes(graph->nodes.begin(), graph->nodes.end());
+  for (ShaderNode *node : nodes) {
+    if (node->type != SkyTextureNode::get_node_type() &&
+        node->type != EnvironmentTextureNode::get_node_type())
+    {
+      continue;
+    }
+    TextureMapping &mapping = static_cast<TextureNode *>(node)->tex_mapping;
+    if (!mapping.skip()) {
+      /* The node's default vector (sky: Generated, environment: Position, both the direction in
+       * the world) through the rotation. Sky sun sampling then falls back to the map. */
+      ShaderInput *vectorIn = node->input("Vector");
+      ShaderOutput *source = vectorIn->link;
+      if (source) {
+        graph->disconnect(vectorIn);
+      }
+      else if (vectorIn->flags() & SocketType::LINK_POSITION) {
+        source = graph->create_node<GeometryNode>()->output("Position");
+      }
+      else {
+        source = graph->create_node<TextureCoordinateNode>()->output("Generated");
+      }
+      MappingNode *orient = graph->create_node<MappingNode>();
+      orient->set_mapping_type(NODE_MAPPING_TYPE_VECTOR);
+      orient->set_rotation(EulerAngles(r * swap));
+      graph->connect(source, orient->input("Vector"));
+      graph->connect(orient->output("Vector"), vectorIn);
+      continue;
+    }
+    mapping.type = TextureMapping::VECTOR;
+    mapping.translation = zero_float3();
+    mapping.rotation = euler;
+    mapping.scale = one_float3();
+    mapping.x_mapping = TextureMapping::Z;
+    mapping.y_mapping = TextureMapping::X;
+    mapping.z_mapping = TextureMapping::Y;
+    mapping.use_minmax = false;
+  }
+}
+
 void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
                             HdRenderParam *renderParam,
                             HdDirtyBits *dirtyBits)
@@ -924,50 +1761,83 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
   const bool dirtyResource = (*dirtyBits & DirtyBits::DirtyResource);
 
   const SdfPath &id = GetId();
+  HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
 
   if (dirtyResource || dirtyParams) {
-    const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
-    const HdContainerDataSourceHandle &primDs = prim.dataSource;
-
-    HdMaterialSchema matSchema = HdMaterialSchema::GetFromParent(primDs);
     /* Prefer cycles network if it exists, then MaterialX, otherwise use universal network. */
-    HdMaterialNetworkSchema network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles);
+    const auto getNetwork = [](const HdMaterialSchema &matSchema) {
+      HdMaterialNetworkSchema network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles);
 #ifdef WITH_HYDRA_MATERIALX
-    for (const TfToken &context : MaterialXRenderContexts()) {
-      if (!network) {
-        network = matSchema.GetMaterialNetwork(context);
+      for (const TfToken &context : MaterialXRenderContexts()) {
+        if (!network) {
+          network = matSchema.GetMaterialNetwork(context);
+        }
       }
-    }
 #endif
-    if (!network) {
-      network = matSchema.GetMaterialNetwork();
-    }
-#ifdef WITH_HYDRA_MATERIALX
-    const bool isMaterialX = network && IsMaterialXNetwork(network);
-#endif
+      if (!network) {
+        network = matSchema.GetMaterialNetwork();
+      }
+      return network;
+    };
 
-    const SceneLock lock(renderParam);
+    const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
+    HdMaterialSchema matSchema = HdMaterialSchema::GetFromParent(prim.dataSource);
+    HdMaterialNetworkSchema network = getNetwork(matSchema);
 
-    unique_ptr<ShaderGraph> graph;
-    if (!network) {
-      TF_WARN("Could not get a material network for %s.", id.GetText());
+    /* The viewport does not wait for the session thread's scene update (a light tree can take
+     * most of a second) to edit an existing material: like Blender's viewport sync, which skips
+     * while the scene is locked, it asks for this material's sync again (SendResync, after this
+     * sync) and leaves the dirty bits. Batch renders and the first sync (geometry binds _shader)
+     * wait, and so does an edit deferred for 2 s already (no endless retries). */
+    const bool tryLock = _shader && session->CanDeferSync(_deferredSince);
+    const SceneLock lock(renderParam, tryLock);
+    if (!lock.OwnsLock()) {
+      if (_deferredSince == 0.0) {
+        _deferredSince = time_dt();
+      }
+      session->RequestMaterialResync(id.GetString());
+      return;
     }
-    else {
+    _deferredSince = 0.0;
+
+    /* MaterialWarning() lists the warnings of this sync in the session's render stats, instead
+     * of those of the previous sync. */
+    session->ClearMaterialWarnings(id.GetString());
+    const MaterialWarningScope warningScope(session, id);
+
+    /* HD_CYCLES_TIMING_MATERIALS: print the translation time of each material sync. */
+    static const bool printTiming = TfGetenvBool("HD_CYCLES_TIMING_MATERIALS", false);
+    TfStopwatch timer;
+    TfStopwatch graphTimer;
+    timer.Start();
+
+    const auto buildGraph = [&](const SdfPath &path,
+                                const HdMaterialNetworkSchema &pathNetwork,
+                                const HdContainerDataSourceHandle &primDs) {
+      unique_ptr<ShaderGraph> graph;
+      if (!pathNetwork) {
+        TF_WARN("Could not get a material network for %s.", path.GetText());
+        return graph;
+      }
 #ifdef WITH_HYDRA_MATERIALX
-      if (isMaterialX) {
+      if (IsMaterialXNetwork(pathNetwork)) {
         /* The node map is only for native networks. */
         _nodes.clear();
-        graph = BuildMaterialXShaderGraph(id, network, primDs);
+        graph = BuildMaterialXShaderGraph(path, pathNetwork, primDs);
       }
       else
 #endif
       {
-        graph = BuildShaderGraph(network, lock.scene);
+        graph = BuildShaderGraph(path, pathNetwork, primDs, lock.scene);
       }
       if (!graph) {
-        TF_WARN("Could not build a shader graph for %s.", id.GetText());
+        TF_WARN("Could not build a shader graph for %s.", path.GetText());
       }
-    }
+      return graph;
+    };
+    graphTimer.Start();
+    unique_ptr<ShaderGraph> graph = buildGraph(id, network, prim.dataSource);
+    graphTimer.Stop();
 
     if (!graph) {
       /* Default shader if translation failed, so something is visible. */
@@ -976,25 +1846,124 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
     }
 
+    const HdCyclesSession::WorldMaterial *const world = session->GetWorldOf(id.GetString());
+    const Transform *const worldRotation = world ? &world->rotation : nullptr;
+
+    /* The cycles:material_override render setting: surfaces render as clay or as another
+     * material, like Blender's View Layer Material Override. World materials and materials
+     * without a surface (volumes) keep theirs. */
+    const std::string materialOverride = session->GetMaterialOverride();
+    if (materialOverride == id.GetString()) {
+      /* The other materials build this graph: rebuild them when it changed (a sync without a
+       * change, e.g. of an unchanged time sample, rebuilds none), not in the sync of the resync
+       * this requests, which would request another one. */
+      const size_t hash = HdDataSourceHash(matSchema.GetContainer(), 0.0f, 0.0f);
+      if (hash != _overrideHash && !session->materialsResyncing) {
+        session->RequestResync(true, false);
+      }
+      /* Prims without a material too (in the resync after an override change, which reset the
+       * default surface). Its own graph: a graph belongs to one shader. */
+      if (hash != _overrideHash || session->materialsResyncing) {
+        session->UpdateDefaultSurface(buildGraph(id, network, prim.dataSource));
+      }
+      _overrideHash = hash;
+    }
+    ShaderInput *const surface = graph->output()->input("Surface");
+    if (!materialOverride.empty() && materialOverride != id.GetString() && !worldRotation &&
+        surface->link)
+    {
+      if (materialOverride == "clay") {
+        /* Only the surface: displacement and volumes keep the shapes of the beauty render. */
+        graph->disconnect(surface);
+        graph->connect(graph->create_node<DiffuseBsdfNode>()->output("BSDF"), surface);
+      }
+      else if (SdfPath::IsValidPathString(materialOverride)) {
+        const SdfPath overrideId(materialOverride);
+        const HdSceneIndexPrim overridePrim = GetPrim(sceneDelegate, overrideId);
+        if (overridePrim.primType == HdPrimTypeTokens->material) {
+          const HdMaterialSchema overrideSchema = HdMaterialSchema::GetFromParent(
+              overridePrim.dataSource);
+          const HdMaterialNetworkSchema overrideNetwork = getNetwork(overrideSchema);
+          if (unique_ptr<ShaderGraph> overrideGraph = buildGraph(
+                  overrideId, overrideNetwork, overridePrim.dataSource))
+          {
+            graph = std::move(overrideGraph);
+            matSchema = overrideSchema;
+            network = overrideNetwork;
+          }
+        }
+      }
+    }
+
     SetUdimTiles(graph.get());
-    AddInstanceIdAOV(graph.get());
-    AddPrimvarAOVs(graph.get(), static_cast<HdCyclesSession *>(renderParam)->GetPrimvarAovs());
+    if (worldRotation) {
+      OrientWorldTextures(graph.get(), *worldRotation);
+      HdCyclesSession::AdjustWorld(graph.get(), exp2f(world->exposure), world->saturation);
+      session->ExpandDomeTextures(graph.get(), *world);
+    }
+    AddIdAOVs(graph.get());
+    AddPrimvarAOVs(graph.get(),
+                   static_cast<HdCyclesSession *>(renderParam)->GetPrimvarAovs(),
+                   worldRotation != nullptr);
 
     const bool existed = _shader != nullptr;
     if (!_shader) {
       _shader = lock.scene->create_node<Shader>();
       // Cryptomatte material name
       _shader->name = id.GetString();
+      /* A dome light may use the material as world since before it existed. */
+      if (worldRotation) {
+        static_cast<HdCyclesSession *>(renderParam)->lightsChanged = true;
+      }
     }
 
     const AttributeRequestSet attributes = _shader->attributes;
+    /* What makes a static BVH (final renders) skip applying the transform of the geometry. */
+    const auto staticBvhInputs = [](const Shader *shader) {
+      ShaderGraph *graph = shader->graph.get();
+      if (!graph) {
+        return std::pair(false, false);
+      }
+      const bool displacement = shader->get_displacement_method() != DISPLACE_BUMP &&
+                                graph->output()->input("Displacement")->link != nullptr;
+      bool bssrdf = false;
+      for (ShaderNode *node : graph->nodes) {
+        bssrdf |= node->has_surface_bssrdf();
+      }
+      return std::pair(displacement, bssrdf);
+    };
+    const auto oldStaticBvhInputs = staticBvhInputs(_shader);
     /* Before the graph: set_graph() hashes the displacement for the displacement method. */
-    ApplyMaterialSettings(_shader, network);
+    ApplyMaterialSettings(static_cast<HdCyclesSession *>(renderParam),
+                          _shader,
+                          id,
+                          network,
+                          bool(matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles)));
+    if (worldRotation) {
+      static_cast<HdCyclesSession *>(renderParam)->SetWorldSource(_shader, *graph);
+    }
     _shader->set_graph(std::move(graph));
     _shader->tag_update(lock.scene);
 
-    /* Geometry only exports the primvars that shaders read when it is synced. */
-    if (existed && _shader->attributes.modified(attributes)) {
+    if (printTiming) {
+      timer.Stop();
+      printf("hdCycles timing: material %s synced in %.3f ms (graph %.3f ms)\n",
+             id.GetText(),
+             timer.GetSeconds() * 1000.0,
+             graphTimer.GetSeconds() * 1000.0);
+    }
+
+    /* Geometry only exports the primvars that shaders read when it is synced. With a static BVH,
+     * geometry whose transform was applied is synced again when it gains or loses displacement or
+     * SSS (HdCyclesGeometry::Sync), which no rprim dirty bit reports. A changed true displacement
+     * starts again from the authored points and normals (HdCyclesMesh::Populate), like Blender
+     * exports the mesh again: Cycles would evaluate it on the displaced points and normals. */
+    const bool background =
+        static_cast<HdCyclesSession *>(renderParam)->session->params.background;
+    if (existed &&
+        (_shader->attributes.modified(attributes) || _shader->need_update_displacement ||
+         (background && staticBvhInputs(_shader) != oldStaticBvhInputs)))
+    {
       static_cast<HdCyclesSession *>(renderParam)->RequestResync(false, true);
     }
   }
@@ -1013,6 +1982,9 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     }
     if (paramName == kScriptFilepath && nodeDesc.node->special_type == SHADER_SPECIAL_TYPE_OSL) {
       continue; /* Used to create the node. */
+    }
+    if (paramName.GetString().starts_with("karma:")) {
+      continue; /* Karma Material Properties, see GetKarmaMaterialSettings(). */
     }
     if (IsRaycastAttribute(nodeDesc.node, paramName)) {
       continue; /* Used to create the outputs. */
@@ -1034,17 +2006,20 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     if (!input) {
       if (inputMapping) {
         if (inputMapping->hasParameterMapping(paramName)) {
-          TF_WARN("USD input '%s' on node '%s' maps to unavailable Cycles input '%s' on '%s'",
-                  paramName.GetText(),
-                  nodePath.GetText(),
-                  inputName.c_str(),
-                  nodeDesc.node->name.c_str());
+          MaterialWarning(
+              string_printf("USD input '%s' on node '%s' maps to unavailable Cycles input '%s' "
+                            "on '%s'",
+                            paramName.GetText(),
+                            nodePath.GetText(),
+                            inputName.c_str(),
+                            nodeDesc.node->name.c_str()));
         }
         else {
-          TF_WARN("Unsupported USD input '%s' on node '%s' ('%s'); value ignored",
-                  paramName.GetText(),
-                  nodePath.GetText(),
-                  nodeDesc.node->name.c_str());
+          MaterialWarning(string_printf("Unsupported USD input '%s' on node '%s' ('%s'); value "
+                                        "ignored",
+                                        paramName.GetText(),
+                                        nodePath.GetText(),
+                                        nodeDesc.node->name.c_str()));
         }
       }
       else {
@@ -1072,25 +2047,19 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     }
 
     /* An empty color space (and UsdUVTexture's "auto") is automatic detection, not a color
-     * space of that name. Automatic detection reads 8-bit images as UsdUVTexture's "sRGB".
-     * shortcut: a float image marked "sRGB" is read as linear; map "sRGB" to the color space of
-     * the OCIO config when assets need it. */
+     * space of that name. */
     if (input->type == SocketType::STRING && input->name == "colorspace") {
-      const ustring colorspace = nodeDesc.node->get_string(*input);
-      if (colorspace.empty() || colorspace == "auto" || colorspace == "sRGB") {
-        nodeDesc.node->set(*input, u_colorspace_auto);
-      }
-      else if (colorspace == "raw") {
-        nodeDesc.node->set(*input, u_colorspace_data);
-      }
+      nodeDesc.node->set(*input, UsdImageColorSpace(nodeDesc.node->get_string(*input).string()));
     }
   }
 }
 
-void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
-                                         HdMaterialNodeSchema nodeSchema,
-                                         const SdfPath &nodePath,
-                                         ShaderGraph *shaderGraph)
+void HdCyclesMaterial::UpdateConnections(
+    NodeDesc &nodeDesc,
+    HdMaterialNodeSchema nodeSchema,
+    const SdfPath &nodePath,
+    ShaderGraph *shaderGraph,
+    const std::function<bool(const TfToken &, const TfToken &, ShaderInput *)> &linkOther)
 {
   HdMaterialConnectionVectorContainerSchema conns = nodeSchema.GetInputConnections();
   for (const TfToken &dstSocketName : conns.GetNames()) {
@@ -1105,8 +2074,41 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
       continue;
     }
 
+    /* Karma's AOVs (kma_aov): an input "aov:<name>" of the surface shader (a kma_hair) is
+     * written to that AOV, as a color and as a value for the pass type. */
+    ShaderNode *aov = nullptr;
+    if (TfStringStartsWith(dstSocketName.GetString(), "aov:")) {
+      aov = AddKarmaAOV(shaderGraph, dstSocketName.GetString().substr(4));
+      if (!aov) {
+        continue;
+      }
+    }
+    /* The AOV output claims its name: remove it when its connection does not resolve, so that a
+     * later writer of the name gets it. */
+    const auto removeAov = [&]() {
+      if (aov) {
+        shaderGraph->nodes.erase(aov);
+      }
+    };
+
     const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
-    if (inputMapping && !inputMapping->isInputUsed(dstSocketName, nodeSchema.GetParameters())) {
+    if (!aov && inputMapping &&
+        !inputMapping->isInputUsed(dstSocketName, nodeSchema.GetParameters()))
+    {
+      /* UsdTransform2d reads rotation, scale and translation as values only (finalize()),
+       * UsdPreviewSurface its useSpecularWorkflow (isSpecularWorkflow()) and Karma Fur its
+       * medulla and wetness inputs (medulla(), wetness()). */
+      if (nodeDesc.node->type->name == "mapping" ||
+          dstSocketName == CyclesMaterialTokens->useSpecularWorkflow ||
+          TfStringStartsWith(dstSocketName.GetString(), "medulla_") ||
+          TfStringStartsWith(dstSocketName.GetString(), "wetness"))
+      {
+        /* Once per node and input, not on every rebuild of the material. */
+        MaterialWarning(
+            string_printf("Connection to '%s.%s' is not supported: its authored value is used",
+                          nodePath.GetText(),
+                          dstSocketName.GetText()));
+      }
       continue;
     }
     const std::string inputName = inputMapping ?
@@ -1114,13 +2116,33 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
                                       dstSocketName.GetString();
 
     /* Find the input to connect to on the passed in node. */
-    ShaderInput *input = FindInput(nodeDesc.node, inputName);
+    ShaderInput *input = aov ? aov->input("Color") : FindInput(nodeDesc.node, inputName);
 
     if (!input) {
-      TF_WARN("Ignoring connection on '%s.%s', input '%s' was not found",
-              nodePath.GetText(),
-              dstSocketName.GetText(),
-              dstSocketName.GetText());
+      if (inputMapping) {
+        if (inputMapping->hasParameterMapping(dstSocketName)) {
+          MaterialWarning(
+              string_printf("USD input '%s' on node '%s' maps to unavailable Cycles input '%s' "
+                            "on '%s'",
+                            dstSocketName.GetText(),
+                            nodePath.GetText(),
+                            inputName.c_str(),
+                            nodeDesc.node->name.c_str()));
+        }
+        else {
+          MaterialWarning(string_printf("Unsupported USD input '%s' on node '%s' ('%s'); "
+                                        "connection ignored",
+                                        dstSocketName.GetText(),
+                                        nodePath.GetText(),
+                                        nodeDesc.node->name.c_str()));
+        }
+      }
+      else {
+        TF_WARN("Ignoring connection on '%s.%s', input '%s' was not found",
+                nodePath.GetText(),
+                dstSocketName.GetText(),
+                inputName.c_str());
+      }
       continue;
     }
 
@@ -1128,8 +2150,9 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
      * inputs etc). Cycles inputs are single-connection, and the right lowering
      * depends on the node type, so just take the first and warn. */
     if (count > 1) {
-      TF_WARN(
-          "Ignoring multiple connections to '%s.%s'", nodePath.GetText(), dstSocketName.GetText());
+      MaterialWarning(string_printf("Ignoring multiple connections to '%s.%s'",
+                                    nodePath.GetText(),
+                                    dstSocketName.GetText()));
     }
 
     HdMaterialConnectionSchema connSchema = connVec.GetElement(0);
@@ -1143,6 +2166,17 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
                                            TfToken();
 
     const auto srcNodeIt = _nodes.find(upstreamNodePath);
+    if (srcNodeIt == _nodes.end() && connSchema.GetUpstreamNodePath() &&
+        linkOther(
+            connSchema.GetUpstreamNodePath()->GetTypedValue(0.0f), upstreamOutputName, input))
+    {
+      if (aov) {
+        linkOther(connSchema.GetUpstreamNodePath()->GetTypedValue(0.0f),
+                  upstreamOutputName,
+                  aov->input("Value"));
+      }
+      continue;
+    }
     if (srcNodeIt == _nodes.end()) {
       TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', node '%s' was not found",
               upstreamNodePath.GetText(),
@@ -1150,6 +2184,7 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
               nodePath.GetText(),
               dstSocketName.GetText(),
               upstreamNodePath.GetText());
+      removeAov();
       continue;
     }
 
@@ -1159,6 +2194,9 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
                                        upstreamOutputName.GetString();
 
     ShaderOutput *output = FindOutput(srcNodeIt->second.node, outputName);
+    if (outputMapping) {
+      output = outputMapping->channel(shaderGraph, output, upstreamOutputName);
+    }
 
     if (!output) {
       TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', output '%s' was not found",
@@ -1166,25 +2204,39 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
               upstreamOutputName.GetText(),
               nodePath.GetText(),
               dstSocketName.GetText(),
-              upstreamOutputName.GetText());
+              outputName.c_str());
+      removeAov();
       continue;
     }
 
     shaderGraph->connect(output, input);
+    if (aov) {
+      shaderGraph->connect(output, aov->input("Value"));
+    }
   }
 }
 
-unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSchema network,
-                                                           Scene *scene)
+unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(
+    const SdfPath &materialId,
+    HdMaterialNetworkSchema network,
+    const HdContainerDataSourceHandle &primContainer,
+    Scene *scene)
 {
   _nodes.clear();
 
   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+  /* Register the delegate's node types for NodeType::find. */
+  ParallaxOcclusionNode::get_node_type();
+  DomeTextureNode::get_node_type();
+  MxNoiseNode::get_node_type();
+  MxFlakeNode::get_node_type();
+  MxHextileNode::get_node_type();
 
   HdMaterialNodeContainerSchema nodes = network.GetNodes();
 
   /* Iterate all the nodes first and build a complete but unconnected graph with parameters set. */
   std::unordered_map<SdfPath, TfToken, SdfPath::Hash> nodeNames;
+  std::set<TfToken> materialXNodes;
   for (const TfToken &nodeName : nodes.GetNames()) {
     HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
@@ -1203,6 +2255,17 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
                                           nodeSchema.GetNodeIdentifier()->GetTypedValue(0.0f) :
                                           TfToken();
       const std::string &nodeTypeId = nodeTypeIdToken.GetString();
+      /* MaterialX nodes in a network of other nodes (a kma_hair in a Karma Material Builder)
+       * are translated where they are linked. */
+#ifdef WITH_HYDRA_MATERIALX
+      const bool isMaterialX = IsMaterialXNodeId(nodeTypeId);
+#else
+      const bool isMaterialX = nodeTypeId.starts_with("ND_");
+#endif
+      if (isMaterialX) {
+        materialXNodes.insert(nodeName);
+        continue;
+      }
 
       ustring cyclesType(nodeTypeId);
       const bool isNativeNode = nodeTypeId.starts_with("cycles_") ||
@@ -1259,18 +2322,93 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
     UpdateParameters(nodeDesc, nodeSchema.GetParameters(), nodePath);
   }
 
+#ifdef WITH_HYDRA_MATERIALX
+  std::shared_ptr<MaterialXLinkCache> materialXCache;
+#endif
+  const auto linkMaterialX =
+      [&](const TfToken &upstreamNode, const TfToken &output, ShaderInput *input) {
+#ifdef WITH_HYDRA_MATERIALX
+        return materialXNodes.count(upstreamNode) && LinkMaterialXNode(graph.get(),
+                                                                       materialId,
+                                                                       network,
+                                                                       primContainer,
+                                                                       upstreamNode,
+                                                                       output,
+                                                                       input,
+                                                                       materialXCache);
+#else
+        (void)upstreamNode, (void)output, (void)input, (void)primContainer, (void)materialId;
+        return false;
+#endif
+      };
+
   /* Now that all nodes have been constructed, iterate the network again and build up any
    * connections between nodes. */
   for (const TfToken &nodeName : nodes.GetNames()) {
     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
 
     const auto nodeIt = _nodes.find(nodePath);
+    if (materialXNodes.count(nodeName)) {
+      continue;
+    }
     if (nodeIt == _nodes.end()) {
       TF_RUNTIME_ERROR("Could not find node '%s' to connect", nodePath.GetText());
       continue;
     }
 
-    UpdateConnections(nodeIt->second, nodes.Get(nodeName), nodePath, graph.get());
+    UpdateConnections(nodeIt->second, nodes.Get(nodeName), nodePath, graph.get(), linkMaterialX);
+  }
+
+  /* UsdPreviewSurface's displacement is a height along the normal, like MaterialX's displacement
+   * (Midlevel 0, Scale 1). Returns no node when it is unauthored or 0. */
+  auto previewSurfaceDisplacement = [&](HdMaterialNodeSchema surface) -> ShaderNode * {
+    const TfToken &name = HdMaterialTerminalTokens->displacement;
+    const float height = GetParameter(surface.GetParameters(), name, 0.0f);
+    HdMaterialConnectionVectorSchema connVec = surface.GetInputConnections().Get(name);
+    if (connVec.GetNumElements() == 0 && height == 0.0f) {
+      return nullptr;
+    }
+    DisplacementNode *displacement = graph->create_node<DisplacementNode>();
+    displacement->set_space(NODE_NORMAL_MAP_OBJECT);
+    displacement->set_height(height);
+    displacement->set_midlevel(0.0f);
+    displacement->set_scale(1.0f);
+    if (connVec.GetNumElements() > 0) {
+      HdMaterialConnectionSchema conn = connVec.GetElement(0);
+      const auto srcIt = _nodes.find(
+          conn.GetUpstreamNodePath() ?
+              MaterialNodeNameToSdfPath(conn.GetUpstreamNodePath()->GetTypedValue(0.0f)) :
+              SdfPath());
+      ShaderInput *input = displacement->input("Height");
+      if (srcIt != _nodes.end()) {
+        const TfToken output = conn.GetUpstreamNodeOutputName() ?
+                                   conn.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
+                                   TfToken();
+        const std::string outputName =
+            srcIt->second.mapping ? srcIt->second.mapping->parameterName(output, input) :
+                                    output.GetString();
+        if (ShaderOutput *link = FindOutput(srcIt->second.node, outputName)) {
+          if (srcIt->second.mapping) {
+            link = srcIt->second.mapping->channel(graph.get(), link, output);
+          }
+          graph->connect(link, input);
+        }
+      }
+    }
+    return displacement;
+  };
+
+  const UsdToCyclesMapping *previewSurface = sUsdToCyles->findUsd(
+      CyclesMaterialTokens->UsdPreviewSurface);
+  /* Before finalize(), which applies UsdUVTexture's scale and bias to the linked outputs. A node
+   * without a displacement terminal stays unlinked and the graph removes it. */
+  std::unordered_map<SdfPath, ShaderNode *, SdfPath::Hash> previewDisplacements;
+  for (const TfToken &nodeName : nodes.GetNames()) {
+    const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
+    const auto nodeIt = _nodes.find(nodePath);
+    if (nodeIt != _nodes.end() && nodeIt->second.mapping == previewSurface) {
+      previewDisplacements[nodePath] = previewSurfaceDisplacement(nodes.Get(nodeName));
+    }
   }
 
   /* USD inputs that need more nodes than the one their node maps to. */
@@ -1319,13 +2457,45 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
       continue; /* Only an AOV Output node, nothing to shade with. */
     }
 
+    /* A MaterialX terminal in a native network (the MaterialX displacement of a Karma Material
+     * Builder with a Karma Hair surface). */
+    const auto nameIt = nodeNames.find(upstreamNodePath);
+    if (nameIt != nodeNames.end() && materialXNodes.count(nameIt->second)) {
+      const char *graphInput =
+          terminalName == HdMaterialTerminalTokens->surface ||
+                  terminalName == CyclesMaterialTokens->cyclesSurface ?
+              "Surface" :
+          terminalName == HdMaterialTerminalTokens->displacement ||
+                  terminalName == CyclesMaterialTokens->cyclesDisplacement ?
+              "Displacement" :
+          terminalName == HdMaterialTerminalTokens->volume ||
+                  terminalName == CyclesMaterialTokens->cyclesVolume ?
+              "Volume" :
+              nullptr;
+      if (!graphInput) {
+        MaterialWarning(string_printf("Material %s: MaterialX node on the terminal '%s' is not "
+                                      "supported",
+                                      materialId.GetText(),
+                                      terminalName.GetText()));
+      }
+      else if (!linkMaterialX(
+                   nameIt->second, upstreamOutputName, graph->output()->input(graphInput)))
+      {
+        MaterialWarning(string_printf("Material %s: the MaterialX %s '%s' could not be translated",
+                                      materialId.GetText(),
+                                      terminalName.GetText(),
+                                      nameIt->second.GetText()));
+      }
+      continue;
+    }
+
     const auto nodeIt = _nodes.find(upstreamNodePath);
     if (nodeIt == _nodes.end()) {
       TF_RUNTIME_ERROR("Could not find terminal node '%s'", upstreamNodePath.GetText());
       continue;
     }
 
-    ShaderNode *const node = nodeIt->second.node;
+    ShaderNode *node = nodeIt->second.node;
 
     const char *inputName = nullptr;
     const char *outputName = nullptr;
@@ -1356,6 +2526,17 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
     else if (terminalName == HdMaterialTerminalTokens->displacement ||
              terminalName == CyclesMaterialTokens->cyclesDisplacement)
     {
+      if (nodeIt->second.mapping == previewSurface) {
+        node = previewDisplacements[upstreamNodePath];
+        if (!node) {
+          continue;
+        }
+      }
+      else if (nodeIt->second.mapping) {
+        /* Unsupported mapped USD inputs and connections are reported while
+         * processing the node. */
+        continue;
+      }
       inputName = outputName = "Displacement";
     }
     else if (terminalName == HdMaterialTerminalTokens->volume ||
@@ -1396,7 +2577,7 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
 
     ShaderInput *const input = inputName ? graph->output()->input(inputName) : nullptr;
     if (!input) {
-      TF_RUNTIME_ERROR("Could not find terminal input '%s.%s'",
+      TF_WARN("Could not find terminal input '%s.%s'",
                        upstreamNodePath.GetText(),
                        inputName ? inputName : "<null>");
       continue;
@@ -1404,7 +2585,7 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
 
     ShaderOutput *const output = outputName ? FindOutput(node, outputName) : nullptr;
     if (!output) {
-      TF_RUNTIME_ERROR("Could not find terminal output '%s.%s'",
+      TF_WARN("Could not find terminal output '%s.%s'",
                        upstreamNodePath.GetText(),
                        outputName ? outputName : "<null>");
       continue;
@@ -1413,8 +2594,10 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
     graph->connect(output, input);
   }
 
+  expand_parallax_occlusion(graph.get());
+
   /* Return no graph if nothing got successfully linked due unsupported nodes,
-   * avoids the surface becoming transparennt then. */
+   * avoids the surface becoming transparent then. */
   bool any_output_linked = false;
   for (ShaderInput *input : graph->output()->inputs) {
     any_output_linked |= input->link != nullptr;
@@ -1429,17 +2612,32 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
 
 void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
 {
+  /* A deleted material's warnings leave the render stats. */
+  static_cast<HdCyclesSession *>(renderParam)->ClearMaterialWarnings(GetId().GetString());
   if (!_shader) {
     return;
   }
 
   const SceneLock lock(renderParam);
-  const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
+  HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
+  const bool keep_nodes = session->keep_nodes;
 
   _nodes.clear();
 
+  /* The world material of a dome light: UpdateScene() picks the light's own shader again. */
+  session->ReleaseWorldShader(_shader);
+  session->SetKarmaDielectricPriority(GetId(), false);
+  /* Materials rendered as this override material go back to their own. */
+  if (session->GetMaterialOverride() == GetId().GetString()) {
+    session->RequestResync(true, false);
+    session->UpdateDefaultSurface();
+  }
+
   if (!keep_nodes) {
-    lock.scene->delete_node(_shader);
+    static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_shader);
+    /* Cycles keeps deleted shaders: without its name, world material lookups (by path) do not
+     * find it, also not instead of a new material at the same path. */
+    _shader->name = ustring();
   }
   _shader = nullptr;
 }

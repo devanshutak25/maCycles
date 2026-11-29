@@ -14,7 +14,33 @@
 #include <pxr/imaging/hd/materialNodeParameterSchema.h>
 #include <pxr/imaging/hd/materialNodeSchema.h>
 
+#include <functional>
+#include <string>
+#include <utility>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+class HdCyclesSession;
+
+/* A material translation warning (MaterialX, Karma, UsdPreviewSurface, light filters, value
+ * conversions): TF_WARN and the Cycles log (which husk prints), once per key (the message by
+ * default). In a MaterialWarningScope (a material or light sync) prefixed with the prim's path
+ * (unless the message has it), kept per prim and also listed in the session's render stats
+ * (HdCyclesSession::AddMaterialWarning) until the prim is synced again or deleted. */
+void MaterialWarning(const std::string &message, const std::string &key = std::string());
+
+/* While it lives, MaterialWarning() on this thread lists its warnings under the prim `id`. Made
+ * with the scene locked; the prim clears its old warnings first (ClearMaterialWarnings). */
+class MaterialWarningScope {
+ public:
+  MaterialWarningScope(HdCyclesSession *session, const PXR_NS::SdfPath &id);
+  ~MaterialWarningScope();
+  MaterialWarningScope(const MaterialWarningScope &) = delete;
+  MaterialWarningScope &operator=(const MaterialWarningScope &) = delete;
+
+ private:
+  std::pair<HdCyclesSession *, const PXR_NS::SdfPath *> _previous;
+};
 
 class HdCyclesMaterial final : public PXR_NS::HdMaterial {
  public:
@@ -35,8 +61,30 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   }
 
   // Write primvars to AOVs, given as (pass name, primvar name)
+  /* AOV outputs of the instanceId and primId object attributes, which every shader writes. */
+  static void AddIdAOVs(CCL_NS::ShaderGraph *graph);
+
+  /* AOV output of Karma's AOV `name` (kma_aov), or nothing when the graph writes it already. */
+  static CCL_NS::ShaderNode *AddKarmaAOV(CCL_NS::ShaderGraph *graph, const std::string &name);
+
+  /* The primvar can also be a Karma geometry value (IsGeometryAOV), computed by shader nodes.
+   * World graphs get none of those: background pixels would get the camera ray's values, Karma
+   * writes 0 there. */
   static void AddPrimvarAOVs(CCL_NS::ShaderGraph *graph,
-                             const std::vector<std::pair<std::string, std::string>> &aovs);
+                             const std::vector<std::pair<std::string, std::string>> &aovs,
+                             bool world = false);
+
+  /* Karma's ray:hitNg, ray:hitP_camera, ... render var sources, which shaders can compute. */
+  static bool IsGeometryAOV(const std::string &sourceName);
+  /* Karma's ray:hituv (a vector), or for ray:primid and ray:element the polygon index plus one
+   * (kFaceIndexAttribute, 0 on curves and points), for AOVs and Karma Ray Import. */
+  static CCL_NS::ShaderOutput *AddKarmaFaceValue(CCL_NS::ShaderGraph *graph,
+                                                 const std::string &name);
+  /* Face attribute of meshes with the polygon index plus one, for Karma's ray:primid and
+   * ray:element. */
+  static constexpr const char *kFaceIndexAttribute = "hdcycles:face_index";
+  /* Corner attribute of meshes with Karma's ray:hituv face parameters. */
+  static constexpr const char *kHitUvAttribute = "hdcycles:hituv";
 
   // Tiles of the image textures with "<UDIM>" in the file name, found on disk
   static void SetUdimTiles(CCL_NS::ShaderGraph *graph);
@@ -51,15 +99,26 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
                         PXR_NS::HdMaterialNodeParameterContainerSchema params,
                         const PXR_NS::SdfPath &nodePath);
 
-  void UpdateConnections(NodeDesc &nodeDesc,
-                         PXR_NS::HdMaterialNodeSchema nodeSchema,
-                         const PXR_NS::SdfPath &nodePath,
-                         CCL_NS::ShaderGraph *shaderGraph);
+  /* linkOther links an output of a node that has no Cycles node (MaterialX nodes). */
+  void UpdateConnections(
+      NodeDesc &nodeDesc,
+      PXR_NS::HdMaterialNodeSchema nodeSchema,
+      const PXR_NS::SdfPath &nodePath,
+      CCL_NS::ShaderGraph *shaderGraph,
+      const std::function<bool(
+          const PXR_NS::TfToken &, const PXR_NS::TfToken &, CCL_NS::ShaderInput *)> &linkOther);
 
-  unique_ptr<CCL_NS::ShaderGraph> BuildShaderGraph(PXR_NS::HdMaterialNetworkSchema network,
-                                                   CCL_NS::Scene *scene);
+  unique_ptr<CCL_NS::ShaderGraph> BuildShaderGraph(
+      const PXR_NS::SdfPath &materialId,
+      PXR_NS::HdMaterialNetworkSchema network,
+      const PXR_NS::HdContainerDataSourceHandle &primContainer,
+      CCL_NS::Scene *scene);
 
   CCL_NS::Shader *_shader = nullptr;
+  /* Hash of this material's data when it was last synced as the material override. */
+  size_t _overrideHash = 0;
+  /* time_dt() of the first sync deferred while the scene was locked, 0 when none is. */
+  double _deferredSince = 0.0;
   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
 };
 

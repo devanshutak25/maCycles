@@ -19,6 +19,7 @@
 #include "scene/stats.h"
 #include "scene/volume.h"
 
+#include "util/boundbox_overlap.h"
 #include "util/hash.h"
 #include "util/log.h"
 #include "util/map.h"
@@ -29,6 +30,8 @@
 #include "util/vector.h"
 
 #include "kernel/geom/attribute.h"
+
+#include <cstdlib>
 
 CCL_NAMESPACE_BEGIN
 
@@ -99,10 +102,16 @@ NODE_DEFINE(Object)
 
   SOCKET_BOOLEAN(is_bake_target, "Bake Target", false);
 
+  SOCKET_BOOLEAN(is_geometry_light, "Geometry Light", false);
+
   SOCKET_NODE(particle_system, "Particle System", ParticleSystem::get_node_type());
   SOCKET_INT(particle_index, "Particle Index", 0);
 
   SOCKET_FLOAT(ao_distance, "AO Distance", 0.0f);
+
+  SOCKET_INT(dielectric_priority, "Dielectric Priority", -1);
+
+  SOCKET_COLOR(shadow_color, "Shadow Color", zero_float3());
 
   SOCKET_STRING(lightgroup, "Light Group", ustring());
   SOCKET_UINT(receiver_light_set, "Light Set Index", 0);
@@ -220,6 +229,21 @@ void Object::apply_transform(bool apply_to_motion)
    * transform_applied boolean */
 }
 
+/* Light objects are not traceable (see is_traceable) and their geometry has no bounds, so a
+ * change of a light object needs no acceleration structure, bounds or attribute update: only
+ * the object table and the light manager. A static BVH needs the geometry manager anyway: only
+ * it sets SD_OBJECT_TRANSFORM_APPLIED again (apply_static_transforms) after the object table
+ * rewrote the flags. CYCLES_LIGHT_OBJECT_GEOMETRY_UPDATE=1 tags the geometry manager as before,
+ * as a reference. */
+static bool light_objects_need_geometry_update(const Scene *scene)
+{
+  static const bool light_geometry_update = [] {
+    const char *str = getenv("CYCLES_LIGHT_OBJECT_GEOMETRY_UPDATE");
+    return str && atoi(str) != 0;
+  }();
+  return scene->params.bvh_type != BVH_TYPE_DYNAMIC || light_geometry_update;
+}
+
 void Object::tag_update(Scene *scene)
 {
   uint32_t flag = ObjectManager::UPDATE_NONE;
@@ -231,7 +255,8 @@ void Object::tag_update(Scene *scene)
       flag |= ObjectManager::HOLDOUT_MODIFIED;
     }
 
-    if (is_shadow_catcher_is_modified()) {
+    /* Camera visibility decides whether a shadow catcher catches, see Scene::is_shadow_catcher. */
+    if (is_shadow_catcher_is_modified() || visibility_is_modified()) {
       scene->tag_shadow_catcher_modified();
       flag |= ObjectManager::VISIBILITY_MODIFIED;
     }
@@ -258,7 +283,10 @@ void Object::tag_update(Scene *scene)
   }
 
   scene->camera->need_flags_update = true;
-  scene->object_manager->tag_update(scene, flag);
+  /* A new geometry may replace a traceable one, whose BVH instance must go. */
+  const bool light_only = geometry && geometry->is_light() && !geometry_is_modified() &&
+                          !light_objects_need_geometry_update(scene);
+  scene->object_manager->tag_update(scene, flag, !light_only);
 }
 
 bool Object::use_motion() const
@@ -509,6 +537,8 @@ ObjectManager::~ObjectManager() = default;
 void ObjectManager::update_interactive_motion(Scene *scene)
 {
   bool update = false;
+  /* Motion of light objects only needs no geometry update, see Object::tag_update. */
+  bool update_geometry = false;
 
   parallel_for(blocked_range<size_t>(0, scene->objects.size(), 32),
                [&](const blocked_range<size_t> &r) {
@@ -531,12 +561,17 @@ void ObjectManager::update_interactive_motion(Scene *scene)
 
                    if (use_motion && ob->motion_is_modified()) {
                      update = true;
+                     if (!(ob->get_geometry() && ob->get_geometry()->is_light())) {
+                       update_geometry = true;
+                     }
                    }
                  }
                });
 
   if (update) {
-    tag_update(scene, TRANSFORM_MODIFIED);
+    tag_update(scene,
+               TRANSFORM_MODIFIED,
+               update_geometry || light_objects_need_geometry_update(scene));
   }
 }
 
@@ -567,6 +602,7 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
                                                    const Scene *scene)
 {
   KernelObject &kobject = state->objects[ob->index];
+  const uint previous_motion_offset = update_all ? 0 : kobject.motion_offset;
   Transform *object_motion_pass = state->object_motion_pass;
 
   Geometry *geom = ob->geometry;
@@ -634,6 +670,9 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
     if (attr_P->has_motion()) {
       flag |= SD_OBJECT_HAS_VERTEX_MOTION;
     }
+    if (geom->attributes.find(ATTR_STD_POINT_LIFETIME)) {
+      flag |= SD_OBJECT_HAS_POINT_LIFETIME;
+    }
   }
   else if (geom->is_volume()) {
     Volume *volume = static_cast<Volume *>(geom);
@@ -699,7 +738,9 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
       kobject.motion_offset = state->motion_offset[ob->index];
 
       /* Decompose transforms for interpolation. */
-      if (ob->tfm_is_modified() || ob->motion_is_modified() || update_all) {
+      if (ob->tfm_is_modified() || ob->motion_is_modified() || update_all ||
+          previous_motion_offset != kobject.motion_offset)
+      {
         DecomposedTransform *decomp = state->object_motion + kobject.motion_offset;
         transform_motion_decompose(decomp, ob->motion.data(), ob->motion.size());
       }
@@ -739,6 +780,10 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
 
   kobject.visibility = ob->visibility_for_tracing();
   kobject.primitive_type = geom->primitive_type();
+  kobject.dielectric_priority = ob->dielectric_priority;
+  kobject.shadow_color[0] = max(ob->shadow_color.x, 0.0f);
+  kobject.shadow_color[1] = max(ob->shadow_color.y, 0.0f);
+  kobject.shadow_color[2] = max(ob->shadow_color.z, 0.0f);
 
   /* Object shadow caustics flag */
   if (ob->is_caustics_caster) {
@@ -751,6 +796,9 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   /* Object flag. */
   if (ob->use_holdout) {
     flag |= SD_OBJECT_HOLDOUT_MASK;
+  }
+  if (ob->is_geometry_light) {
+    flag |= SD_OBJECT_GEOMETRY_LIGHT;
   }
   state->object_flag[ob->index] = flag;
 
@@ -817,6 +865,7 @@ void ObjectManager::device_update_prim_offsets(Device * /*device*/,
 
 void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, Progress &progress)
 {
+  const size_t previous_motion_size = dscene->object_motion.size();
   UpdateObjectTransformState state;
   state.need_motion = scene->need_motion();
   state.have_motion = false;
@@ -863,8 +912,12 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
     numparticles += psys->particles.size();
   }
 
-  /* as all the arrays are the same size, checking only dscene.objects is sufficient */
-  const bool update_all = dscene->objects.need_realloc();
+  /* Motion storage has a variable number of transforms per object. Changing
+   * one object's samples can reallocate it without changing the object count.
+   * Rebuild every decomposition when storage changes; unchanged-size layouts
+   * are handled by checking each object's previous motion offset above. */
+  const bool update_all = dscene->objects.need_realloc() || dscene->object_motion.need_realloc() ||
+                          previous_motion_size != dscene->object_motion.size();
 
   /* Parallel object update, with grain size to avoid too much threading overhead
    * for individual objects. */
@@ -988,6 +1041,18 @@ void ObjectManager::device_update(Device *device,
   for (Object *object : scene->objects) {
     object->clear_modified();
   }
+
+  /* The object table was written again above, which resets the attribute offsets of the objects.
+   * They are restored by the geometry manager's attribute update; when only light objects
+   * changed it does not run, so restore them here from the current attribute map. */
+  if (!scene->geometry_manager->need_update()) {
+    if (scene->geometry_manager->attribute_tables_valid()) {
+      device_update_geom_offsets(device, dscene, scene);
+    }
+    else {
+      scene->geometry_manager->tag_update(scene, GeometryManager::OBJECT_MANAGER);
+    }
+  }
 }
 
 void ObjectManager::device_update_flags(Device * /*unused*/,
@@ -1024,7 +1089,7 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
   uint *object_flag = dscene->object_flag.data();
 
   /* Object volume intersection. */
-  vector<Object *> volume_objects;
+  vector<BoundBoxOverlapIndex::Entry> volume_bounds;
   bool has_volume_objects = false;
   for (Object *object : scene->objects) {
     if (object->geometry->has_volume) {
@@ -1032,11 +1097,13 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
        * the step size is not needed for the displacement. So, delay calculation of the volume
        * step size until the final bounds are known. */
       if (bounds_valid) {
-        volume_objects.push_back(object);
+        volume_bounds.push_back({&object->bounds, object});
       }
       has_volume_objects = true;
     }
   }
+
+  const BoundBoxOverlapIndex volume_objects(std::move(volume_bounds));
 
   for (Object *object : scene->objects) {
     if (object->geometry->has_volume) {
@@ -1070,15 +1137,9 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
 
     if (bounds_valid) {
       object->intersects_volume = false;
-      for (Object *volume_object : volume_objects) {
-        if (object == volume_object) {
-          continue;
-        }
-        if (object->bounds.intersects(volume_object->bounds)) {
-          object_flag[object->index] |= SD_OBJECT_INTERSECTS_VOLUME;
-          object->intersects_volume = true;
-          break;
-        }
+      if (volume_objects.intersects(object->bounds, object)) {
+        object_flag[object->index] |= SD_OBJECT_INTERSECTS_VOLUME;
+        object->intersects_volume = true;
       }
     }
     else if (has_volume_objects) {
@@ -1190,6 +1251,13 @@ void ObjectManager::device_update_geom_offsets(Device * /*unused*/,
              static_cast<Mesh *>(geom)->num_triangles() == 0);
       if (kobject.mesh_volume.normal_offset != normal_offset) {
         kobject.mesh_volume.normal_offset = normal_offset;
+        update = true;
+      }
+      /* Motion corner normals use it as stride. Transforms are updated before tessellation,
+       * so refresh it here for the tessellated mesh, like numverts below. */
+      const int num_prims = static_cast<Mesh *>(geom)->num_triangles();
+      if (kobject.mesh_volume.num_prims != num_prims) {
+        kobject.mesh_volume.num_prims = num_prims;
         update = true;
       }
     }
@@ -1340,12 +1408,12 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
   }
 }
 
-void ObjectManager::tag_update(Scene *scene, const uint32_t flag)
+void ObjectManager::tag_update(Scene *scene, const uint32_t flag, const bool notify_geometry)
 {
   update_flags |= flag;
 
   /* avoid infinite loops if the geometry manager tagged us for an update */
-  if ((flag & GEOMETRY_MANAGER) == 0) {
+  if ((flag & GEOMETRY_MANAGER) == 0 && notify_geometry) {
     uint32_t geometry_flag = GeometryManager::OBJECT_MANAGER;
 
     /* Also notify in case added or removed objects were instances, as no Geometry might have been
@@ -1370,6 +1438,11 @@ void ObjectManager::tag_update(Scene *scene, const uint32_t flag)
   /* Integrator's shadow catcher settings depends on object visibility settings. */
   if (flag & (OBJECT_ADDED | OBJECT_REMOVED | OBJECT_MODIFIED)) {
     scene->integrator->tag_update(scene, Integrator::OBJECT_MANAGER);
+  }
+
+  if (flag & OBJECT_REMOVED) {
+    /* Camera inside volume detection depends on the objects in the scene. */
+    scene->camera->need_flags_update = true;
   }
 }
 

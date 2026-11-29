@@ -76,6 +76,9 @@ class Shader : public Node {
   unique_ptr<ShaderGraph> graph;
 
   NODE_SOCKET_API(int, pass_id)
+  /* Nested dielectrics: inside a medium of higher priority, the dielectric closures of this
+   * shader are skipped. 0 disables it. */
+  NODE_SOCKET_API(int, volume_stack_priority)
 
   /* sampling */
   NODE_SOCKET_API(EmissionSampling, emission_sampling_method)
@@ -282,6 +285,10 @@ class ShaderManager {
 
   void device_update_common(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
   void device_free_common(Device *device, DeviceScene *dscene, Scene *scene);
+
+  /* Tag the lights for the compiled shaders that can change them. Call before clearing the
+   * modified flags of the shaders. */
+  void tag_lights_for_compiled_shaders(Scene *scene);
 };
 
 CCL_NAMESPACE_END

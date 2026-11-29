@@ -5,8 +5,11 @@
 
 #include "hydra/mesh.h"
 #include "hydra/geometry.inl"
+#include "hydra/mesh_attributes.h"
 #include "hydra/util.h"
 #include "scene/mesh.h"
+
+#include <algorithm>
 
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/imaging/hd/geomSubsetSchema.h>
@@ -21,6 +24,15 @@
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 namespace {
+
+void RemoveUVTangents(AttributeSet &attributes, const ustring &name)
+{
+  for (const char *suffix :
+       {".tangent", ".tangent_sign", ".undisplaced_tangent", ".undisplaced_tangent_sign"})
+  {
+    attributes.remove(ustring(name.string() + suffix));
+  }
+}
 
 template<typename T>
 VtValue ComputeTriangulatedUniformPrimvar(VtValue value, const VtIntArray &primitiveParams)
@@ -102,6 +114,117 @@ VtValue ComputeTriangulatedFaceVaryingPrimvar(VtValue value,
   return VtValue();
 }
 
+/* Pointiness and Random Per Island, which Blender's sync computes, when a shader reads them. Like
+ * Blender, on the control mesh of subdivision meshes, interpolated by the tessellation. */
+void PopulateIslandAttributes(Mesh *mesh,
+                              Scene *scene,
+                              const HdMeshTopology &topology,
+                              const VtIntArray &primitiveParams,
+                              HdMeshUtil &meshUtil)
+{
+  const bool subdivision = mesh->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
+  AttributeSet &attributes = subdivision ? mesh->subd_attributes : mesh->attributes;
+  attributes.remove(ATTR_STD_POINTINESS);
+  attributes.remove(ATTR_STD_RANDOM_PER_ISLAND);
+
+  /* Karma's ray:primid (HdCyclesMaterial::AddPrimvarAOVs): the polygon index plus one.
+   * shortcut: a float, exact up to 2^24 polygons; an int attribute if meshes get bigger. */
+  const ustring faceIndex(HdCyclesMaterial::kFaceIndexAttribute);
+  attributes.remove(faceIndex);
+  if (mesh->need_attribute(scene, faceIndex)) {
+    float *data = attributes.add(faceIndex, TypeFloat, ATTR_ELEMENT_FACE)->data_for_write<float>();
+    if (subdivision) {
+      for (int i = 0; i < topology.GetNumFaces(); ++i) {
+        data[i] = float(i + 1);
+      }
+    }
+    else {
+      /* Per triangle, from the polygon it was cut from. */
+      for (size_t i = 0; i < primitiveParams.size(); ++i) {
+        data[i] = float(HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(primitiveParams[i]) + 1);
+      }
+    }
+  }
+
+  /* Karma's ray:hituv, per face corner: quads (s, t) from corner 0 (0, 0) to corner 2 (1, 1),
+   * triangles the weights of vertex 1 and 2, interpolated over the triangles (or the subdivided
+   * face). shortcut: exact for parallelogram quads, other quads are close to Karma's bilinear
+   * (s, t); n-gons get corners on a circle, Karma's own n-gon parameters are not matched. */
+  const ustring hitUv(HdCyclesMaterial::kHitUvAttribute);
+  attributes.remove(hitUv);
+  if (mesh->need_attribute(scene, hitUv)) {
+    VtVec2fArray corners;
+    corners.reserve(topology.GetFaceVertexIndices().size());
+    for (const int count : topology.GetFaceVertexCounts()) {
+      for (int i = 0; i < count; ++i) {
+        if (count == 4) {
+          corners.push_back(GfVec2f(float(i == 1 || i == 2), float(i >= 2)));
+        }
+        else if (count == 3) {
+          corners.push_back(GfVec2f(float(i == 1), float(i == 2)));
+        }
+        else {
+          const float angle = M_2PI_F * float(i) / float(count);
+          corners.push_back(GfVec2f(0.5f + 0.5f * cosf(angle), 0.5f + 0.5f * sinf(angle)));
+        }
+      }
+    }
+    const VtValue value = subdivision ? VtValue(corners) :
+                                        ComputeTriangulatedFaceVaryingPrimvar(
+                                            VtValue(corners), HdTypeFloatVec2, meshUtil);
+    if (!value.IsEmpty()) {
+      ApplyPrimvars(attributes, hitUv, value, ATTR_ELEMENT_CORNER, ATTR_STD_NONE);
+    }
+  }
+
+  const bool needPointiness = mesh->need_attribute(scene, ATTR_STD_POINTINESS);
+  const bool needIsland = mesh->need_attribute(scene, ATTR_STD_RANDOM_PER_ISLAND);
+  const Attribute *attr_P = attributes.find(ATTR_STD_POSITION);
+  if ((!needPointiness && !needIsland) || !attr_P) {
+    return;
+  }
+
+  const VtIntArray &counts = topology.GetFaceVertexCounts();
+  const VtIntArray &indices = topology.GetFaceVertexIndices();
+  const int numVerts = topology.GetNumPoints();
+  /* Topology from the scene: indices past the points would be read out of bounds. */
+  size_t numCorners = 0;
+  for (const int count : counts) {
+    numCorners += size_t(std::max(count, 0));
+  }
+  if (attr_P->size < numVerts || numCorners != indices.size() ||
+      std::ranges::any_of(counts, [](const int count) { return count < 0; }) ||
+      std::ranges::any_of(indices, [numVerts](const int v) { return v < 0 || v >= numVerts; }))
+  {
+    return;
+  }
+
+  const PolygonMesh polygons = {attr_P->data<packed_float3>(),
+                                numVerts,
+                                counts.data(),
+                                counts.size(),
+                                indices.data(),
+                                topology.GetOrientation() == HdTokens->leftHanded};
+
+  if (needPointiness) {
+    const std::vector<float> pointiness = compute_pointiness(polygons);
+    std::ranges::copy(pointiness, attributes.add(ATTR_STD_POINTINESS)->data_for_write<float>());
+  }
+  if (needIsland) {
+    const std::vector<float> island = compute_random_per_island(polygons);
+    float *data = attributes.add(ATTR_STD_RANDOM_PER_ISLAND)->data_for_write<float>();
+    if (subdivision) {
+      std::ranges::copy(island, data);
+    }
+    else {
+      /* Per triangle, from the polygon it was cut from. */
+      for (size_t i = 0; i < primitiveParams.size(); ++i) {
+        data[i] = island[HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(primitiveParams[i])];
+      }
+    }
+  }
+}
+
 }  // namespace
 
 Transform convert_transform(const GfMatrix4d &matrix)
@@ -162,7 +285,18 @@ HdDirtyBits HdCyclesMesh::_PropagateDirtyBits(HdDirtyBits bits) const
 
 void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
 {
-  if (HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
+  /* Rebuild subdivision and displacement from the authored geometry when primvars change.
+   * Decided here, under the scene lock, because displacement depends on shader state. */
+  if ((dirtyBits & HdChangeTracker::DirtyPrimvar) &&
+      (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE || _geom->has_true_displacement() ||
+       IsAdaptiveSubdivision(sceneDelegate) != _adaptiveSubdivision || _simplified))
+  {
+    dirtyBits |= HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPoints |
+                 HdChangeTracker::DirtyNormals;
+  }
+
+  const bool topologyDirty = HdChangeTracker::IsTopologyDirty(dirtyBits, GetId());
+  if (topologyDirty) {
     PopulateTopology(sceneDelegate);
   }
 
@@ -170,9 +304,21 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
     PopulatePoints(sceneDelegate);
   }
 
-  // Must happen after topology update, so that normals attribute size can be calculated
-  if (dirtyBits & HdChangeTracker::DirtyNormals) {
+  // Must happen after topology update, so that normals attribute size can be calculated. Moved
+  // points need it too: Cycles computes the normals of meshes without authored ones only when
+  // the attribute is missing, and Hydra sends no DirtyNormals for them. A new topology resets
+  // the flat faces of uniform normals.
+  if (topologyDirty ||
+      (dirtyBits & (HdChangeTracker::DirtyNormals | HdChangeTracker::DirtyPoints)))
+  {
     PopulateNormals(sceneDelegate);
+  }
+
+  /* Moved points change the pointiness, and shader changes resync the primvars. Before the
+   * primvars, which tag an attribute-only update. */
+  if (dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyPrimvar)) {
+    PopulateIslandAttributes(
+        _geom, (Scene *)_geom->get_owner(), _topology, _primitiveParams, _util);
   }
 
   // Must happen after topology update, so that appropriate attribute set can be selected
@@ -200,8 +346,6 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
   const VtVec3fArray &points = value.UncheckedGet<VtVec3fArray>();
   const size_t numPoints = _topology.GetNumPoints();
 
-  TF_VERIFY(points.size() >= numPoints);
-
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
   if (subdivision) {
     /* Drop the previous tessellation, like the topology update: Mesh::tessellate takes every
@@ -209,13 +353,76 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
     _geom->clear_tessellation();
   }
   AttributeSet &attributes = (subdivision) ? _geom->subd_attributes : _geom->attributes;
-  SetPositions(attributes.add(ATTR_STD_POSITION), primvars, points, numPoints);
+  Attribute *attr_P = attributes.add(ATTR_STD_POSITION);
+  if (points.size() < numPoints) {
+    TF_WARN("Not enough points for %s", GetId().GetText());
+    /* The positions are already allocated and not initialized: collapse the mesh. */
+    std::fill_n(attr_P->data_for_write<packed_float3>(), numPoints, packed_float3(zero_float3()));
+    _geom->tag_position_modified();
+  }
+  else {
+    SetPositions(attr_P, primvars, points, numPoints);
+  }
+
+  /* New points make the undisplaced copy stale. It lives on the (tessellated) mesh attributes
+   * for subdivision meshes too. */
+  _geom->attributes.remove(ATTR_STD_POSITION_UNDISPLACED);
+  _geom->attributes.remove(ATTR_STD_NORMAL_UNDISPLACED);
+}
+
+/* Store authored normals, one per vertex read through `normal_at`, turned to the side their
+ * triangles wind towards. On a backface the kernel flips the shading normal along with the
+ * geometric one, so a normal pointing against the winding would end up facing away from the
+ * viewer and shade black.
+ *
+ * Where triangles of both windings share a vertex no single normal fits all of them, and the
+ * normals are stored per corner instead. */
+template<typename NormalAt> static void add_normals_towards_winding(Mesh *geom, NormalAt normal_at)
+{
+  const array<int> &tris = geom->get_triangles();
+  const Attribute *attr_P = geom->attributes.find(ATTR_STD_POSITION);
+  const packed_float3 *verts = attr_P ? attr_P->data<packed_float3>() : nullptr;
+
+  enum { KEPT = 1, FLIPPED = 2 };
+  std::vector<uint8_t> vert_sides(geom->num_verts(), 0);
+  std::vector<bool> corner_flip(tris.size(), false);
+  bool mixed = false;
+
+  for (size_t t = 0; verts && t + 2 < tris.size(); t += 3) {
+    const float3 P0 = float3(verts[tris[t]]);
+    const float3 ng = cross(float3(verts[tris[t + 1]]) - P0, float3(verts[tris[t + 2]]) - P0);
+    for (size_t corner = t; corner < t + 3; corner++) {
+      const int vert = tris[corner];
+      const bool flip = dot(normal_at(vert), ng) < 0.0f;
+      corner_flip[corner] = flip;
+      vert_sides[vert] |= flip ? FLIPPED : KEPT;
+      mixed |= vert_sides[vert] == (KEPT | FLIPPED);
+    }
+  }
+
+  if (!mixed) {
+    packed_normal *const N =
+        geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
+    for (size_t i = 0; i < geom->num_verts(); ++i) {
+      const float3 n = normal_at(i);
+      N[i] = packed_normal(vert_sides[i] == FLIPPED ? -n : n);
+    }
+  }
+  else {
+    packed_normal *const N =
+        geom->attributes.add(ATTR_STD_CORNER_NORMAL)->data_for_write<packed_normal>();
+    for (size_t corner = 0; corner < tris.size(); ++corner) {
+      const float3 n = normal_at(tris[corner]);
+      N[corner] = packed_normal(corner_flip[corner] ? -n : n);
+    }
+  }
 }
 
 void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
 {
   _geom->attributes.remove(ATTR_STD_VERTEX_NORMAL);
   _geom->attributes.remove(ATTR_STD_CORNER_NORMAL);
+  _geom->subd_attributes.remove(ATTR_STD_VERTEX_NORMAL);
 
   // Authored normals should only exist on triangle meshes
   if (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE) {
@@ -224,7 +431,14 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
 
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+  /* Also for subdivision schemes: Karma uses the authored normals at refine level 0. */
   const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->normals);
+  /* Uniform normals are the faces' own (Cycles computes them in the kernel): flat faces. */
+  const bool smooth = !_flatShading && interpolation != HdInterpolationUniform;
+  if (std::ranges::any_of(_geom->get_smooth(), [&](const bool s) { return s != smooth; })) {
+    std::ranges::fill(_geom->get_smooth(), smooth);
+    _geom->tag_smooth_modified();
+  }
   if (interpolation == HdInterpolationCount) {
     return;  // Ignore missing normals
   }
@@ -237,37 +451,31 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
 
   const auto &normals = value.UncheckedGet<VtVec3fArray>();
 
-  /* Normals that do not match the topology (mayaHydra can send empty ones): leave the mesh
-   * without normals instead of reading past them. */
+  /* A value USD could not read arrives as an empty array of the right type. */
+  size_t expected = 0;
   if (interpolation == HdInterpolationConstant) {
-    if (!TF_VERIFY(normals.size() == 1)) {
-      return;
-    }
+    expected = 1;
+  }
+  else if (interpolation == HdInterpolationVertex || interpolation == HdInterpolationVarying) {
+    expected = _geom->num_verts();
+  }
+  if (normals.size() < expected) {
+    TF_WARN("Not enough normals for %s", GetId().GetText());
+    return;
+  }
 
-    const GfVec3f constantNormal = normals[0];
-
-    packed_normal *const N =
-        _geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
-    for (size_t i = 0; i < _geom->num_verts(); ++i) {
-      N[i] = packed_normal(make_float3(constantNormal[0], constantNormal[1], constantNormal[2]));
-    }
+  if (interpolation == HdInterpolationConstant) {
+    const float3 constantNormal = make_float3(normals[0][0], normals[0][1], normals[0][2]);
+    add_normals_towards_winding(_geom, [&](const size_t) { return constantNormal; });
   }
   else if (interpolation == HdInterpolationUniform) {
     TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaces()));
-    /* Nothing to do, face normals are computed on demand in the kernel. */
+    /* Nothing more to do, face normals are computed on demand in the kernel. */
   }
   else if (interpolation == HdInterpolationVertex || interpolation == HdInterpolationVarying) {
-    if (!TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumPoints()) &&
-                   static_cast<size_t>(_topology.GetNumPoints()) == _geom->num_verts()))
-    {
-      return;
-    }
-
-    packed_normal *const N =
-        _geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
-    for (size_t i = 0; i < _geom->num_verts(); ++i) {
-      N[i] = packed_normal(make_float3(normals[i][0], normals[i][1], normals[i][2]));
-    }
+    add_normals_towards_winding(_geom, [&](const size_t i) {
+      return make_float3(normals[i][0], normals[i][1], normals[i][2]);
+    });
   }
   else if (interpolation == HdInterpolationFaceVarying) {
     TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaceVaryings()));
@@ -297,10 +505,23 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
   AttributeSet &attributes = subdivision ? _geom->subd_attributes : _geom->attributes;
 
+  /* Remove UVs before reading them again. */
+  while (const Attribute *previous = attributes.find(ATTR_STD_UV)) {
+    RemoveUVTangents(_geom->attributes, previous->name);
+    attributes.remove(previous->name);
+  }
+
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   const TfToken uvName = FindUVPrimvar(primvars);
   const size_t numPoints = ReadPrimvar(primvars, HdTokens->points).GetArraySize();
+  /* The bake UV map of the bake target (or a point instancer prototype of it, by its USD
+   * path), exported even when no shader reads it. */
+  const BakeSettings bake = _session->GetBake();
+  const bool isBakeTarget = !bake.object.empty() &&
+                            (bake.object == GetId().GetString() ||
+                             bake.object == UsdPrimPath(GetId().GetString()));
+  const TfToken bakeUVName = isBakeTarget ? TfToken(bake.uvMap) : TfToken();
 
   const std::pair<HdInterpolation, AttributeElement> interpolations[] = {
       std::make_pair(HdInterpolationFaceVarying, ATTR_ELEMENT_CORNER),
@@ -326,17 +547,29 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       if (std == ATTR_STD_VERTEX_COLOR && interpolation.first == HdInterpolationConstant) {
         SetInstanceColor(value);
       }
+      else if (primvarName == HdTokens->displayOpacity &&
+               interpolation.first == HdInterpolationConstant)
+      {
+        SetInstanceAlpha(value);
+      }
 
       // Skip attributes that are not needed
-      const std::vector<ustring> names = RequestedPrimvarNames(
+      std::vector<ustring> names = RequestedPrimvarNames(
           _geom, scene, primvars, primvarName, std);
+      const bool bakeUV = !bakeUVName.IsEmpty() && primvarName == bakeUVName;
+      if (bakeUV &&
+          std::find(names.begin(), names.end(), ustring(primvarName.GetString())) == names.end())
+      {
+        names.emplace_back(primvarName.GetString());
+      }
       if (names.empty()) {
         continue;
       }
 
       HdInterpolation primvarInterpolation = interpolation.first;
       AttributeElement elem = interpolation.second;
-      if (std == ATTR_STD_UV) {
+      /* The bake UV map is read like the UV map: float2 per face corner (bake.cpp). */
+      if (std == ATTR_STD_UV || bakeUV) {
         const VtVec2fArray uv = ComputeFaceVaryingUV(
             PrimvarAsFloat2(value), primvarInterpolation, _topology);
         if (uv.empty()) {
@@ -379,6 +612,15 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
 
       const ustring ownName(primvarName.GetString());
       for (const ustring &name : names) {
+        /* Recreate, in case the type, role or interpolation changed. */
+        if (Attribute *previous = attributes.find(name)) {
+          if (previous->std == ATTR_STD_NONE || previous->std == ATTR_STD_UV ||
+              previous->std == ATTR_STD_VERTEX_COLOR)
+          {
+            RemoveUVTangents(_geom->attributes, name);
+            attributes.remove(name);
+          }
+        }
         ApplyPrimvars(
             attributes, name, value, elem, name == ownName ? std : ATTR_STD_NONE, unusedPoints);
         /* Copies of the UV map under other names subdivide smoothly like the UV map. */
@@ -389,6 +631,33 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
     }
   }
+
+  /* Tangents are derived from UVs and may include named or fallback maps. */
+  for (const AttributeStandard std : {ATTR_STD_UV_TANGENT,
+                                      ATTR_STD_UV_TANGENT_SIGN,
+                                      ATTR_STD_UV_TANGENT_UNDISPLACED,
+                                      ATTR_STD_UV_TANGENT_SIGN_UNDISPLACED})
+  {
+    while (_geom->attributes.find(std)) {
+      _geom->attributes.remove(std);
+    }
+  }
+
+  if (!subdivision && !_geom->is_modified()) {
+    /* An attribute-only edit does not need a BVH update. */
+    _geom->add_vertex_normals();
+    _geom->update_tangents(scene, true);
+    _geom->update_tangents(scene, false);
+    _geom->tag_update(scene, false);
+  }
+}
+
+bool HdCyclesMesh::IsAdaptiveSubdivision(HdSceneDelegate *sceneDelegate) const
+{
+  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+  return VtValue::Cast<bool>(GetObjectSetting(HdPrimvarsSchema::GetFromParent(prim.dataSource),
+                                              "use_adaptive_subdivision"))
+      .GetWithDefault(false);
 }
 
 void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
@@ -404,10 +673,20 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
   if (auto ds = displayStyleSchema.GetRefineLevel()) {
     refineLevel = ds->GetTypedValue(0.0f);
   }
+  /* Blender's Simplify Max Subdivision: like Blender's limit of subdivision surface levels, it
+   * lowers the refine level only, not the adaptive Max Subdivisions. */
+  const HdCyclesSession::DicingSettings &dicing = _session->GetDicing();
+  const int simplifyLevel = _session->IsViewport() ? dicing.previewSimplifyLevel :
+                                                     dicing.simplifyLevel;
+  _simplified = dicing.simplify && refineLevel > simplifyLevel;
+  if (_simplified) {
+    refineLevel = simplifyLevel;
+  }
   bool flatShadingEnabled = false;
   if (auto ds = displayStyleSchema.GetFlatShadingEnabled()) {
     flatShadingEnabled = ds->GetTypedValue(0.0f);
   }
+  _flatShading = flatShadingEnabled;
 
   const HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim.dataSource);
   const HdMeshTopologySchema topoSchema = meshSchema.GetTopology();
@@ -433,8 +712,44 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
     holeIndices = ds->GetTypedValue(0.0f);
   }
 
-  _topology = HdMeshTopology(
-      scheme, orientation, faceVertexCounts, faceVertexIndices, holeIndices, refineLevel);
+  /* Blender's Adaptive Subdivision: Cycles dices the mesh to the dicing rate in pixels, up to
+   * the Max Subdivisions render setting, also without a refine level. Without it, the mesh is
+   * subdivided up to its refine level. */
+  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+  const bool adaptive = IsAdaptiveSubdivision(sceneDelegate);
+  _adaptiveSubdivision = adaptive;
+  /* Without the Cycles setting, Karma's Dicing Quality: quality 2 dices twice as finely, so half
+   * the dicing rate (approximate, Karma's micropolygon size is not specified in pixels). */
+  VtValue dicingRate = GetObjectSetting(primvars, "dicing_rate");
+  if (dicingRate.IsEmpty()) {
+    const float quality = VtValue::Cast<float>(
+                              ReadPrimvar(primvars, TfToken("karma:object:dicingquality")))
+                              .GetWithDefault(0.0f);
+    if (quality > 0.0f) {
+      dicingRate = VtValue(1.0f / quality);
+    }
+  }
+  const float dicingScale = std::max(
+      0.0f, VtValue::Cast<float>(dicingRate).GetWithDefault(1.0f));
+  if (adaptive) {
+    refineLevel = std::max(refineLevel, 1);
+    /* Houdini's SOP Import authors polygon meshes as "none": dice them flat (Blender's Simple
+     * subdivision), so displacement has vertices to move, like Karma dicing polygons. */
+    if (scheme == PxOsdOpenSubdivTokens->none) {
+      scheme = PxOsdOpenSubdivTokens->bilinear;
+    }
+  }
+
+  /* Use refinement only for supported subdivision meshes, so triangle indices
+   * and face-varying primvars agree about which holes to omit. */
+  const bool useSubdivision = refineLevel > 0 && (scheme == PxOsdOpenSubdivTokens->bilinear ||
+                                                  scheme == PxOsdOpenSubdivTokens->catmullClark);
+  _topology = HdMeshTopology(scheme,
+                             orientation,
+                             faceVertexCounts,
+                             faceVertexIndices,
+                             holeIndices,
+                             useSubdivision ? refineLevel : 0);
 
   /* Geom subsets are published as child prims of the mesh in the scene index. */
   HdGeomSubsets geomSubsetsList;
@@ -552,8 +867,8 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
     _geom->tag_smooth_modified();
   }
   else {
-    const HdSubdivisionTagsSchema subdivSchema = HdSubdivisionTagsSchema::GetFromParent(
-        prim.dataSource);
+    /* The subdivision tags are in the mesh schema (mesh.subdivisionTags). */
+    const HdSubdivisionTagsSchema subdivSchema = meshSchema.GetSubdivisionTags();
     PxOsdSubdivTags subdivTags;
     if (auto ds = subdivSchema.GetInterpolateBoundary()) {
       subdivTags.SetVertexInterpolationRule(ds->GetTypedValue(0.0f));
@@ -646,23 +961,49 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
                                    creaseWeights[creaseLengthOffset] :
                                    creaseWeights[createWeightOffset];
 
-          _geom->add_edge_crease(v0, v1, weight);
+          /* USD sharpness is OpenSubdiv's (10 = infinitely sharp), Cycles' crease is that / 10. */
+          _geom->add_edge_crease(v0, v1, weight / 10.0f);
         }
 
         indexOffset += creaseLength;
         creaseLengthOffset++;
       }
-
-      const VtIntArray cornerIndices = subdivTags.GetCornerIndices();
-      const VtFloatArray cornerWeights = subdivTags.GetCornerWeights();
-
-      for (size_t i = 0; i < cornerIndices.size(); ++i) {
-        _geom->add_vertex_crease(cornerIndices[i], cornerWeights[i]);
-      }
     }
 
-    _geom->set_subd_dicing_rate(1.0f);
-    _geom->set_subd_max_level(_topology.GetRefineLevel());
+    /* Corners also without edge creases. */
+    const VtIntArray cornerIndices = subdivTags.GetCornerIndices();
+    const VtFloatArray cornerWeights = subdivTags.GetCornerWeights();
+    for (size_t i = 0; i < std::min(cornerIndices.size(), cornerWeights.size()); ++i) {
+      _geom->add_vertex_crease(cornerIndices[i], cornerWeights[i] / 10.0f);
+    }
+
+    /* Boundary and face-varying rules, with the USD fallbacks when not authored. */
+    const TfToken boundary = subdivTags.GetVertexInterpolationRule();
+    _geom->set_subdivision_boundary_interpolation(
+        boundary == PxOsdOpenSubdivTokens->none     ? Mesh::SUBDIVISION_BOUNDARY_NONE :
+        boundary == PxOsdOpenSubdivTokens->edgeOnly ? Mesh::SUBDIVISION_BOUNDARY_EDGE_ONLY :
+                                                      Mesh::SUBDIVISION_BOUNDARY_EDGE_AND_CORNER);
+    const TfToken fvar = subdivTags.GetFaceVaryingInterpolationRule();
+    _geom->set_subdivision_fvar_interpolation(
+        fvar == PxOsdOpenSubdivTokens->none         ? Mesh::SUBDIVISION_FVAR_LINEAR_NONE :
+        fvar == PxOsdOpenSubdivTokens->cornersOnly  ? Mesh::SUBDIVISION_FVAR_LINEAR_CORNERS_ONLY :
+        fvar == PxOsdOpenSubdivTokens->cornersPlus2 ? Mesh::SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS2 :
+        fvar == PxOsdOpenSubdivTokens->boundaries   ? Mesh::SUBDIVISION_FVAR_LINEAR_BOUNDARIES :
+        fvar == PxOsdOpenSubdivTokens->all          ? Mesh::SUBDIVISION_FVAR_LINEAR_ALL :
+                                                      Mesh::SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS1);
+
+    /* Diced in pixels of the dicing camera (the render camera, HdCyclesRenderPass). */
+    _geom->set_subd_adaptive_space(Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL);
+    if (adaptive) {
+      // Like Blender, at least 0.1 pixels
+      _geom->set_subd_dicing_rate(std::max(
+          0.1f, (_session->IsViewport() ? dicing.previewRate : dicing.rate) * dicingScale));
+      _geom->set_subd_max_level(dicing.maxLevel);
+    }
+    else {
+      _geom->set_subd_dicing_rate(1.0f);
+      _geom->set_subd_max_level(_topology.GetRefineLevel());
+    }
     if (!_instances.empty()) {
       _geom->set_subd_objecttoworld(_instances[0]->get_tfm());
     }

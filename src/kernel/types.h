@@ -393,6 +393,9 @@ enum PassType {
   PASS_VOLUME_INDIRECT,
   PASS_VOLUME_SCATTER,
   PASS_VOLUME_TRANSMIT,
+  /* Lights, geometry lights and the world seen directly by the camera (Karma's CL), which then
+   * are not in the emission pass (Karma's CO). */
+  PASS_VISIBLE_LIGHTS,
   PASS_CATEGORY_LIGHT_END = 31,
 
   /* Data passes */
@@ -453,11 +456,13 @@ enum PassType {
   PASS_DENOISING_DEPTH,
   PASS_DENOISING_BACKWARD_MOTION,
   PASS_DENOISING_SPECULAR_MOTION,
+  PASS_DENOISING_SPECULAR_HIT_DISTANCE,
   PASS_CATEGORY_DENOISING_END = 95,
 
   PASS_BAKE_PRIMITIVE,
   PASS_BAKE_SEED,
   PASS_BAKE_DIFFERENTIAL,
+  PASS_BAKE_OBJECT,
   PASS_CATEGORY_BAKE_END = 127,
 
   PASS_DENOISING_PREVIOUS,
@@ -839,14 +844,19 @@ enum AttributeStandard : int {
   ATTR_STD_GSPLAT_ROTATION,
   ATTR_STD_GSPLAT_SCALE,
 
+  /* Normalized shutter interval for particle existence, independent of radius. */
+  ATTR_STD_POINT_LIFETIME,
+
   ATTR_STD_NUM,
 
   ATTR_STD_NOT_FOUND = -0x7fffffff
 };
 
 enum AttributeFlag {
-  ATTR_SUBDIVIDE_SMOOTH_FVAR = (1 << 0), /* This attribute is face-varying and requires smooth
-                                          * subdivision (typically UV map). */
+  /* This attribute is face-varying and requires smooth subdivision (typically UV map). */
+  ATTR_SUBDIVIDE_SMOOTH_FVAR = (1 << 0),
+  /* Preserve linear interpolation when converting UVs from other domains to face-varying. */
+  ATTR_SUBDIVIDE_LINEAR_FVAR = (1 << 1),
 };
 
 struct AttributeDescriptor {
@@ -888,6 +898,9 @@ struct AttributeMap {
 #else
 #  define MAX_VOLUME_STACK_SIZE __MAX_VOLUME_STACK_SIZE__
 #endif
+
+/* Media of nested dielectrics a path can be inside of at once, plus the terminator. */
+#define MAX_DIELECTRIC_STACK_SIZE 4
 
 #define MAX_VOLUME_CLOSURE 8  // NOLINT
 /* Set the maximal resolution to be 128 (2^7) to limit traversing overhead. */
@@ -965,6 +978,9 @@ enum ShaderRuntimeFlag {
   SR_RAY_PORTAL = (1 << 12),
   /* BSDF has dispersion. */
   SR_BSDF_HAS_DISPERSION = (1 << 13),
+  /* Surface is inside a medium of higher volume stack priority, its dielectric closures are
+   * replaced by a transparent one (nested dielectrics). */
+  SR_PRIORITY_MASKED = (1 << 14),
 
   /* Flags that indicate the presence of closures. */
   SR_CLOSURE_FLAG = (SR_EMISSION | SR_BSDF | SR_BSDF_HAS_EVAL | SR_BSSRDF | SR_HOLDOUT |
@@ -1045,6 +1061,10 @@ enum ShaderDataObjectFlag : uint {
   SD_OBJECT_HAS_VOLUME_MOTION = (1u << 11),
   /* Geometry has per-corner normals instead of per-vertex. */
   SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12),
+  /* Emission of the object is a light's (USD geometry light), for the visible lights pass. */
+  SD_OBJECT_GEOMETRY_LIGHT = (1u << 13),
+  /* Point intersections are clipped to a per-point shutter interval. */
+  SD_OBJECT_HAS_POINT_LIFETIME = (1u << 14),
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1053,7 +1073,8 @@ enum ShaderDataObjectFlag : uint {
                      SD_OBJECT_NEGATIVE_SCALE | SD_OBJECT_HAS_VOLUME |
                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
-                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS)
+                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS |
+                     SD_OBJECT_GEOMETRY_LIGHT | SD_OBJECT_HAS_POINT_LIFETIME)
 };
 
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
@@ -1124,6 +1145,11 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
   /* ray start position, only set for backgrounds */
   float3 ray_P;
   float ray_dP;
+
+  /* Nested dielectrics: IOR of the medium on the other side of the surface, and absolute IOR of
+   * the dielectric closures of this surface (recorded when the path enters it). */
+  float opposite_ior;
+  float medium_ior;
 
   /* LCG state for closures that require additional random numbers. */
   uint lcg_state;
@@ -1205,6 +1231,16 @@ struct LocalIntersection {
  * must match exactly. Structs are padded to ensure 16 byte alignment, and we
  * do not use float3 because its size may not be the same on all devices. */
 
+struct ccl_align(16) KernelCameraIntrinsic {
+  float4 projection; /* Near, far, tan(half FOV), orthographic scale. */
+  float4 fisheye;    /* FOV, lens, fitted sensor width/height. */
+  float4 equirectangular_range;
+  float4 cylindrical_range;
+  float4 polynomial;
+  float4 extra; /* Polynomial bias; remaining components reserved/zero. */
+};
+static_assert_align(KernelCameraIntrinsic, 16);
+
 struct KernelCamera {
   /* type */
   int type;
@@ -1219,10 +1255,18 @@ struct KernelCamera {
   /* motion blur */
   float shuttertime;
   int num_motion_steps, have_perspective_motion;
+  float motion_time_offset;
 
+  int num_dof_motion_steps;
+  float aperture_ratio;
+
+  /* Shutter-sampled projection, see KernelCameraIntrinsic. */
+  int num_intrinsic_motion_steps;
   int pad1;
   int pad2;
   int pad3;
+  KernelCameraIntrinsic intrinsic;
+  float4 intrinsic_raster; /* Unit projection-space raster offset and dx/dy. */
 
   /* panorama */
   int panorama_type;
@@ -1398,6 +1442,12 @@ struct KernelBake {
   int object_index;
   int tri_offset;
   int use_camera;
+  /* Sizes of the object and triangle arrays, to validate the objects and triangles of the bake
+   * object pass, which the application writes. */
+  int num_objects;
+  int num_triangles;
+  int pad1;
+  int pad2;
 };
 static_assert_align(KernelBake, 16);
 
@@ -1514,11 +1564,18 @@ struct KernelObject {
   uint visibility;
   int primitive_type;
 
+  /* Nested dielectric priority overriding the shader's, -1 for none. */
+  int dielectric_priority;
+
   /* TODO: separate array to avoid memory overhead when not used. */
   uint64_t light_set_membership;
   uint receiver_light_set;
   uint64_t shadow_set_membership;
   uint blocker_shadow_set;
+
+  /* Shadow color of a light or geometry light object, black is a regular shadow (fills the tail
+   * padding, the struct does not grow). */
+  float shadow_color[3];
 };
 static_assert_align(KernelObject, 16);
 
@@ -1581,7 +1638,13 @@ struct KernelLight {
   float max_bounces;
   float strength[3];
   int use_caustics;
-  int pad;
+  /* Multipliers of the light's diffuse and glossy reflection, 1 is unchanged. */
+  float diffuse_fac;
+  float glossy_fac;
+  /* Only blockers this close to the shaded point cast shadows, FLT_MAX for all
+   * (light_sample_shadow_distance_init). */
+  float shadow_distance;
+  int pad[2];
   union {
     KernelSpotLight spot;
     KernelAreaLight area;
@@ -1730,7 +1793,8 @@ struct KernelShader {
   float cryptomatte_id;
   int flags;
   int pass_id;
-  int pad2, pad3;
+  int volume_stack_priority;
+  int pad3;
 };
 static_assert_align(KernelShader, 16);
 

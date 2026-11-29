@@ -27,6 +27,7 @@
 #  include "util/projection.h"
 #  include "util/task.h"
 
+#  include <filesystem>
 #  include <iomanip>
 #  include <sstream>
 
@@ -136,6 +137,93 @@ void OSLManager::device_update_pre(Device * /*device*/, Scene *scene)
   }
 }
 
+/* Thread infos reused for optimizing multiple groups. Each thread info that
+ * JITs creates a memory manager that OSL keeps as long as the shading system
+ * exists. This only reduces the problem and does not solve it for repeated
+ * compilation, and OSL's own optimize_all_groups() has the same problem. */
+class OSLThreadInfoPool {
+ public:
+  ~OSLThreadInfoPool()
+  {
+    for (const auto &[ss, thread_info] : thread_infos_) {
+      ss->destroy_thread_info(thread_info);
+    }
+  }
+
+  OSL::PerThreadInfo *acquire(OSL::ShadingSystem *ss)
+  {
+    const thread_scoped_lock lock(mutex_);
+    for (auto it = thread_infos_.begin(); it != thread_infos_.end(); ++it) {
+      if (it->first == ss) {
+        OSL::PerThreadInfo *thread_info = it->second;
+        thread_infos_.erase(it);
+        return thread_info;
+      }
+    }
+    return ss->create_thread_info();
+  }
+
+  void release(OSL::ShadingSystem *ss, OSL::PerThreadInfo *thread_info)
+  {
+    const thread_scoped_lock lock(mutex_);
+    thread_infos_.emplace_back(ss, thread_info);
+  }
+
+ private:
+  thread_mutex mutex_;
+  vector<std::pair<OSL::ShadingSystem *, OSL::PerThreadInfo *>> thread_infos_;
+};
+
+static void optimize_group(OSLThreadInfoPool &thread_infos,
+                           OSL::ShadingSystem *ss,
+                           ImageManager *image_manager,
+                           OSL::ShaderGroup *group)
+{
+  /* Shading context for this group only, as it can't be shared between threads. It
+   * identifies the image manager in #OSLRenderServices::get_texture_handle(). */
+  OSLRenderServices *services = static_cast<OSLRenderServices *>(ss->renderer());
+  OSL::PerThreadInfo *thread_info = thread_infos.acquire(ss);
+  /* Dummy texture thread info like the render threads (OSLThreadData): there is no OSL texture
+   * system, which constant folding of gettextureinfo would ask for one. */
+  OSL::ShadingContext *context = ss->get_context(
+      thread_info, reinterpret_cast<OSL::TextureSystem::Perthread *>(1));
+  services->image_manager_add(context, image_manager);
+
+  ss->optimize_group(group, context, true);
+
+  services->image_manager_remove(context);
+  ss->release_context(context);
+  thread_infos.release(ss, thread_info);
+}
+
+static void optimize_group(TaskPool &pool,
+                           OSLThreadInfoPool &thread_infos,
+                           OSL::ShadingSystem *ss,
+                           ImageManager *image_manager,
+                           const OSL::ShaderGroupRef &group_ref)
+{
+  if (!group_ref) {
+    return;
+  }
+
+  /* Workaround #156348: depending on the system-wide `libgcc` version, EH frames
+   * registered and de-registered during OSL JIT might leave the process in a bad state.
+   * There is a bug report about it in the gcc:
+   * https://gcc.gnu.org/bugzilla/show_bug.cgi?id=119151
+   *
+   * Note that it is the runtime libgcc version that matters, as it is linked dynamically.
+   */
+  OSL::ShaderGroup *group = group_ref.get();
+#  if defined(_WIN32) || defined(__APPLE__)
+  pool.push([&thread_infos, ss, image_manager, group]() {
+    optimize_group(thread_infos, ss, image_manager, group);
+  });
+#  else
+  optimize_group(thread_infos, ss, image_manager, group);
+  (void)pool;
+#  endif
+}
+
 void OSLManager::device_update_post(Device *device,
                                     Scene *scene,
                                     Progress &progress,
@@ -171,7 +259,7 @@ void OSLManager::device_update_post(Device *device,
       og->camera_state = group;
       og->use_camera = true;
 
-      /* Memory layout is {P, dPdx, dPdy, D, dDdx, dDdy, T}.
+      /* Memory layout is {P, dPdx, dPdy, D, dDdx, dDdy, T, clip_range}.
        * If we request derivs from OSL, it will automatically output them after the main parameter.
        * However, some scripts might have more efficient ways to compute them explicitly, so if a
        * script has any of the derivative outputs we use those instead. */
@@ -203,6 +291,7 @@ void OSLManager::device_update_post(Device *device,
       add_param("position", OIIO::TypePoint, !explicit_derivs, 0);
       add_param("direction", OIIO::TypeVector, !explicit_derivs, 9);
       add_param("throughput", OIIO::TypeColor, false, 18);
+      add_param("clip_range", OIIO::TypeVector, false, 21);
     });
   }
   else if (need_update()) {
@@ -232,27 +321,33 @@ void OSLManager::device_update_post(Device *device,
      */
     const thread_scoped_lock lock(ss_shared_mutex);
 
-    /* Set current image manager during the lock, so that there is no conflict with other shader
-     * manager instances.
+    /* Only optimize the groups of this scene, with its own image manager for texture handles.
+     * The shading system is shared with other sessions, which optimize their own groups.
      *
-     * It is used in "OSLRenderServices::get_texture_handle" called during optimization below to
-     * load images for the GPU. */
-    OSLRenderServices::image_manager = scene->image_manager.get();
+     * Isolate to avoid running tasks that wait for the lock held by this thread. */
+    ImageManager *image_manager = scene->image_manager.get();
+    isolate_task([&]() {
+      OSLThreadInfoPool thread_infos;
+      TaskPool pool;
 
-    foreach_shading_system([](OSL::ShadingSystem *ss) {
-    /* Workaround #156348: depending on the system-wide `libgcc` version, EH frames registered and
-     * de-registered during OSL JIT might leave the process in a bad state. There is a bug report
-     * about it in the gcc: https://gcc.gnu.org/bugzilla/show_bug.cgi?id=119151
-     *
-     * Note that it is the runtime libgcc version that matters, as it is linked dynamically. */
-#  if defined(_WIN32) || defined(__APPLE__)
-      ss->optimize_all_groups();
-#  else
-      ss->optimize_all_groups(1);
-#  endif
+      foreach_osl_device(device, [&](Device *sub_device, OSLGlobals *og) {
+        const auto ss_it = ss_map.find(sub_device->info.type);
+        if (ss_it == ss_map.end()) {
+          return;
+        }
+        OSL::ShadingSystem *ss = ss_it->second.get();
+        for (const vector<OSL::ShaderGroupRef> *states :
+             {&og->surface_state, &og->volume_state, &og->displacement_state, &og->bump_state})
+        {
+          for (const OSL::ShaderGroupRef &group_ref : *states) {
+            optimize_group(pool, thread_infos, ss, image_manager, group_ref);
+          }
+        }
+        optimize_group(pool, thread_infos, ss, image_manager, og->camera_state);
+      });
+
+      pool.wait_work();
     });
-
-    OSLRenderServices::image_manager = nullptr;
   }
 
   /* Load OSL kernels on changes to shaders, or when main kernels got reloaded. */
@@ -506,9 +601,19 @@ const char *OSLManager::shader_load_filepath(string filepath)
   uint64_t modified_time = path_modified_time(filepath);
 
   if (extension == ".osl") {
-    /* .OSL File */
-    const string osopath = filepath.substr(0, len - 4) + ".oso";
-    const uint64_t oso_modified_time = path_modified_time(osopath);
+    /* .OSL File, compiled next to it, or in the temporary directory when that is not writable
+     * (e.g. installed example scripts). */
+    string osopath = filepath.substr(0, len - 4) + ".oso";
+    uint64_t oso_modified_time = path_modified_time(osopath);
+    MD5Hash md5;
+    md5.append(filepath);
+    const string temp_osopath = path_join(
+        path_join(std::filesystem::temp_directory_path().string(), "cycles_osl"),
+        md5.get_hex() + ".oso");
+    if (oso_modified_time < modified_time && path_modified_time(temp_osopath) >= modified_time) {
+      osopath = temp_osopath;
+      oso_modified_time = path_modified_time(osopath);
+    }
 
     /* test if we have loaded the corresponding .OSO already */
     if (oso_modified_time != 0) {
@@ -521,7 +626,11 @@ const char *OSLManager::shader_load_filepath(string filepath)
 
     /* Auto-compile .OSL to .OSO if needed. */
     if (oso_modified_time == 0 || (oso_modified_time < modified_time)) {
-      OSLManager::osl_compile(filepath, osopath);
+      if (!OSLManager::osl_compile(filepath, osopath) && osopath != temp_osopath) {
+        osopath = temp_osopath;
+        path_create_directories(osopath);
+        OSLManager::osl_compile(filepath, osopath);
+      }
       modified_time = path_modified_time(osopath);
     }
     else {
@@ -623,9 +732,12 @@ const char *OSLManager::shader_load_bytecode(const string &hash, const string &b
   }
 
   /* this is a bit weak, but works */
-  info.has_surface_emission = (bytecode.find("\"emission\"") != string::npos);
-  info.has_surface_transparent = (bytecode.find("\"transparent\"") != string::npos);
-  info.has_surface_bssrdf = (bytecode.find("\"bssrdf\"") != string::npos);
+  info.has_surface_emission = (bytecode.find("\"emission\"") != string::npos ||
+                               bytecode.find("\"uniform_edf\"") != string::npos);
+  info.has_surface_transparent = (bytecode.find("\"transparent\"") != string::npos ||
+                                  bytecode.find("\"transparent_bsdf\"") != string::npos);
+  info.has_surface_bssrdf = (bytecode.find("\"bssrdf\"") != string::npos ||
+                             bytecode.find("\"subsurface_bssrdf\"") != string::npos);
   info.attributes = oso_getattribute_names(bytecode);
 
   loaded_shaders[hash] = info;
@@ -678,23 +790,45 @@ void OSLShaderManager::device_update_specific(Device *device,
   /* create shaders */
   Shader *background_shader = scene->background->get_shader(scene);
 
-  /* compile each shader to OSL shader groups */
+  /* compile each shader to OSL shader groups. Compiling can decode tiles of UDIM sets that
+   * shaders compiled before, also in earlier updates (ImageManager::conform_udim_tiles): then
+   * compile the shaders with UDIM images again with the final compression. */
+  const auto uses_udim = [](const Shader *shader) {
+    for (const ShaderNode *node : shader->graph->nodes) {
+      if (node->type == ImageTextureNode::get_node_type() &&
+          !static_cast<const ImageTextureNode *>(node)->get_tiles().empty())
+      {
+        return true;
+      }
+    }
+    return false;
+  };
   TaskPool task_pool;
-  for (Shader *shader : scene->shaders) {
-    assert(shader->graph);
+  bool recompile = false;
+  do {
+    for (Shader *shader : scene->shaders) {
+      assert(shader->graph);
+      if (recompile) {
+        if (!uses_udim(shader)) {
+          continue;
+        }
+        shader->tag_modified();
+      }
 
-    auto compile = [scene, &progress, shader, background_shader](Device *sub_device,
-                                                                 OSLGlobals *) {
-      OSL::ShadingSystem *ss = scene->osl_manager->get_shading_system(sub_device);
+      auto compile = [scene, &progress, shader, background_shader](Device *sub_device,
+                                                                   OSLGlobals *) {
+        OSL::ShadingSystem *ss = scene->osl_manager->get_shading_system(sub_device);
 
-      OSLCompiler compiler(ss, scene, progress, sub_device);
-      compiler.background = (shader == background_shader);
-      compiler.compile(shader);
-    };
+        OSLCompiler compiler(ss, scene, progress, sub_device);
+        compiler.background = (shader == background_shader);
+        compiler.compile(shader);
+      };
 
-    task_pool.push([device, compile] { OSLManager::foreach_osl_device(device, compile); });
-  }
-  task_pool.wait_work();
+      task_pool.push([device, compile] { OSLManager::foreach_osl_device(device, compile); });
+    }
+    task_pool.wait_work();
+    recompile = scene->image_manager->take_udim_compression_changed();
+  } while (recompile);
 
   if (progress.get_cancel()) {
     return;
@@ -716,10 +850,6 @@ void OSLShaderManager::device_update_specific(Device *device,
           }
         });
 
-    if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
-      scene->light_manager->tag_update(scene, LightManager::SHADER_COMPILED);
-    }
-
     scene->osl_manager->tag_update();
   }
 
@@ -729,6 +859,8 @@ void OSLShaderManager::device_update_specific(Device *device,
   OSLManager::foreach_osl_device(device, [background_id](Device *, OSLGlobals *og) {
     og->background_state = og->surface_state[background_id & SHADER_MASK];
   });
+
+  tag_lights_for_compiled_shaders(scene);
 
   for (Shader *shader : scene->shaders) {
     shader->clear_modified();
@@ -932,6 +1064,8 @@ OSLNode *OSLShaderManager::osl_node(ShaderGraph *graph,
     node->filepath = filepath;
   }
   node->requested_attributes = info->attributes;
+  node->has_bssrdf = info->has_surface_bssrdf;
+  node->has_transparent = info->has_surface_transparent;
 
   /* Generate inputs and outputs */
   node->create_inputs_outputs(node->type);

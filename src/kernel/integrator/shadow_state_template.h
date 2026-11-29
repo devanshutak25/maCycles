@@ -40,15 +40,31 @@ KERNEL_STRUCT_MEMBER(shadow_path,
                      PackedSpectrum,
                      unshadowed_throughput,
                      KERNEL_FEATURE_AO_ADDITIVE)
-/* Ratio of throughput to distinguish diffuse / glossy / transmission render passes. */
+/* Ratio of throughput to distinguish diffuse / glossy / transmission render passes.
+ * Preserve float precision: independent half rounding leaks reflection energy into the
+ * implicit transmission remainder, which cannot reconstruct a zero-transmission material. */
 KERNEL_STRUCT_MEMBER(shadow_path,
-                     SpectrumCompressedOnGPU,
+                     PackedSpectrum,
                      pass_diffuse_weight,
                      KERNEL_FEATURE_LIGHT_PASSES)
 KERNEL_STRUCT_MEMBER(shadow_path,
-                     SpectrumCompressedOnGPU,
+                     PackedSpectrum,
                      pass_glossy_weight,
                      KERNEL_FEATURE_LIGHT_PASSES)
+/* Shadow color of the light: the unweighted light contribution times the shadow color, zero
+ * without one, and the shadow color over the MIS weight (light_sample_shadow_color_init). */
+KERNEL_STRUCT_MEMBER(shadow_path,
+                     PackedSpectrum,
+                     shadow_color_throughput,
+                     KERNEL_FEATURE_SHADOW_COLOR)
+KERNEL_STRUCT_MEMBER(shadow_path,
+                     PackedSpectrum,
+                     shadow_color_weight,
+                     KERNEL_FEATURE_SHADOW_COLOR)
+/* Shadow distance of the light, FLT_MAX for none, and one over the MIS weight of the light
+ * sample, 1 once used (light_sample_shadow_distance_init). */
+KERNEL_STRUCT_MEMBER(shadow_path, float, shadow_distance, KERNEL_FEATURE_SHADOW_DISTANCE)
+KERNEL_STRUCT_MEMBER(shadow_path, float, shadow_distance_weight, KERNEL_FEATURE_SHADOW_DISTANCE)
 /* Packed number of intersections found by ray-tracing, and on GPU also the resume hit index
  * and skip_volume flag for cache miss handling.
  * Note that this is the total number of intersections for the shadow ray.

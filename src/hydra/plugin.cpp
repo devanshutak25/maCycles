@@ -5,7 +5,9 @@
 
 #include "hydra/plugin.h"
 #include "hydra/implicit_mesh.h"
+#include "hydra/mesh_light.h"
 #include "hydra/render_delegate.h"
+#include "hydra/render_pass_scene_index.h"
 #include "hydra/resync_scene_index.h"
 #include "util/log.h"
 #include "util/path.h"
@@ -19,7 +21,11 @@
 #  include <pxr/imaging/hd/retainedDataSource.h>
 #  include <pxr/imaging/hd/sceneIndexPluginRegistry.h>
 #  include <pxr/imaging/hd/tokens.h>
+#  include <pxr/imaging/hdGp/generativeProceduralResolvingSceneIndex.h>
 #  include <pxr/imaging/hdsi/lightLinkingSceneIndex.h>
+#  include <pxr/imaging/hdsi/nurbsApproximatingSceneIndex.h>
+#  include <pxr/imaging/hdsi/renderPassPruneSceneIndex.h>
+#  include <pxr/imaging/hdsi/tetMeshConversionSceneIndex.h>
 #endif
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -100,6 +106,49 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
       0,
       HdSceneIndexPluginRegistry::InsertionOrderAtStart);
 
+  /* Nor tetrahedral meshes (their surface triangles as a mesh) or NURBS (curves approximated as
+   * basis curves, patches as meshes), like Storm. Registered before the procedurals at the start
+   * of the phase: after them in the chain, so procedurals can make these too. */
+  HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
+      "Cycles",
+      [](const std::string & /*renderInstanceId*/,
+         const HdSceneIndexBaseRefPtr &inputScene,
+         const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
+        return HdsiNurbsApproximatingSceneIndex::New(
+            HdsiTetMeshConversionSceneIndex::New(inputScene));
+      },
+      nullptr,
+      0,
+      HdSceneIndexPluginRegistry::InsertionOrderAtStart);
+
+  /* The active UsdRenderPass (husk --pass): husk only makes it the scene globals'
+   * activeRenderPassPrim, the render delegate applies its prune, renderVisibility,
+   * cameraVisibility and matte collections. After the procedurals, so their prims are in the
+   * pass. */
+  HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
+      "Cycles",
+      [](const std::string & /*renderInstanceId*/,
+         const HdSceneIndexBaseRefPtr &inputScene,
+         const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
+        return HD_CYCLES_NS::HdCyclesRenderPassSceneIndex::New(
+            HdsiRenderPassPruneSceneIndex::New(inputScene));
+      },
+      nullptr,
+      0,
+      HdSceneIndexPluginRegistry::InsertionOrderAtEnd);
+
+  /* Light prims for the geometry lights, so the light linking below computes their links. */
+  HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
+      "Cycles",
+      [](const std::string & /*renderInstanceId*/,
+         const HdSceneIndexBaseRefPtr &inputScene,
+         const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
+        return HD_CYCLES_NS::HdCyclesGeometryLightSceneIndex::New(inputScene);
+      },
+      nullptr,
+      0,
+      HdSceneIndexPluginRegistry::InsertionOrderAtEnd);
+
   /* Light and shadow linking: categories of the light linking collections on lights, and the
    * categories each geometry prim belongs to. */
   const VtArray<TfToken> lightTypes(HdLightPrimTypeTokens().begin(),
@@ -107,6 +156,7 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
   const VtArray<TfToken> geometryTypes = {HdPrimTypeTokens->mesh,
                                           HdPrimTypeTokens->basisCurves,
                                           HdPrimTypeTokens->points,
+                                          HdPrimTypeTokens->particleField,
                                           HdPrimTypeTokens->volume};
   HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
       "Cycles",
@@ -125,6 +175,21 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
           HdRetainedTypedSampledDataSource<VtArray<TfToken>>::New(geometryTypes)),
       0,
       HdSceneIndexPluginRegistry::InsertionOrderAtEnd);
+
+  /* Hydra generative procedurals (hdGp plugins), which USD only resolves for every renderer
+   * with HDGP_INCLUDE_DEFAULT_RESOLVER; resolving procedurals twice finds none the second time. */
+  HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
+      "Cycles",
+      [](const std::string & /*renderInstanceId*/,
+         const HdSceneIndexBaseRefPtr &inputScene,
+         const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
+        return HdGpGenerativeProceduralResolvingSceneIndex::New(inputScene);
+      },
+      nullptr,
+      /* Registered after the implicit surfaces at the start of the same phase: first in the
+       * chain, so the shapes procedurals make become meshes too. */
+      0,
+      HdSceneIndexPluginRegistry::InsertionOrderAtStart);
 
   /* Last in the chain, after every scene index that adds prims, so that the render delegate can
    * have any prim synced again (HdCyclesDelegate::Update), and the velocities of all prims are

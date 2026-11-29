@@ -21,6 +21,8 @@ BLENDER_NODES = {
     "invert": "ShaderNodeInvert",
     "mix": "ShaderNodeMixRGB",
     "mix_closure": "ShaderNodeMixShader",
+    # Hand-written layout from the WIP OpenPBR pull request (Blender 5.3 has no such node).
+    "open_pbr_bsdf": "ShaderNodeBsdfOpenPBR",
     "ies_light": "ShaderNodeTexIES",
     "rgb_ramp": "ShaderNodeValToRGB",
     "vertex_color": "ShaderNodeVertexColor",
@@ -179,6 +181,9 @@ VARIANT_MENUS = {
     "glossy_bsdf": "Shader",
     "scene_time": "Input",
     "set_normal": "Utilities/Vector",
+    # Delegate node (expanded by the translator), not in Blender.
+    "parallax_occlusion": "Vector",
+    "dome_texture": "Input",
 }
 
 
@@ -278,6 +283,19 @@ RANGE_OVERRIDES = {
                     "sun_rotation": (0.0, 2.0 * math.pi, False, False)},
     "vector_rotate": {"angle": (-math.pi, math.pi, False, False)},
     "gabor_texture": {"orientation_2d": (0.0, math.pi, False, False)},
+    # OpenPBR declares IORs as 1 to 3 and lengths as 0 to 1, the OpenPBR spec only bounds them
+    # below. Specular Weight goes above 1, the thickness is in micrometers, Thin Walled is an int.
+    "open_pbr_bsdf": {"specular_ior": (1.0, 3.0, True, False),
+                      "coat_ior": (1.0, 3.0, True, False),
+                      "thin_film_ior": (1.0, 3.0, True, False),
+                      "specular_weight": (0.0, 1.0, True, False),
+                      "transmission_depth": (0.0, 1.0, True, False),
+                      "subsurface_radius": (0.0, 1.0, True, False),
+                      "transmission_dispersion_abbe_number": (9.0, 91.0, False, False),
+                      "thin_film_thickness": (0.0, 1.0, True, False),
+                      "geometry_thin_walled": (0, 1, True, True)},
+    # Delegate node: the expansion caps the layers at 64.
+    "parallax_occlusion": {"steps": (1, 64, True, True)},
 }
 
 
@@ -450,7 +468,8 @@ def node_layout(cycles_node, layouts, problems):
                 panels.append(TEXTURE_MAPPING_PANEL)
         else:
             add(socket, hidden=socket["name"] in internal,
-                default=SOCKET_DEFAULTS.get(name, {}).get(socket["name"], socket.get("default")))
+                default=SOCKET_DEFAULTS.get(name, {}).get(socket["name"], socket.get("default")),
+                range=RANGE_OVERRIDES.get(name, {}).get(socket["name"]))
 
     if name == "raycast":
         for i in range(1, RAYCAST_ATTRIBUTES + 1):
@@ -463,6 +482,32 @@ def node_layout(cycles_node, layouts, problems):
     top = [p for p in params if not p["panel"]]
     in_panels = [p for panel in panels for p in params if p["panel"] == panel]
     return label, panels, top + in_panels
+
+
+def sanitize_parm_name(name):
+    name = name.strip()
+    name = re.sub(r"[^0-9a-zA-Z_]", "_", name)
+    if re.match(r"^[0-9]", name):
+        name = "_" + name
+    if not name:
+        name = "param"
+    return name
+
+
+def name_params(params):
+    """Give each laid out parameter a unique "parm" name and its Houdini "parm_ui" name."""
+    used = set()
+    for param in params:
+        name = param.get("name") or param["socket"]["name"]
+        base = name
+        i = 1
+        while name in used:
+            name = base + "_" + str(i)
+            i += 1
+        used.add(name)
+        param["parm"] = name
+        # Houdini parameter names cannot contain dots (tex_mapping.scale).
+        param["parm_ui"] = sanitize_parm_name(name)
 
 
 def extra_outputs(cycles_node):

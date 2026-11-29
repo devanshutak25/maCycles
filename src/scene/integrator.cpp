@@ -81,6 +81,7 @@ NODE_DEFINE(Integrator)
 
   SOCKET_BOOLEAN(volume_ray_marching, "Biased", false);
   SOCKET_INT(volume_max_steps, "Volume Max Steps", 1024);
+  SOCKET_INT(dielectric_default_priority, "Dielectric Default Priority", 0);
   SOCKET_FLOAT(volume_step_rate, "Volume Step Rate", 1.0f);
 
   static NodeEnum guiding_distribution_enum;
@@ -265,6 +266,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
 
   kintegrator->volume_ray_marching = volume_ray_marching;
   kintegrator->volume_max_steps = volume_max_steps;
+  kintegrator->dielectric_default_priority = max(dielectric_default_priority, 0);
 
   kintegrator->caustics_reflective = caustics_reflective;
   kintegrator->caustics_refractive = caustics_refractive;
@@ -465,6 +467,10 @@ uint64_t Integrator::get_kernel_features() const
     kernel_features |= KERNEL_FEATURE_LIGHT_TREE;
   }
 
+  if (dielectric_default_priority > 0) {
+    kernel_features |= KERNEL_FEATURE_DIELECTRIC_PRIORITY;
+  }
+
   return kernel_features;
 }
 
@@ -543,6 +549,7 @@ DenoiseParams Integrator::get_denoise_params() const
   denoise_params.prefilter = denoiser_prefilter;
   denoise_params.quality = denoiser_quality;
   denoise_params.upscale_factor = denoiser_upscale_factor;
+  denoise_params.history_id = denoise_history_id;
 
   if (scene_has_shadow_catcher_) {
     /* Disable upscaling with shadow catcher, since not all passes required for shadow catcher

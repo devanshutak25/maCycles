@@ -46,6 +46,23 @@ ccl_device_forceinline void osl_zero_albedo(float3 *layer_albedo)
   }
 }
 
+/* Nested dielectrics, see bsdf_dielectric_priority_masked(). A masked closure also covers the
+ * layers below it, so that the skipped surface is fully transparent. */
+ccl_device_forceinline bool osl_closure_priority_masked(ccl_private ShaderData *sd,
+                                                        const uint32_t path_flag,
+                                                        const float3 weight,
+                                                        const float ior,
+                                                        float3 *layer_albedo)
+{
+  if (!bsdf_dielectric_priority_masked(sd, rgb_to_spectrum(weight), path_flag, ior)) {
+    return false;
+  }
+  if (layer_albedo != nullptr) {
+    *layer_albedo = weight;
+  }
+  return true;
+}
+
 ccl_device_forceinline bool osl_closure_skip(KernelGlobals kg,
                                              const PathRayVisibility path_visibility,
                                              const int scattering)
@@ -206,18 +223,22 @@ ccl_device void osl_closure_reflection_setup(KernelGlobals kg,
 
   bsdf->N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
   bsdf->alpha_x = bsdf->alpha_y = 0.0f;
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
-  sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+  sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
 }
 
 ccl_device void osl_closure_refraction_setup(KernelGlobals kg,
                                              ccl_private ShaderData *sd,
                                              const PathRayVisibility path_visibility,
-                                             const uint32_t /*path_flag*/,
+                                             const uint32_t path_flag,
                                              const float3 weight,
                                              const ccl_private RefractionClosure *closure,
-                                             float3 * /*layer_albedo*/)
+                                             float3 *layer_albedo)
 {
+  if (osl_closure_priority_masked(sd, path_flag, weight, closure->ior, layer_albedo)) {
+    return;
+  }
   if (osl_closure_skip(kg, path_visibility, LABEL_SINGULAR)) {
     return;
   }
@@ -231,8 +252,11 @@ ccl_device void osl_closure_refraction_setup(KernelGlobals kg,
   const bool backfacing = (sd->runtime_flag & SR_BACKFACING);
 
   bsdf->N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
-  bsdf->ior = backfacing ? 1.0f / closure->ior : closure->ior;
+  const float ior = closure->ior / sd->opposite_ior;
+  bsdf->ior = backfacing ? 1.0f / ior : ior;
   bsdf->alpha_x = bsdf->alpha_y = 0.0f;
+  /* Retroreflectivity only affects reflected rays */
+  bsdf->retroreflectivity = 0.0f;
 
   sd->runtime_flag |= bsdf_microfacet_ggx_refraction_setup(bsdf);
 }
@@ -274,12 +298,18 @@ ccl_device void osl_closure_ray_portal_bsdf_setup(KernelGlobals /*kg*/,
 ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
                                             ccl_private ShaderData *sd,
                                             const PathRayVisibility path_visibility,
-                                            const uint32_t /*path_flag*/,
+                                            const uint32_t path_flag,
                                             const float3 weight,
                                             const ccl_private CoatBSDFClosure *closure,
                                             float3 *layer_albedo)
 {
   osl_zero_albedo(layer_albedo);
+
+  /* Nested dielectrics: masked with its surface (as the SVM Principled BSDF's coat), and its IOR
+   * relative to the medium outside, at least 1. Records no medium IOR. */
+  if (osl_closure_priority_masked(sd, path_flag, weight, 0.0f, layer_albedo)) {
+    return;
+  }
 
   if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
     return;
@@ -287,11 +317,16 @@ ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
 
   Coat coat;
   coat.tint = rgb_to_spectrum(closure->color);
-  coat.ior = closure->ior;
+  coat.ior = (sd->opposite_ior != 1.0f) ? fmaxf(closure->ior / sd->opposite_ior, 1.0f) :
+                                          closure->ior;
   coat.N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
   coat.roughness = closure->roughness;
-  coat.weight = rgb_to_spectrum(weight);
-  const Spectrum albedo = bsdf_coat_setup(kg, sd, path_visibility, coat);
+  coat.weight = 1.0f;
+  coat.darkening = closure->darkening;
+  coat.T = closure->T;
+  coat.anisotropy = closure->anisotropy;
+
+  const Spectrum albedo = bsdf_coat_setup(kg, sd, path_visibility, coat, rgb_to_spectrum(weight));
 
   if (layer_albedo) {
     *layer_albedo = spectrum_to_rgb(albedo);
@@ -302,12 +337,22 @@ ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
 ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
                                                   ccl_private ShaderData *sd,
                                                   const PathRayVisibility path_visibility,
-                                                  const uint32_t /*path_flag*/,
+                                                  const uint32_t path_flag,
                                                   const float3 weight,
                                                   const ccl_private DielectricBSDFClosure *closure,
                                                   float3 *layer_albedo)
 {
   osl_zero_albedo(layer_albedo);
+
+  /* Only a transmitting closure records the medium IOR, not a coat or specular layer. */
+  if (osl_closure_priority_masked(sd,
+                                  path_flag,
+                                  weight,
+                                  is_zero(closure->transmission_tint) ? 0.0f : closure->ior,
+                                  layer_albedo))
+  {
+    return;
+  }
 
   if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
     return;
@@ -326,24 +371,33 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
     return;
   }
 
+  const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+  const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+
   const bool backfacing = (sd->runtime_flag & SR_BACKFACING);
 
   bsdf->N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
   bsdf->alpha_x = closure->alpha_x;
   bsdf->alpha_y = closure->alpha_y;
-  bsdf->ior = backfacing ? 1.0f / closure->ior : closure->ior;
+  const float ior = closure->ior / sd->opposite_ior;
+  bsdf->ior = backfacing ? 1.0f / ior : ior;
+  bsdf->ior = bsdf_glass_ior(sd, bsdf->ior, closure->inv_abbe);
   bsdf->T = closure->T;
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
   const bool beckmann = closure->distribution == make_string("beckmann", 14712237670914973463ull);
   const bool multiggx = closure->distribution == make_string("multi_ggx", 16842698693386468366ull);
 
-  fresnel->thin_film = {closure->thinfilm_thickness, closure->thinfilm_ior};
+  fresnel->thin_film = {closure->thinfilm_thickness, closure->thinfilm_ior, 1.0f};
   fresnel->tint = {rgb_to_spectrum(closure->reflection_tint),
                    rgb_to_spectrum(closure->transmission_tint)};
   if (backfacing) {
     adjust_thin_film_ior_at_backface(fresnel->thin_film.ior, bsdf->ior);
   }
-  bsdf_dielectric_tint_setup(kg, bsdf, sd, fresnel, beckmann, multiggx);
+  bsdf_dielectric_tint_setup(
+      kg, bsdf, sd, fresnel, reflective_caustics, refractive_caustics, beckmann, multiggx);
 
   if (layer_albedo != nullptr) {
     if (!(sd->runtime_flag & SR_BSDF_HAS_TRANSMISSION)) {
@@ -384,21 +438,23 @@ ccl_device void osl_closure_conductor_bsdf_setup(KernelGlobals kg,
   bsdf->alpha_y = closure->alpha_y;
   bsdf->ior = 0.0f;
   bsdf->T = closure->T;
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
   bool preserve_energy = false;
 
   /* Beckmann */
   if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
-    sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf);
+    sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf, sd);
   }
   /* GGX (either single- or multi-scattering) */
   else {
-    sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+    sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
     preserve_energy = (closure->distribution == make_string("multi_ggx", 16842698693386468366ull));
   }
 
   fresnel->thin_film.thickness = closure->thinfilm_thickness;
   fresnel->thin_film.ior = closure->thinfilm_ior;
+  fresnel->thin_film.weight = 1.0f;
 
   fresnel->ior = {rgb_to_spectrum(closure->ior), rgb_to_spectrum(closure->extinction)};
   bsdf_microfacet_setup_fresnel_conductor(kg, bsdf, sd->wi, fresnel, preserve_energy);
@@ -408,7 +464,7 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
     KernelGlobals kg,
     ccl_private ShaderData *sd,
     const PathRayVisibility path_visibility,
-    const uint32_t /*path_flag*/,
+    const uint32_t path_flag,
     const float3 weight,
     const ccl_private GeneralizedSchlickBSDFClosure *closure,
     float3 *layer_albedo)
@@ -417,6 +473,24 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
 
   const bool has_reflection = !is_zero(closure->reflection_tint);
   const bool has_transmission = !is_zero(closure->transmission_tint);
+
+  /* A negative exponent is the real IOR (trick for the Principled BSDF), else it comes from F0.
+   * Only a real IOR or a transmitting closure describes a medium: an F0 only reflection (metals,
+   * F82, specular workflows) keeps its IOR and records none. */
+  const bool medium = has_transmission || closure->exponent < 0.0f;
+  const float absolute_ior = (closure->exponent < 0.0f) ? -closure->exponent :
+                                                          ior_from_F0(average(closure->f0));
+  if (osl_closure_priority_masked(
+          sd, path_flag, weight, medium ? absolute_ior : 0.0f, layer_albedo))
+  {
+    return;
+  }
+  const float relative_ior = medium ? absolute_ior / sd->opposite_ior : absolute_ior;
+  /* F0 for the relative IOR, keeping the tint of the closure's F0. */
+  const float absolute_F0 = F0_from_ior(absolute_ior);
+  const float f0_scale = (relative_ior != absolute_ior && absolute_F0 > 0.0f) ?
+                             F0_from_ior(relative_ior) / absolute_F0 :
+                             1.0f;
 
   int label = LABEL_GLOSSY | LABEL_REFLECT;
   if (has_transmission) {
@@ -445,18 +519,18 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
   bsdf->alpha_x = closure->alpha_x;
   bsdf->alpha_y = closure->alpha_y;
   bsdf->T = closure->T;
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
   if (closure->exponent < 0.0f) {
     /* Trick for principled BSDF: Since we use the real Fresnel equation and remap
      * to the F0...F90 range, this allows us to use the real IOR.
      * Computing it back from F0 might give a different result in case of specular
      * tinting. */
-    const float ior = backfacing ? 1.0f / -closure->exponent : -closure->exponent;
+    const float ior = backfacing ? 1.0f / relative_ior : relative_ior;
     bsdf->ior = bsdf_glass_ior(sd, ior, closure->inv_abbe);
   }
   else {
-    const float ior = ior_from_F0(average(closure->f0));
-    bsdf->ior = backfacing ? 1.0f / ior : ior;
+    bsdf->ior = backfacing ? 1.0f / relative_ior : relative_ior;
   }
 
   bool preserve_energy = false;
@@ -464,25 +538,25 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
   /* Beckmann */
   if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
     if (has_reflection && has_transmission) {
-      sd->runtime_flag |= bsdf_microfacet_beckmann_glass_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_beckmann_glass_setup(bsdf, sd);
     }
     else if (has_transmission) {
       sd->runtime_flag |= bsdf_microfacet_beckmann_refraction_setup(bsdf);
     }
     else {
-      sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf, sd);
     }
   }
   /* GGX (either single- or multi-scattering) */
   else {
     if (has_reflection && has_transmission) {
-      sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf, sd);
     }
     else if (has_transmission) {
       sd->runtime_flag |= bsdf_microfacet_ggx_refraction_setup(bsdf);
     }
     else {
-      sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
     }
 
     preserve_energy = (closure->distribution == make_string("multi_ggx", 16842698693386468366ull));
@@ -497,11 +571,13 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
                                                     zero_spectrum();
   fresnel->tint.transmittance = refractive_caustics ? rgb_to_spectrum(closure->transmission_tint) :
                                                       zero_spectrum();
-  fresnel->f0 = rgb_to_spectrum(closure->f0);
+  fresnel->f0 = rgb_to_spectrum(closure->f0) * f0_scale;
   fresnel->f90 = rgb_to_spectrum(closure->f90);
-  fresnel->exponent = closure->exponent;
+  fresnel->exponent = (closure->exponent < 0.0f) ? -relative_ior : closure->exponent;
   fresnel->thin_film.thickness = closure->thinfilm_thickness;
   fresnel->thin_film.ior = closure->thinfilm_ior;
+  fresnel->thin_film.weight = 1.0f;
+
   if (backfacing) {
     adjust_thin_film_ior_at_backface(fresnel->thin_film.ior, bsdf->ior);
   }
@@ -550,18 +626,21 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
 
   const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(
       sd, safe_normalize_fallback(closure->N, sd->N));
-  const FresnelThinFilm thinfilm = {closure->thinfilm_thickness, closure->thinfilm_ior};
+  const FresnelThinFilm thinfilm = {closure->thinfilm_thickness, closure->thinfilm_ior, 1.0f};
   const FresnelCoeff tint = {rgb_to_spectrum(closure->reflection_tint),
                              rgb_to_spectrum(closure->transmission_tint)};
+  const MicrofacetFresnel type = closure->dielectric_tint ? DIELECTRIC_TINT : GENERALIZED_SCHLICK;
   const FresnelCoeff fresnel = bsdf_thin_glass_setup(kg,
                                                      sd,
                                                      reflective_caustics,
                                                      refractive_caustics,
+                                                     type,
                                                      tint,
                                                      rgb_to_spectrum(weight),
                                                      valid_reflection_N,
                                                      closure->alpha,
                                                      closure->ior,
+                                                     closure->retroreflectivity,
                                                      thinfilm,
                                                      path_visibility,
                                                      path_flag);
@@ -596,12 +675,18 @@ ccl_device void osl_closure_thin_subsurface_setup(KernelGlobals kg,
 ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
                                              ccl_private ShaderData *sd,
                                              const PathRayVisibility path_visibility,
-                                             const uint32_t /*path_flag*/,
+                                             const uint32_t path_flag,
                                              const float3 weight,
                                              const ccl_private MicrofacetClosure *closure,
                                              float3 *layer_albedo)
 {
   osl_zero_albedo(layer_albedo);
+
+  if (osl_closure_priority_masked(
+          sd, path_flag, weight, closure->refract ? closure->ior : 0.0f, layer_albedo))
+  {
+    return;
+  }
 
   const int label = (closure->refract) ? LABEL_TRANSMIT : LABEL_REFLECT;
   if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | label)) {
@@ -619,8 +704,10 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
   bsdf->N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
   bsdf->alpha_x = closure->alpha_x;
   bsdf->alpha_y = closure->alpha_y;
-  bsdf->ior = backfacing ? 1.0f / closure->ior : closure->ior;
+  const float ior = closure->ior / sd->opposite_ior;
+  bsdf->ior = backfacing ? 1.0f / ior : ior;
   bsdf->T = closure->T;
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
   /* Beckmann */
   if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
@@ -628,15 +715,15 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
       sd->runtime_flag |= bsdf_microfacet_beckmann_refraction_setup(bsdf);
     }
     else if (closure->refract == 2) {
-      sd->runtime_flag |= bsdf_microfacet_beckmann_glass_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_beckmann_glass_setup(bsdf, sd);
     }
     else {
-      sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf, sd);
     }
   }
   /* Ashikhmin-Shirley */
   else if (closure->distribution == make_string("ashikhmin_shirley", 11318482998918370922ull)) {
-    sd->runtime_flag |= bsdf_ashikhmin_shirley_setup(bsdf);
+    sd->runtime_flag |= bsdf_ashikhmin_shirley_setup(bsdf, sd);
   }
   /* GGX (either single- or multi-scattering) */
   else {
@@ -644,10 +731,10 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
       sd->runtime_flag |= bsdf_microfacet_ggx_refraction_setup(bsdf);
     }
     else if (closure->refract == 2) {
-      sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf, sd);
     }
     else {
-      sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+      sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
     }
 
     if (closure->distribution == make_string("multi_ggx", 16842698693386468366ull)) {
@@ -698,22 +785,24 @@ ccl_device void osl_closure_microfacet_f82_tint_setup(
   bsdf->alpha_y = closure->alpha_y;
   bsdf->ior = 0.0f;
   bsdf->T = closure->T;
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
   bool preserve_energy = false;
 
   /* Beckmann */
   if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
-    sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf);
+    sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf, sd);
   }
   /* GGX (either single- or multi-scattering) */
   else {
-    sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+    sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
     preserve_energy = (closure->distribution == make_string("multi_ggx", 16842698693386468366ull));
   }
 
   fresnel->f0 = rgb_to_spectrum(closure->f0);
   fresnel->thin_film.thickness = closure->thinfilm_thickness;
   fresnel->thin_film.ior = closure->thinfilm_ior;
+  fresnel->thin_film.weight = 1.0f;
 
   bsdf_microfacet_setup_fresnel_f82_tint(
       kg, bsdf, sd->wi, fresnel, rgb_to_spectrum(closure->f82), preserve_energy);
@@ -723,11 +812,14 @@ ccl_device void osl_closure_microfacet_multi_ggx_glass_setup(
     KernelGlobals kg,
     ccl_private ShaderData *sd,
     const PathRayVisibility path_visibility,
-    const uint32_t /*path_flag*/,
+    const uint32_t path_flag,
     const float3 weight,
     const ccl_private MicrofacetMultiGGXGlassClosure *closure,
-    float3 * /*layer_albedo*/)
+    float3 *layer_albedo)
 {
+  if (osl_closure_priority_masked(sd, path_flag, weight, closure->ior, layer_albedo)) {
+    return;
+  }
   /* Technically, the MultiGGX closure may also transmit. However,
    * since this is set statically and only used for caustic flags, this
    * is probably as good as it gets. */
@@ -746,11 +838,13 @@ ccl_device void osl_closure_microfacet_multi_ggx_glass_setup(
   bsdf->N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
   bsdf->alpha_x = closure->alpha_x;
   bsdf->alpha_y = bsdf->alpha_x;
-  bsdf->ior = backfacing ? 1.0f / closure->ior : closure->ior;
+  const float ior = closure->ior / sd->opposite_ior;
+  bsdf->ior = backfacing ? 1.0f / ior : ior;
 
   bsdf->T = zero_float3();
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
-  sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf);
+  sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf, sd);
   bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(closure->color));
 }
 
@@ -779,10 +873,11 @@ ccl_device void osl_closure_microfacet_multi_ggx_aniso_setup(
   bsdf->alpha_x = closure->alpha_x;
   bsdf->alpha_y = closure->alpha_y;
   bsdf->ior = 1.0f;
+  bsdf->retroreflectivity = closure->retroreflectivity;
 
   bsdf->T = closure->T;
 
-  sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+  sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
   bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(closure->color));
 
   if (layer_albedo != nullptr) {
@@ -835,7 +930,7 @@ ccl_device void osl_closure_sheen_bsdf_setup(KernelGlobals kg,
   const float3 N = safe_normalize_fallback(closure->N, sd->N);
   const Spectrum color = rgb_to_spectrum(closure->albedo);
   const Spectrum albedo = bsdf_sheen_setup(
-      kg, sd, rgb_to_spectrum(weight) * color, N, closure->roughness);
+      kg, sd, rgb_to_spectrum(weight), color, N, closure->roughness);
 
   if (layer_albedo) {
     *layer_albedo = spectrum_to_rgb(albedo);
@@ -913,6 +1008,10 @@ ccl_device void osl_closure_emission_setup(KernelGlobals kg,
     }
     weight *= object_volume_density(kg, sd->object);
   }
+  else if (sd->runtime_flag & SR_PRIORITY_MASKED) {
+    /* A surface masked by a nested dielectric emits nothing, as in SVM. */
+    return;
+  }
   emission_setup(sd, rgb_to_spectrum(weight));
 }
 
@@ -953,6 +1052,10 @@ ccl_device void osl_closure_uniform_edf_setup(KernelGlobals kg,
       return;
     }
     weight *= object_volume_density(kg, sd->object);
+  }
+  else if (sd->runtime_flag & SR_PRIORITY_MASKED) {
+    /* A surface masked by a nested dielectric emits nothing, as in SVM. */
+    return;
   }
   emission_setup(sd, rgb_to_spectrum(weight));
 }

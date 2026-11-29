@@ -84,12 +84,15 @@ Cycles repository). The work for Houdini 22 lives on the `hdCycles-H22` branch.
 > Cycles core follows Blender's Cycles 5.3 (blender/cycles `main`, October 2026, plus the later Cycles fixes of
 > Blender `main`), including the DLSS viewport denoiser.
 
+**Documentation:** [doc/houdini/index.md](doc/houdini/index.md) (install, quick start, render settings,
+materials, lights, world, AOVs, troubleshooting, developer notes).
+
 ## Tested with
 
 | | |
 |---|---|
 | Houdini | 22.0.429 (USD 26.05), Windows 11 |
-| GPU | NVIDIA RTX 4090, OptiX 8.0 SDK, CUDA 12.8, DLSS SDK 310.9.1 (driver 610.88: DLSS itself not run yet) |
+| GPU | NVIDIA RTX 4090, OptiX 8.0 SDK, CUDA 12.8, DLSS SDK 310.9.1 (DLSS viewport denoiser confirmed working with driver 621) |
 | Other plugins | Loads alongside Arnold (HtoA): Embree is linked statically without SYCL |
 
 Linux and macOS builds have not been tested on Houdini 22.
@@ -99,30 +102,60 @@ Linux and macOS builds have not been tested on Houdini 22.
 | Area | State |
 |---|---|
 | Rendering in the Solaris viewport and with husk | Works |
-| GPU rendering | OptiX and CUDA, chosen automatically (OptiX > CUDA > CPU), results match the CPU |
+| GPU rendering | OptiX and CUDA, chosen automatically (OptiX > CUDA > CPU), results match the CPU. **GPU Devices** picks which GPUs render, **Use CPU Too** adds the CPU to husk renders (like Blender's Render Devices) |
 | Denoising | OpenImageDenoise (GPU or CPU) and OptiX; **DLSS** Ray Reconstruction for the viewport (needs an NVIDIA RTX GPU and driver 620 or newer; final renders and other GPUs fall back to OpenImageDenoise or the fastest available denoiser) |
-| Shaders | All user-facing Cycles shader nodes (96, plus Cycles 5.3's Integer Math, Boolean Math and Get Vector Component), as Houdini VOP nodes inside a **USD Cycles Material Builder** |
-| Material settings | Displacement (bump, true displacement, both), Emission Sampling, Transparent Shadows, Bump Map Correction and the volume Sampling, Interpolation and Step Rate: the Settings tab of the USD Cycles Material Builder, like Blender's material Settings panel (`config:cycles:*` attributes on the material) |
+| Shaders | All user-facing Cycles shader nodes (96, plus Cycles 5.3's Integer Math, Boolean Math and Get Vector Component), as Houdini VOP nodes inside a **USD Cycles Material Builder**, plus two nodes of the delegate: **Parallax Occlusion** and **Dome Texture** (untested). The Geometry node's Pointiness and Random Per Island work like Blender's |
+| Material settings | Displacement (bump, true displacement, both), Emission Sampling, Transparent Shadows, Bump Map Correction, Volume Stack Priority (nested dielectrics) and the volume Sampling, Interpolation and Step Rate: the Settings tab of the USD Cycles Material Builder, like Blender's material Settings panel (`config:cycles:*` attributes on the material) |
 | Shader node UI | Blender 5.3 order, labels, menus, collapsible panels, hide rules and default values. Color Ramp and Float/RGB/Vector Curves are Houdini ramp parameters, angles are in degrees like Blender, and the Raycast node reads up to 4 attributes at the hit point |
-| MaterialX / Karma materials | Karma and MaterialX Material Builder materials are translated to Cycles nodes: Standard Surface, OpenPBR, UsdPreviewSurface and glTF PBR as the Principled BSDF, plus about 100 MaterialX nodes (images, math, noise, color, geometry, closures); node graph nodes from the MaterialX libraries are expanded. Matches Karma within a few percent in the tests |
-| USD lights | Sphere, rect, disk, distant and dome lights match Karma within 1% (normalized and not) |
-| Light linking | Light and shadow linking from the lights' `lightLink` / `shadowLink` collections (Light Linker LOP), like Karma |
-| Render settings | **Cycles Render Settings LOP**, a Cycles tab on the stock Render Settings LOP, and viewport display options, all laid out like Blender's render properties. A **Blender Defaults** button on the LOP sets Blender's final-render defaults (keeping GPU denoising). Curve shape: Rounded Ribbons or 3D Curves |
-| Interactive edits | Moving/editing lights, objects, materials and settings updates the render. Motion blur, the shutter and primvar AOVs change without restarting the render. Texture files changed on disk reload on the next material edit or with **Reload Textures** in the viewport's renderer menu; UDIM (`<UDIM>`) textures |
+| MaterialX / Karma materials | Karma and MaterialX Material Builder materials are translated to Cycles nodes: Standard Surface, OpenPBR, UsdPreviewSurface and glTF PBR as the Principled BSDF, plus about 100 MaterialX nodes (images, math, noise, color, geometry, closures); node graph nodes from the MaterialX libraries are expanded. Karma Hair with Base, Tint, Thickness Scale, Diffuse and MaterialX nodes on its inputs. Matches Karma within a few percent in the tests |
+| USD lights | Sphere, rect, disk, distant and dome lights match Karma within 1% (normalized and not). Point-instanced lights, one light per instance. Geometry lights (Geometry Light LOP, untested) |
+| World shaders | A dome light's **World Material** (Cycles tab) makes any Cycles material the world, like a Blender world: Background shader surface (Sky Texture, HDRIs, procedurals) and world volume. **Cycles Sun & Sky LOP**: physical sky with sun disc, sun placed by elevation/azimuth or location, date and time, optional fog box and Distant Light (untested). Dome light Exposure, Saturation and Rotation quick adjustments (untested). Karma's **Physical Sky** LOP: Dome Light mode matches Karma, Atmospheric mode is approximated. See [doc/houdini/world.md](doc/houdini/world.md) |
+| Light linking | Light and shadow linking from the lights' `lightLink` / `shadowLink` collections (Light Linker LOP), like Karma, also on native instances and point instancers |
+| Render settings | **Cycles Render Settings LOP**, a Cycles tab on the stock Render Settings LOP, and viewport display options, all laid out like Blender's render properties. A **Blender Defaults** button on the LOP sets Blender's final-render defaults (keeping GPU denoising). Curve shape: Rounded Ribbons or 3D Curves. **Material Override** (clay renders), farm aborts (**Abort Without GPU**, **Abort on Missing Textures**), and Karma's common render, object and light settings used when the Cycles ones are not set |
+| Interactive edits | Moving/editing lights, objects, materials and settings updates the render. Motion blur, the shutter and primvar AOVs change without restarting the render. Texture files changed on disk reload on the next material edit or with **Reload Textures** in the viewport's renderer menu; Copernicus `op:` textures follow COP edits (untested in the GUI); UDIM (`<UDIM>`) textures |
 | Viewport | Free view and looking through a camera. Starts each change at a lower resolution like Blender (**Start at Low Resolution** in Performance > Viewport). Image updates every 0.2 s (Cycles slows to 2 s after a while); on a 2K viewport about 15 images per second while tumbling |
 | Stability | No crash on quit, renderer switch or device change |
 | Units | Stages with `metersPerUnit` 1 and 0.01 |
 | Volumes | VDB files, `.bgeo` volumes, and VDB or native Houdini volumes made in SOPs inside a LOP stage; volumes without a material show their density |
 | Primvars | USD primvars are Cycles attributes for the Attribute, UV Map, Vertex Color, Normal Map/Tangent and USD Primvar Reader nodes, MaterialX geometry nodes and OSL `getattribute`: every interpolation on meshes (also subdivided), curves and points, constant primvars on volumes, float/double/half/int/bool scalars, vectors and arrays. Houdini's attribute names work too: `Cd`, `Alpha`, `uv`, `v`, `accel` find `displayColor`, `displayOpacity`, `st`, `velocities`, `accelerations` and the other way round. Face-varying normals (Houdini vertex `N`) are used. **Instance primvars:** per-point primvars of point instancers (Houdini Instancer LOP, SOP Import of packed primitives) and constant primvars on native instances reach the prototypes' shaders; the prototype's own primvar wins, then the innermost instancer, like Karma |
-| Geometry | Meshes, curves, points, and implicit USD shapes (Sphere, Cube, Cone, Cylinder, Capsule, Plane) as smooth meshes with texture coordinates laid out like Blender's primitives (UV sphere, cube cross layout); the cube is flat shaded |
-| Motion blur | Object transforms, deformation of meshes, curves and points (time samples, velocities, accelerations), point instancers (also nested; velocities and angular velocities), volumes with velocity fields (Houdini `vel` or `vel.x/y/z`) and the camera, over the camera shutter (Motion Blur in the render settings, with Motion Steps like Blender's). A **Vector** (motion vector) pass like Blender's when motion blur is off |
-| AOVs | Pass toggles on the Cycles Render Settings LOP like Blender's View Layer Passes (Data, Light, Cryptomatte, Shader AOV, Light Groups) plus primvar AOVs, any Cycles pass as a render var, shader AOVs from the AOV Output node, Karma's common light path expressions and the Karma Render Settings LOP's AOVs mapped to Cycles passes, Cryptomatte with manifests, one image per pass (Split Render Product by Render Var), husk image filters. Every render var shows in the viewport's Render Outputs menu and in slap comps (live, and the Slap Comp Import COP) |
+| Baking | Texture baking like Blender's: **Bake Object** (Bake panel) renders a mesh's UV space; every render var bakes (combined, albedo, normals in tangent/object/world space, AO, emission, AOVs), with a margin. **Cycles Bake (Setup)** Tab tool. UV map, instance and **Selected to Active** settings (untested). See [doc/houdini/render-settings.md](doc/houdini/render-settings.md) |
+| Geometry | Meshes, curves (linear, Bezier, B-spline, Catmull-Rom; periodic and pinned), points, Gaussian splats (`ParticleField3DGaussianSplat`), and implicit USD shapes (Sphere, Cube, Cone, Cylinder, Capsule, Plane) as smooth meshes with texture coordinates laid out like Blender's primitives (UV sphere, cube cross layout); the cube is flat shaded. TetMesh, NurbsCurves and NurbsPatch through Hydra's conversions (untested) |
+| Motion blur | Object transforms, deformation of meshes, curves and points (time samples, velocities, accelerations), point instancers (also nested; velocities and angular velocities), volumes with velocity fields (Houdini `vel` or `vel.x/y/z`) and the camera, over the camera shutter (Motion Blur in the render settings, with Motion Steps like Blender's). A **Vector** (motion vector) pass like Blender's when motion blur is off. Animated curve widths blur. Untested: Karma-style Transform / Deformation Samples and velocity blur modes, the camera Shutter Curve, zoom blur from an animated focal length, Gaussian splat scale / orientation / opacity blur |
+| AOVs | Pass toggles on the Cycles Render Settings LOP like Blender's View Layer Passes (Data, Light, Cryptomatte, Shader AOV, Light Groups) plus primvar AOVs, any Cycles pass as a render var, shader AOVs from the AOV Output node, Karma's common light path expressions and the Karma Render Settings LOP's AOVs mapped to Cycles passes, Cryptomatte with manifests, one image per pass (Split Render Product by Render Var), husk image filters, **Light Group per Light** (one light group pass per light in one click), USD render passes (`husk --pass`: prune, visibility, camera visibility and matte collections). Every render var shows in the viewport's Render Outputs menu and in slap comps (live, and the Slap Comp Import COP) |
 | Batch rendering | husk, the USD Render ROP and TOPs (USD Render Scene, USD Render Files, ROP Fetch). The Cycles Render Settings LOP is the stage's default render settings, like Karma's. Crop windows (`dataWindowNDC`) and non-square pixels match Karma |
 | Textures | Texture cache: tiled, mipmapped `.tx` files are used, and can be generated automatically into a cache directory (Performance > Texture Cache); Texture Size Limit (Simplify) |
-| Per-light settings | Max Bounces, Multiple Importance, Shadow Caustics, ray visibility and Light Group: Cycles tab of the Light LOP |
-| Per-object settings | Ray visibility (also Raycast), shadow catcher, holdout, shadow caustics, shadow terminator, AO distance: Cycles tab of the Render Geometry Settings LOP |
+| Per-light settings | Max Bounces, Multiple Importance, Shadow Caustics, ray visibility and Light Group: Cycles tab of the Light LOP. USD/Karma Diffuse and Specular multipliers at any value, shadow enable and color, Karma light filters (gobo, gel, barndoor, blocker, attenuation) |
+| Per-object settings | Ray visibility (also Raycast), shadow catcher, holdout, shadow caustics, shadow terminator, AO distance: Cycles tab of the Render Geometry Settings LOP. Settings on instanceable prims apply to their native instances |
 | OSL | **Open Shading Language** render setting (CPU and OptiX). **Cycles Script** node for `.osl`/`.oso` files like Blender's Script node, and Houdini's own OSL shader nodes (OSL Generic Shader Builder) in Cycles materials |
 | Tab menu | Cycles nodes grouped like Blender's Add menu (Input, Output, Shader, Displacement, Color, Texture, Utilities/Math, Utilities/Vector) |
+
+## Look changes
+
+A scene can render differently from older builds of this fork, from cjhosken/hdCycles, or from Blender. Only the
+changes visible in renders are listed; the full changelog comes with the release.
+
+**Compared with older builds and cjhosken/hdCycles:**
+- Blender's defaults: Automatic sampling pattern (blue noise), the approximate shadow catcher in the beauty (the
+  viewport, and final renders without a Shadow Catcher pass), viewport denoising with Albedo only, Object Info
+  Alpha from `displayOpacity` (else 1).
+- Viewport adaptive sampling uses Blender's viewport settings (threshold 0.1, automatic min samples): the viewport
+  stops sooner and stays a bit noisier. Final renders are unchanged.
+- Lights: `shadow:enable` off gives a white shadow color on every light, so with Multiple Importance on, areas
+  behind blockers get the full unshadowed light (before: Cast Shadow off, darker). `shadow:color`, Karma's
+  `shadow:distance`, Diffuse/Specular multipliers other than 0 and 1, and Karma's attenuation light filter now
+  apply (before: ignored).
+- Karma's Physical Sky renders a sky (before: nothing).
+- UsdUVTexture `r`, `g`, `b` outputs read their channel (before: the luminance), which changes packed ORM textures.
+- MaterialX `retroreflective` on dielectric, conductor and generalized Schlick BSDFs is used (before: ignored).
+- OpenPBR follows Blender's merged version: anisotropic thin-walled glass roughness, scatter anisotropy in the
+  interior volume, OSL emission under the coat.
+- Light passes and light group passes asking for denoising are denoised (before: noisy).
+- Motion blur: focal length, f-stop and focus distance are sampled over the shutter (off-centre shutters and
+  animated depth of field change); particles with `age` and `life` blur only over their lifetime.
+
+**Compared with Blender:** lights are hidden from camera rays by default (like Karma). Light shadow color and
+shadow distance, Diffuse/Specular multipliers on lights, shutter-sampled camera optics and point lifetimes are
+additions to the Cycles core that Blender does not have; they change nothing unless a scene uses them.
 
 ## Known issues
 
@@ -132,7 +165,8 @@ MaterialX, primvars, motion blur, AOVs, review fixes, ...). 3D curve hair now ma
 A feature test scene (a hip file with one section per feature and a Run All Checks button, 133 checks) passes
 too; it found that dome light textures were rotated (fixed).
 
-- **Cylinder lights** do not render: Cycles has no cylinder light.
+- **Cylinder lights** render as mesh lights (Cycles has no cylinder light): no shaping, spread or texture settings
+  (shadow enable and color work).
 
 - **DLSS** needs an NVIDIA RTX GPU and driver 620 or newer, and has no upscale modes yet (Houdini's depth and ID
   outputs need full resolution passes).
@@ -143,15 +177,19 @@ too; it found that dome light textures were rotated (fixed).
   passes, others render black. A Blender light pass and the LPE of the same light path (DiffDir and
   directdiffuse) cannot be rendered together. Karma's shadow/unshadowed LPEs and its geometric normal, facing
   ratio, camera-space position, element and motion vector AOVs have no Cycles pass and render black.
-- **Motion blur:** curve and point widths are not blurred; instancers whose instance count changes over the shutter
+- **Motion blur:** point widths are not blurred; instancers whose instance count changes over the shutter
   get no motion; a volume field named `vel` or `v` is taken as velocity. LOP expressions give no motion: cache
   samples with the Motion Blur LOP, as for Karma. The Vector pass needs samples at the previous and next frame
-  and is empty with motion blur on (like Blender); animated focal length gives no zoom vectors.
+  and is empty with motion blur on (like Blender).
 - **Textures:** a texture file overwritten in place, with nothing changed in the scene, updates after
-  **Reload Textures** (viewport renderer menu) or any material edit. Only the `<UDIM>` tile token is supported
-  (not `<UVTILE>`), and `op:` paths to Copernicus images are not.
-- **Primvars:** matrix, string and int64 primvars are not exported. Per-object settings (`cycles:object:*`) are not
-  read per instance.
+  **Reload Textures** (viewport renderer menu) or any material edit; a true displacement map then displaces again.
+- **Primvars:** matrix, string and int64 primvars are not exported. Per-object settings (`cycles:object:*`) of point
+  instancers and nested instancers are untested per instance.
+- **Untested (built, not rendered yet):** geometry lights, nested dielectrics (Volume Stack Priority), Parallax
+  Occlusion and Dome Texture nodes, dome quick adjustments, the Sun & Sky Distant Light, bake UV map / instance /
+  Selected to Active, TetMesh and NURBS, `disableDepthOfField` and `instantaneousShutter`, the motion blur controls
+  above, a material prim path as Material Override, Karma light Contributions and Spread, COP texture refresh in
+  the viewport.
 - **UsdPreviewSurface:** `occlusion` and `displacement` are not translated; in the specular workflow `ior` is
   ignored. UsdUVTexture scale and bias apply
   only when authored (not connected), and its r/g/b outputs are luminance.
@@ -165,8 +203,8 @@ too; it found that dome light textures were rotated (fixed).
   node finds attributes named by a string constant or a parameter default, not names computed at run time.
 - **Hair:** same-seed images of the Huang hair model differ between devices by noise only: its stochastic
   evaluation makes the sample paths diverge.
-- **Light linking:** at most 64 light and 64 shadow linking sets (Cycles); point instances use the links of their
-  prototype, not per-instance ones.
+- **Light linking:** at most 64 light and 64 shadow linking sets (Cycles); all points of a point instancer follow
+  the point instancer's links, single points cannot be linked on their own.
 - **Path guiding** is not enabled (the settings do nothing). It builds with OpenPGL as a separate library
   (`openpgl.dll`), but guided CPU renders of an indirectly lit room come out about 40% too bright with every
   guiding option, so it stays off until that is understood (is Blender the same?).
@@ -180,6 +218,10 @@ too; it found that dome light textures were rotated (fixed).
   husk (Cycles sets it for the whole process).
 - Orbiting pivoted at the camera (like a first-person camera); fixed by declaring the depth AOV as OpenGL
   style depth, still to be confirmed in the GUI.
+- With a dome light the viewport image comes through CPU buffers instead of the faster OpenGL path (Houdini draws
+  the dome's environment map over OpenGL textures), so reduced resolution passes are not shown then.
+- Transparent background with a dome light: transparent pixels show Houdini's environment map display behind
+  the render (as with Karma); turn off Display Environment Maps to see the render's alpha.
 
 ### UI
 - Port locations are wrong on some shader nodes (the Principled BSDF inputs listed last is fixed).
@@ -195,11 +237,11 @@ too; it found that dome light textures were rotated (fixed).
 
 Next, roughly in this order:
 
-1. Path guiding (biased guided renders to resolve); subdivision settings (dicing rate for true displacement);
-   curve bases.
-2. Gaussian splats (`particleField`), panoramic cameras, portal lights.
-3. DLSS upscale modes; cylinder lights (as mesh lights); dome lights with `poleAxis` Z (DomeLight_1).
-4. Confirm in the GUI: orbit pivot, Reload Textures, responsiveness, DLSS (with a 620+ driver).
+1. Path guiding (biased guided renders to resolve).
+2. USD portal light prims.
+3. DLSS upscale modes.
+4. Confirm in the GUI: orbit pivot, Reload Textures, responsiveness, live camera Cycles settings
+   and displacement with Adaptive Subdivision on polygon meshes.
 
 ## Building
 
@@ -324,7 +366,9 @@ node generator is ported from that repository's `shaders` branch, by Christopher
 | **The render settings UI was not generated** with Cycles 5.3's Filter Glossy default. | `4502c10ef` |
 | **UsdPreviewSurface:** diffuseColor default 0.18 and opacityThreshold cutouts (`d33094a9e`), USD's clearcoatRoughness default (`94c95560a`). | `d33094a9e`, `94c95560a` |
 | **Crop windows and non-square pixels were ignored in husk:** the whole image was squeezed into the crop. husk passes the crop as the viewport and the resolution and pixel aspect as render settings; the camera now spans the display window and the render covers the crop inside it. | `27deea1d4` |
-| **The depth AOV was camera distance in meters** (1e10 for background) instead of Hydra's 0..1 window depth, which the Houdini viewport uses to composite guides. It is converted with the camera projection in the viewport (`houdini:viewport`); husk renders keep the distance. | `14fb1d2c8` |
+| **The depth AOV was camera distance in meters** (1e10 for background) instead of Hydra's 0..1 window depth, which the Houdini viewport uses to composite guides. It is converted with the camera projection in the viewport (`houdini:viewport`); husk renders keep the distance. Later replaced by Houdini's linear depth style (the distance, 0 for background, like Karma), which also draws guides over dome light renders. | `14fb1d2c8` |
+| **Crash writing AOVs while the viewport resized them:** the session thread wrote the depth AOV into a buffer that Houdini reallocated on its own thread. Render buffers and the AOV bindings are locked while the output driver writes them. | `dacbd0d75` |
+| **Only the dome showed in the viewport once a dome light was on:** Houdini's *Display Environment Maps* draws the dome's texture over AOVs given as OpenGL textures. With a dome light the color AOV goes through the CPU buffers like Karma's. | `7387e37d6` |
 
 ### Render delegate features
 
@@ -342,7 +386,7 @@ node generator is ported from that repository's `shaders` branch, by Christopher
 | **Viewport color AOV readable:** with the OpenGL display driver the color buffer had no data, so Houdini's Slap Comp Import found no color. | `ca84bfc1c` |
 | **Cryptomatte:** `CryptoObject00`, `CryptoMaterial00`, `CryptoAsset00`, ... render vars; objects, assets and materials named after their prims; the Cryptomatte metadata and manifests go into the image through the render stats. | `5515a46ac` |
 | **MaterialX materials** (`materialx.cpp`): HdMtlx builds a MaterialX document per terminal (render contexts `mtlx` and `kma`), surfaces map to the Principled BSDF, about 100 standard/pbr library nodes map to Cycles nodes and node graph nodes are expanded from the MaterialX libraries. Built when USD provides `hdMtlx`. | `afc6f7453` |
-| **Karma Render Settings LOP AOVs** (`ray:hitP`, `ray:hitPz`, `ray:hitN`, `ray:primid`, `st`, `AO`) map to Cycles passes. | `0c0a29a66` |
+| **Karma Render Settings LOP AOVs** (`ray:hitP`, `ray:hitPz`, `ray:hitN`, `ray:objectid` (the primId pass), `st`, `AO`) map to Cycles passes. `ray:primid` (polygon index), `ray:hitdist` and `ray:direction` are geometry values written by every shader, `ray:motionvector` is converted from the Vector pass, and the holdout shadow LPE from the Shadow Catcher pass. | `0c0a29a66` |
 | **Light groups and per-light settings:** `lightgroup:<name>` render vars, `inputs:cycles:light:*` light attributes (max bounces, MIS, shadow caustics, ray visibility, light group). | `4b97f56e6` |
 | **Primvar AOVs:** render vars with source type `primvar`, written by every shader; the list comes from the render settings prim, which Hydra syncs before materials. | `cd9120fca` |
 | **Motion blur:** three evenly spaced motion steps over the camera shutter for transforms, mesh points (time samples or velocities) and the camera. | `acb24e055` |
@@ -398,6 +442,7 @@ node generator is ported from that repository's `shaders` branch, by Christopher
 | **Fixes for older scenes and promoted parameters:** Fast GI settings of older Cycles LOPs kept and converted (`0521c6e3f`), animated angles converted to degrees (`2ebc565fa`), promoted angle parameters authored in radians (`b1b39fe1c`), curve channel edits authored (`af9b1be31`). | see the list |
 | **DLSS in the Denoiser menu**, Raycast in the object Ray Visibility panel, and Tab menu entries for the Integer Math, Boolean Math and Get Vector Component nodes. | `04b777417`, `ce53c975f`, `ab710a14c` |
 | **Cycles tab on the Render Geometry Settings LOP** (`HdCyclesPlugin_Geometry.ds`) for the per-object settings, laid out like Blender's object Visibility panel. | `30aa47d9d` |
+| **Cryptomatte and data passes were color converted when saved:** husk converts color-typed render vars from the OCIO `scene_linear` role to the file's output color space, which broke the Cryptomatte IDs (and positions, normals, UVs, vectors) with ACEScg configs. The LOP authors them as `float3`/`float4`. | `0760fa75c` |
 
 ### Documentation
 
@@ -421,6 +466,7 @@ src/hydra/houdini/
   src/rendersettings2ds.py          Cycles tabs (render settings, geometry) + viewport options (.ds)
   src/cyclesrendersettings2hda.py   Cycles Render Settings LOP
   src/script2hda.py, script_node.py Cycles Script node (OSL)
+  src/cyclessky2hda.py              Cycles Sun & Sky LOP (world material with a Sky Texture)
   husdplugins/shadertranslators/cycles.py  bakes ramps, writes angles in radians (Houdini shader translator)
 ```
 

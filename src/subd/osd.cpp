@@ -214,7 +214,8 @@ bool TopologyRefinerFactory<OsdMesh>::assignFaceVaryingTopology(TopologyRefiner 
       merge_smooth_fvar<float2>(mesh, subd_attr, merged_fvar, merged_next, merged_face_corners);
     }
     else if (Attribute::same_storage(subd_attr.type, TypeVector)) {
-      merge_smooth_fvar<float3>(mesh, subd_attr, merged_fvar, merged_next, merged_face_corners);
+      merge_smooth_fvar<packed_float3>(
+          mesh, subd_attr, merged_fvar, merged_next, merged_face_corners);
     }
     else if (Attribute::same_storage(subd_attr.type, TypeFloat4)) {
       merge_smooth_fvar<float4>(mesh, subd_attr, merged_fvar, merged_next, merged_face_corners);
@@ -291,7 +292,8 @@ Sdc::Options OsdMesh::sdc_options()
 
 bool OsdMesh::use_smooth_fvar(const Attribute &attr) const
 {
-  return mesh.get_subdivision_fvar_interpolation() != Mesh::SUBDIVISION_FVAR_LINEAR_ALL &&
+  return !(attr.flags & ATTR_SUBDIVIDE_LINEAR_FVAR) &&
+         mesh.get_subdivision_fvar_interpolation() != Mesh::SUBDIVISION_FVAR_LINEAR_ALL &&
          attr.element == ATTR_ELEMENT_CORNER &&
          (attr.std == ATTR_STD_UV || (attr.flags & ATTR_SUBDIVIDE_SMOOTH_FVAR));
 }
