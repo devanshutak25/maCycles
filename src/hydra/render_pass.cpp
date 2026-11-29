@@ -6,6 +6,7 @@
 #include "hydra/render_pass.h"
 #include "hydra/bake.h"
 #include "hydra/camera.h"
+#include "hydra/final_aovs.h"
 #include "hydra/geometry.h"
 #include "hydra/output_driver.h"
 #include "hydra/render_buffer.h"
@@ -289,7 +290,10 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     const HdRenderPassAovBindingVector &aovBindings = renderPassState->GetAovBindings();
     const bool bakeChanged = _renderParam->bakeChanged.exchange(false);
     const bool denoiseAovsChanged = _renderParam->denoiseAovsChanged.exchange(false);
+    // The host's final AOVs render in final frames only (final_aovs.h)
+    _renderParam->finalAovs = callback ? FinalAovsVersion() : 0;
     if (_renderParam->GetAovBindings() != aovBindings ||
+        _renderParam->finalAovs != _renderParam->syncedFinalAovs ||
         // Need to resync passes when denoising is enabled or disabled to update the pass mode
         // (also of the light groups, which DLSS and the denoiser upscale leave noisy)
         _renderParam->AovDenoiseChanged() ||

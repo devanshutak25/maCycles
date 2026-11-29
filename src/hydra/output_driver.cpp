@@ -5,6 +5,7 @@
 
 #include "hydra/output_driver.h"
 #include "hydra/bake.h"
+#include "hydra/final_aovs.h"
 #include "hydra/render_buffer.h"
 #include "hydra/session.h"
 #include "integrator/path_trace_tile.h"
@@ -132,6 +133,7 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
   const auto bindingsLock = _renderParam->LockAovBindings();
   const unsigned int resets = _renderParam->GetConvergedResets();
   update_render_buffers(tile, true);
+  StoreFinalAovs(_renderParam, tile);
 
   // Update convergence state of all render buffers, unless the render pass reset meanwhile
   _renderParam->MarkConverged(resets);
