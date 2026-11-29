@@ -66,6 +66,11 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   viewport render a few seconds after it starts in scenes with file textures (Maya adds the UVs once it has loaded
   them, which mayaHydra misses).
 
+**Package for artists:** `src/hydra/maya/package` has a per-user installer (`install.bat` / `install.ps1`, Windows
+PowerShell 5.1, no admin rights: checks Maya 2026, the exact MayaUSD version and the GPU, copies the install, writes
+the module file and a "Maya 2026 (Cycles)" shortcut, `uninstall.bat` restores) and the artist `README.txt`. Zip them
+next to the `usd-0.25.5` install folder.
+
 Maya-specific changes: CMake support for USD packages like MayaUSD's devkit (versioned and suffixed library names,
 its Python), no bundled DLLs whose names clash with Maya's or Arnold's (`sycl8.dll`, `vulkan-1.dll`), a fix for a
 crash with indexed basis curves (mayaHydra's light and camera gizmos), a crash with empty normals, viewport-only
