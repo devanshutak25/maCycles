@@ -56,6 +56,8 @@ def update():
     panels = cycles_panels()
     if not panels:
         return
+    # The light and object settings, once the panel's render delegate is loaded.
+    overrides.push()
     untextured = [p for p in panels if not cmds.modelEditor(p, query=True, displayTextures=True)]
     if untextured:
         # mayaHydra keeps the render items without UVs when textures are turned on while it

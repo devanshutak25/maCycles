@@ -28,7 +28,7 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, OVERRIDE, ensure_globals, get_setting, set_setting
+from . import GLOBALS, OVERRIDE, ensure_globals, get_setting, overrides, set_setting
 
 NAME = 'cycles'
 SAMPLES = 'maCyclesFinalSamples'
@@ -162,6 +162,8 @@ def render_frame(camera, width, height, report, **flags):
             dll = _delegate()
             if dll:
                 dll.HdCyclesSetRenderCallback(callback if draw else _CALLBACK(0))
+                # Light and object settings, before the draw that renders.
+                overrides.push(refresh=False)
             state['rendered'] = False
             path = cmds.ogsRender(camera=camera, width=width, height=height, currentFrame=True,
                                   **flags)
