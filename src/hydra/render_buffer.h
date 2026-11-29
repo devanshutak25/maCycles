@@ -9,6 +9,8 @@
 
 #include <pxr/imaging/hd/renderBuffer.h>
 
+#include <mutex>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
@@ -90,6 +92,9 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
 
   std::atomic_int _mapped = 0;
   std::atomic_bool _converged = false;
+  /* Held from Map to Unmap: the Cycles thread writes the data while the host reads it (and
+   * Map resizes it after Allocate), which corrupted the heap when the two overlapped. */
+  std::recursive_mutex _dataMutex;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

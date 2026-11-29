@@ -54,6 +54,8 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
     return true;
   }
 
+  const std::lock_guard<std::recursive_mutex> lock(_dataMutex);
+
   if (IsMapped()) {
     TF_RUNTIME_ERROR("HdCyclesRenderBuffer::Allocate called while buffer is mapped.");
     return false;
@@ -70,6 +72,7 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
 
 void HdCyclesRenderBuffer::_Deallocate()
 {
+  const std::lock_guard<std::recursive_mutex> lock(_dataMutex);
   _width = 0u;
   _height = 0u;
   _format = HdFormatInvalid;
@@ -83,6 +86,7 @@ void HdCyclesRenderBuffer::_Deallocate()
 
 void *HdCyclesRenderBuffer::Map()
 {
+  _dataMutex.lock();
   // With a resource set (display driver texture) the data holds the final image only
   if (_data.size() != _dataSize) {
     _data.resize(_dataSize);
@@ -96,6 +100,7 @@ void *HdCyclesRenderBuffer::Map()
 void HdCyclesRenderBuffer::Unmap()
 {
   --_mapped;
+  _dataMutex.unlock();
 }
 
 bool HdCyclesRenderBuffer::IsMapped() const
