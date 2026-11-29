@@ -285,7 +285,9 @@ void HdCyclesDisplayDriver::draw(const Params &params)
 
     texture_ = _hgi->CreateTexture(texDesc);
 
-    renderBuffer->SetResource(VtValue(texture_));
+    /* Hydra reads the texture once an update is in it, before that the render buffer's data,
+     * which has the final image: offscreen contexts (Maya's ogsRender) may not get updates. */
+    renderBuffer->SetResource(VtValue());
   }
 
   HgiGLTexture *const texture = dynamic_cast<HgiGLTexture *>(texture_.Get());
@@ -382,6 +384,7 @@ void HdCyclesDisplayDriver::draw(const Params &params)
   glFlush();
 
   need_update_ = false;
+  renderBuffer->SetResource(VtValue(texture_));
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

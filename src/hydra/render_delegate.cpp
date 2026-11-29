@@ -36,6 +36,8 @@
 #include "session/session.h"
 
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <tuple>
 
 #include <pxr/base/gf/math.h>
@@ -274,6 +276,10 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
                                    const bool keep_nodes)
     : HdRenderDelegate()
 {
+  /* Hosts that only draw offscreen (Maya batch renders through mayaHydra's ogsRender) render
+   * into CPU buffers: the display driver cannot update in those contexts. */
+  const char *displayDriver = std::getenv("HDCYCLES_DISPLAY_DRIVER");
+  _displayDriverDisabled = displayDriver && std::strcmp(displayDriver, "0") == 0;
   if (session_) {
     _renderParam = std::make_unique<HdCyclesSession>(session_, keep_nodes);
   }
@@ -308,7 +314,7 @@ void HdCyclesDelegate::SetDrivers(const HdDriverVector &drivers)
 bool HdCyclesDelegate::IsDisplaySupported() const
 {
 #if defined(_WIN32) && defined(WITH_HYDRA_DISPLAY_DRIVER)
-  return _hgi && _hgi->GetAPIName() == HgiTokens->OpenGL;
+  return !_displayDriverDisabled && _hgi && _hgi->GetAPIName() == HgiTokens->OpenGL;
 #else
   return false;
 #endif
