@@ -499,6 +499,8 @@ def startup():
     for event in ('SceneOpened', 'NewSceneOpened'):
         _jobs.append(cmds.scriptJob(event=(event, sync_scene)))
         _jobs.append(cmds.scriptJob(event=(event, sync_device)))
+        from . import bake
+        _jobs.append(cmds.scriptJob(event=(event, bake.reset)))
     _jobs.append(cmds.scriptJob(event=('timeChanged', sync_frame)))
 
 
@@ -507,7 +509,7 @@ def shutdown():
         if cmds.scriptJob(exists=job):
             cmds.scriptJob(kill=job, force=True)
     del _jobs[:]
-    for ui in (MENU, WINDOW):
+    for ui in (MENU, WINDOW, 'maCyclesBake'):
         if cmds.menu(ui, exists=True):
             cmds.deleteUI(ui)
         elif cmds.window(ui, exists=True):

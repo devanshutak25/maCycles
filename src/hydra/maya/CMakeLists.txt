@@ -14,6 +14,8 @@ delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/plug-ins" "maCycles.py" "${CMAKE_IN
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles"
                 "__init__.py;materials.py;nodes.py;settings.py;viewport.py"
                 "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
+delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles" "bake.py"
+                "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
 
 # The Cycles shader node registry, like for the Houdini shader nodes (houdini/src/shaders.cpp).
 set(LIB
