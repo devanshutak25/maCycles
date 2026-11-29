@@ -87,7 +87,10 @@ def device():
 
 
 def apply_device():
-    """Cycles picks the device from CYCLES_DEVICE when a viewport starts rendering."""
+    """Cycles picks the device from CYCLES_DEVICE when a viewport starts rendering. Batch renders
+    keep the environment's (Render -device)."""
+    if cmds.about(batch=True):
+        return
     value = device()
     if value == 'AUTO':
         os.environ.pop('CYCLES_DEVICE', None)
@@ -175,6 +178,8 @@ def show(*_):
     cmds.window(WINDOW, title='Cycles Render Settings', width=430)
     cmds.scrollLayout(childResizable=True)
     cmds.columnLayout(adjustableColumn=True)
+    from . import render
+    render.final_controls()
 
     cmds.frameLayout(label='Device', collapsable=True, marginWidth=6, marginHeight=4)
     menu = cmds.optionMenuGrp(label='Device',

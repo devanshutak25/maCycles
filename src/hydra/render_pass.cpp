@@ -36,6 +36,7 @@
 
 #include "util/log.h"
 
+#include <pxr/base/arch/export.h>
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/imaging/hd/collectionExpressionEvaluator.h>
@@ -44,9 +45,19 @@
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/utils.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+/* The newest render pass, for HdCyclesRenderProgress. */
+static std::mutex activePassMutex;
+static HdCyclesRenderPass *activePass = nullptr;
+/* Set by hosts rendering final frames, see HdCyclesSetRenderCallback. */
+static std::atomic<HdCyclesRenderCallback> renderCallback = nullptr;
 
 namespace {
 
@@ -176,12 +187,30 @@ HdCyclesRenderPass::HdCyclesRenderPass(HdRenderIndex *index,
         make_unique<HdCyclesDisplayDriver>(renderParam, renderDelegate->GetHgi()));
 #endif
   }
+
+  const std::lock_guard<std::mutex> lock(activePassMutex);
+  activePass = this;
 }
 
 HdCyclesRenderPass::~HdCyclesRenderPass()
 {
+  {
+    const std::lock_guard<std::mutex> lock(activePassMutex);
+    if (activePass == this) {
+      activePass = nullptr;
+    }
+  }
   Session *const session = _renderParam->session;
   session->cancel(true);
+}
+
+int HdCyclesRenderPass::GetProgress(int *sample, int *samples, float *progress) const
+{
+  const Session *const session = _renderParam->session;
+  *sample = session->progress.get_current_sample();
+  *samples = session->params.samples;
+  *progress = float(session->progress.get_progress());
+  return IsConverged() ? 1 : 0;
 }
 
 bool HdCyclesRenderPass::IsConverged() const
@@ -226,7 +255,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     TF_RUNTIME_ERROR("Cycles render failed: %s", session->progress.get_error_message().c_str());
   }
 
-  if (scene->mutex.try_lock()) {
+  /* Final frames wait for the scene, the viewport draws what is there and comes back. */
+  const HdCyclesRenderCallback callback = renderCallback.load();
+  if (callback ? (scene->mutex.lock(), true) : scene->mutex.try_lock()) {
     auto *const renderDelegate = static_cast<HdCyclesDelegate *>(
         GetRenderIndex()->GetRenderDelegate());
 
@@ -535,8 +566,59 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
   }
 
   session->draw();
+
+  if (callback) {
+    WaitForRender(callback);
+  }
+}
+
+void HdCyclesRenderPass::WaitForRender(const HdCyclesRenderCallback callback) const
+{
+  /* Final frames in hosts that draw once per frame (Maya's ogsRender through mayaHydra): render
+   * to completion before the host reads the render buffers. Changes that need another sync stop
+   * the wait: the host draws again (HdCyclesRenderProgress tells it). */
+  Session *const session = _renderParam->session;
+  const HdRenderDelegate *const renderDelegate = GetRenderIndex()->GetRenderDelegate();
+  while (!session->progress.get_cancel() && !session->progress.get_error()) {
+    if (renderDelegate->GetRenderSettingsVersion() != _lastSettingsVersion ||
+        _renderParam->IsResyncing() || _renderParam->sceneChanged ||
+        _renderParam->commitDeferred || _renderParam->AovBindingsConverged())
+    {
+      break;
+    }
+    int sample, samples;
+    float progress;
+    GetProgress(&sample, &samples, &progress);
+    if (callback(sample, samples, progress) != 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  /* The display texture of the last update. */
+  session->draw();
 }
 
 void HdCyclesRenderPass::_MarkCollectionDirty() {}
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
+
+/* Progress of the newest render pass, for hosts without a Hydra API to ask whether a render has
+ * converged (Maya's final renders through mayaHydra call it with ctypes). Returns 1 when the
+ * render is done, 0 while it renders, -1 without a render pass. */
+extern "C" ARCH_EXPORT int HdCyclesRenderProgress(int *sample, int *samples, float *progress)
+{
+  const std::lock_guard<std::mutex> lock(HD_CYCLES_NS::activePassMutex);
+  if (!HD_CYCLES_NS::activePass) {
+    return -1;
+  }
+  return HD_CYCLES_NS::activePass->GetProgress(sample, samples, progress);
+}
+
+/* Final frames: with a callback, render passes render to completion before Execute returns,
+ * calling it every 0.1 s on the drawing thread with the sample, samples and progress (0..1). A
+ * nonzero return stops waiting (cancel; the render goes on until the next change). nullptr: the
+ * viewport behavior again, draw what is rendered and return. */
+extern "C" ARCH_EXPORT void HdCyclesSetRenderCallback(HdCyclesRenderCallback callback)
+{
+  HD_CYCLES_NS::renderCallback = callback;
+}
