@@ -5233,6 +5233,26 @@ mx::NodePtr CreateDocument(HdDataSourceMaterialNetworkInterface &networkInterfac
   const mx::NodePtr node = FindTerminalNode(doc, HdMtlxCreateNameFromPath(SdfPath(terminalNode)));
   if (!node) {
     TF_WARN("No MaterialX terminal node for %s %s", materialId.GetText(), terminalName.GetText());
+    return nullptr;
+  }
+  /* HdMtlx (USD 25.05) adds the terminal node as a surfaceshader: a displacement or volume shader
+   * then matches no node definition, and HdMtlx left out its parameters. Give it the type and
+   * definition of the network node, and the parameters. */
+  const mx::NodeDefPtr nodeDef = node->getNodeDef() ?
+                                     nullptr :
+                                     libraries->getNodeDef(
+                                         networkInterface.GetNodeType(terminalNode).GetString());
+  if (nodeDef && nodeDef->getType() != node->getType()) {
+    node->setType(nodeDef->getType());
+    node->setNodeDefString(nodeDef->getName());
+    for (const TfToken &param : networkInterface.GetAuthoredNodeParameterNames(terminalNode)) {
+      const mx::InputPtr def = nodeDef->getActiveInput(param.GetString());
+      if (def && !node->getInput(param.GetString())) {
+        node->addInput(param.GetString(), def->getType())
+            ->setValueString(HdMtlxConvertToString(
+                networkInterface.GetNodeParameterData(terminalNode, param).value));
+      }
+    }
   }
   return node;
 }
