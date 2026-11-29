@@ -48,14 +48,54 @@
 #include <pxr/usd/sdf/assetPath.h>
 #include <pxr/usd/usdLux/tokens.h>
 
+#ifdef WITH_HYDRA_MAYA_GLF
+#  include <pxr/imaging/glf/simpleLight.h>
+#endif
+
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <set>
 #include <tuple>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 extern Transform convert_transform(const GfMatrix4d &matrix);
+
+/* mayaHydra gives its Maya-native lights (not the lights of USD stages) their Viewport 2.0 light
+ * as a GlfSimpleLight in "params", and only part of the USD parameters: no spot cone, normalize
+ * always on. Empty for other lights and builds. */
+static std::optional<VtValue> MayaSimpleLight(const HdContainerDataSourceHandle &light)
+{
+#ifdef WITH_HYDRA_MAYA_GLF
+  if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
+          light ? light->Get(HdLightTokens->params) : nullptr))
+  {
+    VtValue value = ds->GetValue(0.0f);
+    if (value.IsHolding<GlfSimpleLight>()) {
+      return value;
+    }
+  }
+#else
+  (void)light;
+#endif
+  return std::nullopt;
+}
+
+/* Spot cone angle (degrees, from the axis) of a mayaHydra Maya spot light, 90 for no cone. */
+static float MayaSpotConeAngle(const HdContainerDataSourceHandle &light)
+{
+#ifdef WITH_HYDRA_MAYA_GLF
+  if (const std::optional<VtValue> simple = MayaSimpleLight(light)) {
+    /* OpenGL's cutoff: half the cone angle, 180 for point lights. */
+    const float cutoff = simple->UncheckedGet<GlfSimpleLight>().GetSpotCutoff();
+    return cutoff > 0.0f && cutoff < 90.0f ? cutoff : 90.0f;
+  }
+#else
+  (void)light;
+#endif
+  return 90.0f;
+}
 
 // clang-format off
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
@@ -667,6 +707,12 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     Normalization code is taken from:
     https://openusd.org/dev/user_guides/schemas/usdLux/LightAPI.html#lightapi-inputs-normalize */
     bool normalize = GetTypedValue<bool>(lightDs, HdLightTokens->normalize, false);
+    /* mayaHydra sends normalize on for every Maya light: a point or spot light's Light Radius and
+     * a directional light's Light Angle only soften shadows in Maya, its area lights normalize
+     * by default. */
+    if (MayaSimpleLight(lightDs) && _lightType != HdPrimTypeTokens->rectLight) {
+      normalize = false;
+    }
 
     float area = 1.0f;
 
@@ -1859,7 +1905,7 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
     }
 
     const float coneAngle = GetTypedValue<float>(
-        lightContainer, HdLightTokens->shapingConeAngle, 90.0f);
+        lightContainer, HdLightTokens->shapingConeAngle, MayaSpotConeAngle(lightContainer));
 
     if (auto ds = HdAssetPathDataSource::Cast(lightContainer->Get(HdLightTokens->textureFile))) {
       const SdfAssetPath assetPath = ds->GetTypedValue(0.0f);

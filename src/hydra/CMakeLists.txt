@@ -101,6 +101,11 @@ endif()
 # Workarounds for what mayaHydra gives the render delegate (see HdCyclesLightMultiplier).
 if(WITH_CYCLES_HYDRA_MAYA_MODULE)
   add_definitions(-DWITH_HYDRA_MAYA)
+  # mayaHydra's Maya lights describe their spot cone only in their GlfSimpleLight.
+  if(TARGET glf)
+    add_definitions(-DWITH_HYDRA_MAYA_GLF)
+    list(APPEND LIB glf)
+  endif()
 endif()
 
 # Volumes from SOPs in a Houdini LOP stage and Houdini image formats (.rat), read through
