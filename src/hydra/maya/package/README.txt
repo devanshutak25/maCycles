@@ -62,19 +62,29 @@ Installing a newer build: run its install.bat and choose the same folder. It rep
 4. To go back to Maya's own viewport: Renderer > Viewport 2.0.
 
 Cycles menu (main menu bar):
-- Render Settings... : device (Automatic / OptiX / CUDA / CPU), samples, time limit, noise threshold,
-  denoising, light bounces, clamping, caustics, exposure, transparent background, and the World
-  (color, sky or environment texture) used when the scene has no dome light. The settings are saved
-  with the scene; the device is your own preference. The option box next to Renderer > Hydra Cycles
-  opens the same window.
+- Render Settings... : Blender-style panels: Device (Automatic / OptiX / CUDA / CPU, GPU devices,
+  Use CPU Too), Sampling (samples, noise threshold, viewport sampling, denoising incl. DLSS upscaling
+  in the viewport, sampling pattern, animated seed), Light Paths, Lights, Film (exposure, transparent
+  background), Simplify (texture/volume resolution, culling), Subdivision, Curves, Camera (disable
+  depth of field), Override (Clay material for the whole scene), Performance (pixel size, tile size,
+  BVH) and the World (color, sky or environment texture) used when the scene has no dome light.
+  The settings are saved with the scene; the device is your own preference. The option box next to
+  Renderer > Hydra Cycles opens the same window. Some settings restart the viewport render.
 - Render Viewport with Cycles, Restart Viewport Render.
+- Render Current Frame, Render Sequence (final frames, see section 4).
 - Translate Maya Materials (on by default), Update Materials.
 
 Materials:
 - Maya materials are translated for Cycles: standardSurface, openPBRSurface, aiStandardSurface,
-  lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat, aiMixShader, with file and
-  aiImage textures, place2dTexture, bump2d (bump and normal maps), aiNormalMap, checker, blendColors,
-  reverse, multiplyDivide and luminance nodes. Other nodes render with their attribute values only.
+  lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat, layeredShader, aiMixShader,
+  aiLayerShader, aiStandardHair (on curves), displacement shaders, with file textures (color
+  spaces, UDIMs) and aiImage, place2dTexture, ramp, layeredTexture, checker, bump2d / aiBump2d
+  (bump and normal maps), aiNormalMap, and the common utility nodes (blendColors, reverse, clamp,
+  condition, setRange, remapValue/Color/Hsv, multiplyDivide, plusMinusAverage, luminance,
+  gammaCorrect, contrast, colorCorrect, rgbToHsv/hsvToRgb, vectorProduct, samplerInfo, floatMath,
+  colorMath, aiAdd/Subtract/Multiply/Divide, aiRange, aiFacingRatio). Other nodes render with their
+  attribute values only. Colors follow Maya's color management (rendering space and texture color
+  spaces).
 - Cycles shader nodes: in the Hypershade (or Node Editor) Create list, open the "Cycles" section.
   It has every Cycles node with Blender's names and settings (Principled BSDF, Noise Texture, Color
   Ramp, Mix Shader, ...). Connect them like any Maya node, also to and from Maya nodes. Assign a
@@ -83,31 +93,50 @@ Materials:
 
 Cameras: depth of field of the viewport camera (Maya's or Arnold's camera settings) and
 orthographic cameras work. Arnold's aiSkyDomeLight works as a dome light.
+Lights: Maya point, spot (cone angle), directional, area and Arnold area lights. Maya lights only
+send intensity, color, size and the spot cone to Cycles (not shadow color, decay, penumbra or
+emit diffuse/specular).
 
 
 4. Final-frame and batch rendering
 ----------------------------------
 
-[PLACEHOLDER - to be written when final-frame rendering is in the build.]
-[How to render a frame or a sequence to image files with Cycles (Render View / batch / command line),
- output formats and AOVs, and its limitations.]
+In Maya: Windows > Rendering Editors > Render Settings > "Render Using": Cycles. The Cycles tab has
+the final Samples (default 256) and Denoise (default on); the other settings come from
+Cycles > Render Settings. Final frames look like the Cycles viewport (same materials, lights,
+world and depth of field), with the final samples.
 
-In this build Cycles renders in the viewport only: Render > Render Current Frame, Render Sequence and
-batch rendering use Maya's other renderers, not Cycles.
+- Render > Render Current Frame (or Cycles > Render Current Frame): renders the frame of the
+  render camera into the Render View. The progress bar shows the progress; Esc stops waiting.
+- Cycles > Render Sequence: renders Maya's frame range (Render Settings > Common: frame range,
+  renderable cameras, file name prefix, image format) into the project's images folder.
+- Batch / command line, without opening Maya (use Maya's Render.exe, in Maya's bin folder; the
+  -usdVersion 0.25.5 flag is required):
+
+    Render -usdVersion 0.25.5 -r cycles -s 1 -e 10 -rd D:enders scene.mb
+
+  Options: -s / -e start and end frame, -rd image folder, -cam camera, -samples N, -denoise 0|1,
+  -device OPTIX|CUDA|CPU. Batch renders start Maya twice (about 30 s each) before the first frame.
+
+Not yet: render passes / AOVs and multi-layer EXR (only the beauty image), motion blur, render
+layers other than the master layer (untested), and baking. The Render View shows the finished
+frame, not the image while it renders. During a render in Maya, Cycles viewports pause and then
+start again.
 
 
 5. Known limitations
 --------------------
 
 - Only through the "Maya 2026 (Cycles)" shortcut (USD 0.25.5); not with Maya's default USD 0.24.11.
-- Viewport rendering only (see section 4).
+- Final frames: see section 4 for what is not supported yet.
 - In scenes with file textures, a Cycles viewport restarts once about 3 seconds after it starts (this
   makes sure the textures get their UVs). This is expected.
-- Not translated yet (they render with their attribute values only): ramp, layeredShader,
-  layeredTexture, plusMinusAverage, aiStandardHair, Maya displacement nodes.
-- No OSL (the Cycles Script node does not work) and no OpenVDB volumes. Volume shaders on meshes may
-  render nothing.
-- Cycles shader nodes look grey in Maya's own viewport (Viewport 2.0) and in other renderers.
+- Not translated yet: aiColorCorrect, aiUserDataColor, aiTriplanar, aiRampRgb, aiNoise, Maya's
+  procedural noises, projection, bump3d; ramp noise and Four Corner ramps.
+- No OSL (the Cycles Script node does not work) and no OpenVDB volumes.
+- Spot light penumbra and dropoff, light shadow color and decay are not used.
+- Cycles shader nodes show a simple diffuse color in Maya's own viewport (Viewport 2.0) and render
+  that way in other renderers.
 - USD cameras inside a USD stage have no depth of field in the viewport.
 - Selection highlights, wireframes and manipulators are not drawn in the Cycles render itself.
 - A scene saved with Cycles shader nodes opens in a Maya without Cycles with "unknown node" warnings;
