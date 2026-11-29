@@ -1623,6 +1623,9 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
   const auto &t = *HdCyclesRenderSettingsTokens;
   const std::tuple<const char *, TfToken, VtValue> settings[] = {
       // Device and performance (session settings)
+      {"Render Mode (batch: background session of final renders)",
+       t.renderMode,
+       VtValue(std::string())},
       {"Use CPU Too", t.useCpuToo, VtValue(false)},
       {"GPU Devices", t.gpuDevices, VtValue(std::string())},
       {"Threads", t.threads, VtValue(0)},
@@ -1731,7 +1734,14 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       if (socket.type == SocketType::NODE || own.count(key)) {
         continue;
       }
-      descriptors.push_back({socket.ui_name.string(), key, GetNodeValue(node, socket)});
+      /* Types hosts make settings of (not uint visibility masks or float2 jitter samples). */
+      const VtValue value = GetNodeValue(node, socket);
+      if (value.IsHolding<bool>() || value.IsHolding<int>() || value.IsHolding<float>() ||
+          value.IsHolding<GfVec3f>() || value.IsHolding<std::string>() ||
+          value.IsHolding<TfToken>())
+      {
+        descriptors.push_back({socket.ui_name.string(), key, value});
+      }
     }
   }
 
