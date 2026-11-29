@@ -1180,6 +1180,9 @@ class Translator {
     if (!cyclesNode) {
       cyclesNode = _graph->create_node(nodeType);
       for (const mx::InputPtr &in : node->getInputs()) {
+        if (in->getName() == "displacement_method") {
+          continue; /* A material setting (material.cpp ApplyMaterialSettings). */
+        }
         const SocketType *socket = nullptr;
         for (const SocketType &candidate : nodeType->inputs) {
           if (norm(candidate.name.string()) == norm(in->getName())) {
@@ -1420,7 +1423,9 @@ class Translator {
     if (impl && impl->hasNodeGraph()) {
       implementation = impl->getDocument()->getNodeGraph(impl->getNodeGraph());
     }
-    if (implementation && implementation->isA<mx::NodeGraph>()) {
+    /* Except extract, translated below: MaterialX 1.39 defines it for colors and vectors as a
+     * graph of a switch over the channels. */
+    if (implementation && implementation->isA<mx::NodeGraph>() && category != "extract") {
       const mx::NodeGraphPtr nodeGraph = implementation->asA<mx::NodeGraph>();
       mx::OutputPtr graphOutput = defOutput ? nodeGraph->getOutput(defOutput->getName()) : nullptr;
       if (!graphOutput && !nodeGraph->getOutputs().empty()) {
@@ -1822,6 +1827,28 @@ class Translator {
         return fac; /* Boolean result. */
       }
       return Mix(kind, fac, input("in2"), input("in1"));
+    }
+    if (category == "switch") {
+      /* in<i + 1> for which in [i, i + 1), clamped to the inputs of the definition (5 in
+       * MaterialX 1.38, 10 in 1.39). */
+      const mx::NodeDefPtr nodeDef = NodeDef(node);
+      int count = 0;
+      while (count < 10 && nodeDef->getActiveInput("in" + std::to_string(count + 1))) {
+        count++;
+      }
+      const auto in = [&](const int i) { return input(("in" + std::to_string(i)).c_str()); };
+      const Val which = input("which");
+      if (count == 0) {
+        return Val();
+      }
+      if (which.isConstant()) {
+        return in(std::clamp(int(std::floor(which.c.x)), 0, count - 1) + 1);
+      }
+      Val result = in(count);
+      for (int i = count - 1; i >= 1; i--) {
+        result = Mix(kind, Math("less_than", which, Const(float(i))), result, in(i));
+      }
+      return result;
     }
     if (category == "and") {
       return Math("multiply", input("in1"), input("in2"));
@@ -3430,6 +3457,11 @@ class Translator {
                                   "linear");
     Link(input("texcoord"), In(image, "Vector"));
     const Val color = ImageColor(image);
+#ifdef WITH_HYDRA_MAYA
+    /* The file's values, as MaterialX defines image and Maya reads its file textures: straight
+     * alpha files keep straight colors. Karma (above) premultiplies them. */
+    SetEnum(image, "alpha_type", "channel_packed");
+#endif
     switch (kind) {
       case Kind::Float:
         return Component(color, 0);
@@ -5209,6 +5241,26 @@ mx::NodePtr CreateDocument(HdDataSourceMaterialNetworkInterface &networkInterfac
   const mx::NodePtr node = FindTerminalNode(doc, HdMtlxCreateNameFromPath(SdfPath(terminalNode)));
   if (!node) {
     TF_WARN("No MaterialX terminal node for %s %s", materialId.GetText(), terminalName.GetText());
+    return nullptr;
+  }
+  /* HdMtlx (USD 25.05) adds the terminal node as a surfaceshader: a displacement or volume shader
+   * then matches no node definition, and HdMtlx left out its parameters. Give it the type and
+   * definition of the network node, and the parameters. */
+  const mx::NodeDefPtr nodeDef = node->getNodeDef() ?
+                                     nullptr :
+                                     libraries->getNodeDef(
+                                         networkInterface.GetNodeType(terminalNode).GetString());
+  if (nodeDef && nodeDef->getType() != node->getType()) {
+    node->setType(nodeDef->getType());
+    node->setNodeDefString(nodeDef->getName());
+    for (const TfToken &param : networkInterface.GetAuthoredNodeParameterNames(terminalNode)) {
+      const mx::InputPtr def = nodeDef->getActiveInput(param.GetString());
+      if (def && !node->getInput(param.GetString())) {
+        node->addInput(param.GetString(), def->getType())
+            ->setValueString(HdMtlxConvertToString(
+                networkInterface.GetNodeParameterData(terminalNode, param).value));
+      }
+    }
   }
   return node;
 }

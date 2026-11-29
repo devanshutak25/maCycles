@@ -12,8 +12,10 @@ delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "maCycles.mod" ${CMAKE_INSTALL_PRE
 # Maya plug-in: Cycles menu, render settings, shader nodes, material and camera sync.
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/plug-ins" "maCycles.py" "${CMAKE_INSTALL_PREFIX}/plug-ins")
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles"
-                "__init__.py;materials.py;nodes.py;settings.py;viewport.py"
+                "__init__.py;materials.py;nodes.py;render.py;settings.py;viewport.py"
                 "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
+# Render -r cycles (MAYA_RENDER_DESC_PATH in maCycles.mod).
+delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "cyclesRenderer.xml" "${CMAKE_INSTALL_PREFIX}/renderDesc")
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles" "bake.py"
                 "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
 

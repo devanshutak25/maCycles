@@ -904,6 +904,15 @@ class Document(object):
         if not src:
             return None
         node, attr = src
+        ref = self._displacement(node, attr)
+        method = _displacement_method(node)
+        if ref is not None and method:
+            for category, shader_ref, inputs in self.shaders:
+                if shader_ref is ref:
+                    inputs.append(('displacement_method', 'string', method))
+        return ref
+
+    def _displacement(self, node, attr):
         node_type = cmds.nodeType(node)
         data = nodes.find(node_type)
         if data:
@@ -1720,6 +1729,21 @@ def shading_group_source(shader, attr):
     src = cmds.listConnections('%s.%s' % (engines[0], attr), source=True, destination=False,
                                plugs=True, skipConversionNodes=True) if engines else None
     return src[0].split('.', 1) if src else None
+
+
+DISPLACEMENT_METHODS = {'bump': 'bump', 'true': 'true', 'displacement': 'true', 'both': 'both'}
+
+
+def _displacement_method(node):
+    """Cycles displacement method of a displacement node: its optional cyclesDisplacementMethod
+    attribute (enum or string: bump, true/displacement, both), None for the delegate's default
+    (both: displaced surface plus bump for finer detail)."""
+    if not cmds.attributeQuery('cyclesDisplacementMethod', node=node, exists=True):
+        return None
+    plug = node + '.cyclesDisplacementMethod'
+    enum = cmds.attributeQuery('cyclesDisplacementMethod', node=node, enum=True)
+    value = str(cmds.getAttr(plug, asString=True) if enum else cmds.getAttr(plug) or '')
+    return DISPLACEMENT_METHODS.get((value.strip().lower().split() or [''])[0])
 
 
 def terminal_nodes(shader):

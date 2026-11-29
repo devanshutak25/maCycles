@@ -186,6 +186,8 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
 
  private:
   PXR_NS::Hgi *_hgi = nullptr;
+  /* HDCYCLES_DISPLAY_DRIVER=0 when the delegate was created: no Cycles display driver. */
+  bool _displayDriverDisabled = false;
   std::unique_ptr<HdCyclesSession> _renderParam;
   /* The resync scene index of the render index, once the render pass is created. */
   HdCyclesResyncSceneIndexPtr GetResyncSceneIndex();

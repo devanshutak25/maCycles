@@ -239,6 +239,10 @@ def nodedefs(node, mtlx_inputs):
         lines.append("  <nodedef name=%s node=%s>" % (quoteattr(category + suffix),
                                                        quoteattr(category)))
         lines += inputs
+        if suffix == "__displacement":
+            # The material's displacement method (bump, true, both), read by the delegate:
+            # UsdMtlx drops shaders with inputs their definition does not declare.
+            lines.append('    <input name="displacement_method" type="string" />')
         lines += ["    <output name=%s type=%s />" % (quoteattr(n), quoteattr(t)) for n, t in outs]
         lines.append("  </nodedef>")
     return lines

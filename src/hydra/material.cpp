@@ -1342,6 +1342,26 @@ static std::map<std::string, VtValue> GetKarmaMaterialSettings(
   return settings;
 }
 
+/* The displacement method as a string input of the displacement terminal's node, for networks
+ * that cannot carry material prim attributes (MaterialX documents read by UsdMtlx, as the Maya
+ * plug-in writes them on its cycles_displacement nodes): "bump", "true" or "both". */
+static const TfToken kDisplacementMethod("displacement_method");
+
+static VtValue DisplacementTerminalMethod(const HdMaterialNetworkSchema &network)
+{
+  const HdTokenDataSourceHandle path =
+      network.GetTerminals().Get(HdMaterialTerminalTokens->displacement).GetUpstreamNodePath();
+  if (!path) {
+    return VtValue();
+  }
+  const HdSampledDataSourceHandle value = network.GetNodes()
+                                              .Get(path->GetTypedValue(0.0f))
+                                              .GetParameters()
+                                              .Get(kDisplacementMethod)
+                                              .GetValue();
+  return value ? value->GetValue(0.0f) : VtValue();
+}
+
 /* Settings like Blender's Material Properties > Settings, from "config:cycles:<socket>"
  * attributes of the material prim (Houdini's Cycles Material Builder authors them), else from
  * Karma Material Properties. Unset settings get the Cycles defaults, which are Blender's, except
@@ -1379,6 +1399,13 @@ static void ApplyMaterialSettings(HdCyclesSession *session,
     }
     else if (karmaIt != karma.end()) {
       SetNodeValue(shader, *socket, karmaIt->second);
+    }
+    else if (const VtValue method = socket->name == "displacement_method" ?
+                                        DisplacementTerminalMethod(network) :
+                                        VtValue();
+             !method.IsEmpty())
+    {
+      SetNodeValue(shader, *socket, method);
     }
     else if (!cyclesNetwork && socket->name == "displacement_method") {
       shader->set_displacement_method(DISPLACE_BOTH);
@@ -1988,6 +2015,9 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     }
     if (IsRaycastAttribute(nodeDesc.node, paramName)) {
       continue; /* Used to create the outputs. */
+    }
+    if (paramName == kDisplacementMethod) {
+      continue; /* A material setting, see ApplyMaterialSettings(). */
     }
     VtValue value = valueDs->GetValue(0.0f);
 
