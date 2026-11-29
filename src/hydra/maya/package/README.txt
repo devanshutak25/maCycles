@@ -12,8 +12,9 @@ This is a test build. Please report problems (see "Reporting a problem" below).
 ---------------
 
 - Windows 10 or 11, 64-bit.
-- Autodesk Maya 2026 with MayaUSD 0.34.5 (the installer checks this and tells you if your MayaUSD
-  version does not match; this build only works with that exact version).
+- Autodesk Maya 2026 with MayaUSD 0.34.5. The installer warns you if your MayaUSD version is
+  different. Other versions are untested: Cycles may not load, or Maya may crash. If that happens,
+  install MayaUSD 0.34.5.
 - Graphics card:
   - Recommended: NVIDIA RTX (20 series or newer) with NVIDIA driver 570 or newer. Cycles renders on
     the GPU with OptiX.

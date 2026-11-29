@@ -110,13 +110,15 @@ function Test-MayaUsd {
     $version = ($text | Select-String '^MAYAUSD_VERSION=(.+)$' | Select-Object -First 1)
     $version = if ($version) { $version.Matches[0].Groups[1].Value.Trim() } else { '?' }
     if ($version -ne $MayaUsdVersion) {
-        Fail ("MayaUSD $version is installed, this Cycles build needs MayaUSD $MayaUsdVersion exactly`n" +
-              "(it uses MayaUSD's own USD $UsdVersion libraries). Ask for a Cycles build for MayaUSD $version.")
+        # Allowed for testers: another MayaUSD with the same USD folder may still load the delegate.
+        Write-Host ("WARNING: MayaUSD $version is installed; this Cycles build was made for MayaUSD $MayaUsdVersion`n" +
+                    "(it uses MayaUSD's own USD $UsdVersion libraries). Maya may fail to load Cycles or crash.`n" +
+                    "If it does, install MayaUSD $MayaUsdVersion or ask for a Cycles build for MayaUSD $version.") -ForegroundColor Yellow
     }
     $line = $text | Select-String '^\+ USD %MULTI_USD_VERSION% (.+)$' | Select-Object -First 1
     $usd = if ($line) { $line.Matches[0].Groups[1].Value.Trim() -replace '%MULTI_USD_VERSION%', $UsdVersion } else { '' }
     if (-not $usd -or -not (Test-Path -LiteralPath $usd)) {
-        Fail "MayaUSD $MayaUsdVersion has no USD $UsdVersion folder ($usd). Reinstall MayaUSD $MayaUsdVersion."
+        Fail "MayaUSD $version has no USD $UsdVersion folder ($usd). Install MayaUSD $MayaUsdVersion."
     }
     Say "MayaUSD $version with USD $UsdVersion found."
 }
