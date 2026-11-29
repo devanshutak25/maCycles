@@ -87,7 +87,10 @@ def device():
 
 
 def apply_device():
-    """Cycles picks the device from CYCLES_DEVICE when a viewport starts rendering."""
+    """Cycles picks the device from CYCLES_DEVICE when a viewport starts rendering. Batch renders
+    keep the environment's (Render -device)."""
+    if cmds.about(batch=True):
+        return
     value = device()
     if value == 'AUTO':
         os.environ.pop('CYCLES_DEVICE', None)
@@ -175,6 +178,20 @@ def show(*_):
     cmds.window(WINDOW, title='Cycles Render Settings', width=430)
     cmds.scrollLayout(childResizable=True)
     cmds.columnLayout(adjustableColumn=True)
+    build_controls()
+    cmds.showWindow(WINDOW)
+
+
+def build_controls():
+    """The settings, in the current layout (window or Render Settings tab)."""
+    from . import render
+    render.ensure_final_globals()
+    cmds.frameLayout(label='Final Render', collapsable=True, marginWidth=6, marginHeight=4)
+    cmds.attrControlGrp(attribute='%s.%s' % (GLOBALS, render.SAMPLES), label='Samples')
+    cmds.attrControlGrp(attribute='%s.%s' % (GLOBALS, render.DENOISE), label='Denoise')
+    cmds.text(label='Render View, Render Sequence and batch renders (Render -r cycles). The '
+                    'Sampling section is the viewport.', align='left', wordWrap=True)
+    cmds.setParent('..')
 
     cmds.frameLayout(label='Device', collapsable=True, marginWidth=6, marginHeight=4)
     menu = cmds.optionMenuGrp(label='Device',
@@ -208,7 +225,16 @@ def show(*_):
     _update_world_controls()
     cmds.setParent('..')
 
-    cmds.showWindow(WINDOW)
+
+def create_tab():
+    """The Cycles tab of Maya's Render Settings window (renderer "cycles")."""
+    if not ensure_globals():
+        cmds.text(label='Cycles: mayaHydra is not loaded')
+        return
+    sync_scene()
+    cmds.columnLayout('maCyclesGlobalsTab', adjustableColumn=True)
+    build_controls()
+    cmds.setParent('..')
 
 
 # Menu
@@ -221,6 +247,13 @@ def _build_menu():
     main = mel.eval('$tmp = $gMainWindow')
     cmds.menu(MENU, label='Cycles', parent=main, tearOff=True)
     cmds.menuItem(label='Render Settings...', command=show)
+    from . import render
+    cmds.menuItem(label='Render Current Frame', command=lambda *_: render.render_view(),
+                  annotation='Final render of the current frame into the Render View')
+    cmds.menuItem(label='Render Sequence', command=render.render_sequence,
+                  annotation='Final render of the frame range of the render settings to image '
+                             'files')
+    cmds.menuItem(divider=True)
     cmds.menuItem(label='Render Viewport with Cycles', command=_render_viewport)
     cmds.menuItem(label='Restart Viewport Render', command=lambda *_: restart_viewports())
     cmds.menuItem(divider=True)

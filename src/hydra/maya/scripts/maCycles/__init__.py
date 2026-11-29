@@ -6,7 +6,8 @@
 
 mayaHydra keeps the render delegate settings as attributes of defaultRenderGlobals, saved with
 the scene. This package adds a Cycles menu and render settings window on top of them, sends Maya
-shading networks to Cycles as MaterialX documents and the depth of field of the viewport camera.
+shading networks to Cycles as MaterialX documents and the depth of field of the viewport camera,
+and registers the "cycles" renderer for final renders (render.py).
 """
 
 import maya.cmds as cmds
@@ -91,15 +92,17 @@ def restart_viewports(panels=None):
 def startup():
     if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
         cmds.loadPlugin('mayaHydra', quiet=True)
-    from . import materials, nodes, settings, viewport
+    from . import materials, nodes, render, settings, viewport
     settings.startup()
     nodes.startup()
     materials.startup()
     viewport.startup()
+    render.register()
 
 
 def shutdown():
-    from . import materials, nodes, settings, viewport
+    from . import materials, nodes, render, settings, viewport
+    render.deregister()
     viewport.shutdown()
     materials.shutdown()
     nodes.shutdown()

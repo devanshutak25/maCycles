@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<!DOCTYPE renderer SYSTEM "renderer.dtd">
+<!--
+  Render -r cycles: batch renders with Cycles through mayaHydra (maCycles plug-in, render.py).
+  MAYA_RENDER_DESC_PATH (maCycles.mod) points Maya's Render command here.
+-->
+<renderer desc="Cycles renderer (maCycles)">
+	<melheader s='string $rl=""; string $rp=""; float $resize=-1.; int $interactive=0; loadPlugin -quiet maCycles; python("import maCycles.render; maCycles.render.ensure_final_globals()");'/>
+	<meltrailer s='setMayaSoftwareLayers($rl, $rp); setImageSizePercent($resize); mayaBatchRenderProcedure($interactive, "", "", "cycles", ""); python("import maCycles.render; maCycles.render.release()");'/>
+	<sep/>
+	<!-- ______________________________________________________________ -->
+	<sep desc="General purpose flags:"/>
+	<mel n="rd" p="1" s='workspace -fr "images" "%1";workspace -fr "depth" "%1";' t="path" h="Directory in which to store image file"/>
+	<attrString n="im" s="defaultRenderGlobals.imageFilePrefix" t="filename" h="Image file output name"/>
+	<mel n="fnc" s='setMayaSoftwareFrameExt("%1", 1)' p="1" t="int" h="File Name Convention: any of name, name.ext, ... See the\n\tRender Settings window to find available options. As a shortcut,\n\tnumbers 1, 2, ... can also be used"/>
+	<mel n="of" s='setMayaSoftwareImageFormat("%1")' p="1" t="string" h="Output image file format. See the Render Settings window\n\tto find available formats"/>
+	<mel n="s" p="1" t="float" s="removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.animation; setAttr defaultRenderGlobals.animation 1; removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.startFrame; setAttr defaultRenderGlobals.startFrame %1" h="Starting frame for an animation sequence"/>
+	<mel n="e" p="1" t="float" s="removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.animation; setAttr defaultRenderGlobals.animation 1; removeRenderLayerAdjustmentAndUnlock defaultRenderGlobals.endFrame; setAttr defaultRenderGlobals.endFrame %1" h="End frame for an animation sequence"/>
+	<attr n="b" s="defaultRenderGlobals.byFrame" t="float" h="By frame (or step) for an animation sequence"/>
+	<attr n="pad" s="defaultRenderGlobals.extensionPadding" t="int" h="Number of digits in the output image frame file name\n\textension"/>
+	<mel n="cam" s='makeCameraRenderable("%1")' p="1" t="name" h="Specify which camera to be rendered"/>
+	<attr n="x" s="defaultResolution.width" t="int" h="Set X resolution of the final image"/>
+	<attr n="y" s="defaultResolution.height" t="int" h="Set Y resolution of the final image"/>
+	<mel n="percentRes" s="$resize=%1" p="1" t="float" h="Renders the image using percent of the resolution"/>
+	<sep/>
+	<!-- ______________________________________________________________ -->
+	<sep desc="Cycles flags:"/>
+	<attr n="samples" s="defaultRenderGlobals.maCyclesFinalSamples" t="int" h="Samples per pixel"/>
+	<attr n="denoise" s="defaultRenderGlobals.maCyclesFinalDenoise" t="boolean" h="Denoise the final image"/>
+	<mel n="device" p="1" s='putenv "CYCLES_DEVICE" "%1"' t="string" h="Device: OPTIX, CUDA or CPU (default: the best GPU)"/>
+	<sep/>
+	<!-- ______________________________________________________________ -->
+	<sep desc="Render Layers:"/>
+	<mel n="rl" s='$rl="%1"' p="1" t="boolean|name(s)" h="Render each render layer separately"/>
+</renderer>

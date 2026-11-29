@@ -7,9 +7,9 @@ viewport through mayaHydra (this branch), and in **Houdini 22** (Solaris and hus
 
 ## Maya 2026
 
-> **Status: viewport renderer.** Cycles renders in the Maya viewport through **mayaHydra** (Hydra for Maya,
-> part of MayaUSD): native Maya meshes, materials, lights, cameras and USD stages, on OptiX (default), CUDA or CPU.
-> Viewport only: Render View and batch rendering don't use Cycles yet.
+> **Status: viewport and final renders.** Cycles renders in the Maya viewport through **mayaHydra** (Hydra for
+> Maya, part of MayaUSD): native Maya meshes, materials, lights, cameras and USD stages, on OptiX (default), CUDA or
+> CPU. Final frames (Render View, image sequences, `Render -r cycles`) render through the same mayaHydra scene.
 
 | | |
 |---|---|
@@ -35,6 +35,7 @@ cmake --build build && cmake --install build
 PXR_PLUGINPATH_NAME+:=hydra
 PATH+:=.
 PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx
+MAYA_RENDER_DESC_PATH+:=renderDesc
 ```
 
 start Maya with `maya.exe -usdVersion 0.25.5` (Maya 2026 starts with USD 0.24.11 by default; then the module finds
@@ -62,6 +63,16 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
 - **World** without a dome light: color, Cycles sky (multiple scattering) or an environment texture. A USD dome
   light or Arnold's aiSkyDomeLight replaces it.
 - **Camera**: the depth of field of the viewport camera (Maya's or Arnold's settings), orthographic cameras.
+- **Final renders**: the renderer **Cycles** (Render Settings > Render Using, with a Cycles tab): Maya's Render
+  buttons render the current frame into the Render View, **Cycles > Render Current Frame** / **Render Sequence**
+  (the frame range of the render settings to image files), Batch Render, and on the command line
+  `Render -usdVersion 0.25.5 -r cycles [-s 1 -e 10 -rd <dir> -cam <camera> -samples 256 -denoise 1 -device OPTIX]
+  scene.mb` or `mayapy -m maCycles.render scene.mb [-proj <dir> -rd <dir> -s 1 -e 10 -cam <camera>]` (with the
+  module's `scripts` folder on `PYTHONPATH` and `MULTI_USD_VERSION=0.25.5`). They use the Final Render samples and
+  denoising and the render camera's depth of field; frames go through mayaHydra offscreen (`ogsRender` with its
+  Cycles render override), which needs no display. Cycles viewports pause during renders in the GUI. `Render`
+  renders in a mayapy child process (mayabatch's OpenGL context gives mayaHydra empty images). No render passes
+  (AOVs) or motion blur yet.
 - Textured display for Cycles viewports, which mayaHydra needs to get the UVs of meshes, and one restart of the
   viewport render a few seconds after it starts in scenes with file textures (Maya adds the UVs once it has loaded
   them, which mayaHydra misses).
