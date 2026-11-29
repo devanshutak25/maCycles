@@ -218,11 +218,18 @@ def _node_class(data):
 
 def register(plugin):
     """Register the node types with the plug-in (MFnPlugin)."""
+    from . import vp2
+    try:
+        vp2.register()
+    except Exception as e:  # Cycles renders without it, meshes may lack UVs.
+        om.MGlobal.displayWarning('Cycles: no Viewport 2.0 shading for Cycles nodes: %s' % e)
     for data in nodes():
         cls, initialize = _node_class(data)
         try:
             plugin.registerNode(data['type'], om.MTypeId(data['id']), cls, initialize,
-                                om.MPxNode.kDependNode, CLASSIFICATIONS[data['kind']])
+                                om.MPxNode.kDependNode,
+                                CLASSIFICATIONS[data['kind']] + vp2.surface_classification(data) +
+                                vp2.texture_classification(data))
         except RuntimeError as e:
             om.MGlobal.displayWarning('Cycles: cannot register %s: %s' % (data['type'], e))
             continue
@@ -231,6 +238,8 @@ def register(plugin):
 
 
 def deregister(plugin):
+    from . import vp2
+    vp2.deregister()
     for data in nodes():
         try:
             plugin.deregisterNode(om.MTypeId(data['id']))
