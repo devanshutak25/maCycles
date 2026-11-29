@@ -1180,6 +1180,9 @@ class Translator {
     if (!cyclesNode) {
       cyclesNode = _graph->create_node(nodeType);
       for (const mx::InputPtr &in : node->getInputs()) {
+        if (in->getName() == "displacement_method") {
+          continue; /* A material setting (material.cpp ApplyMaterialSettings). */
+        }
         const SocketType *socket = nullptr;
         for (const SocketType &candidate : nodeType->inputs) {
           if (norm(candidate.name.string()) == norm(in->getName())) {
