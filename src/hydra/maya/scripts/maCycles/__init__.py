@@ -46,6 +46,8 @@ def set_setting(key, value):
     if not ensure_globals():
         return
     plug = '%s.%s' % (GLOBALS, attr_name(key))
+    if value is None:  # getAttr of an empty string attribute
+        value = ''
     if isinstance(value, str):
         cmds.setAttr(plug, value, type='string')
     elif isinstance(value, (tuple, list)):

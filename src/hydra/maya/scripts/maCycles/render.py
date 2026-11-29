@@ -34,6 +34,8 @@ NAME = 'cycles'
 SAMPLES = 'maCyclesFinalSamples'
 DENOISE = 'maCyclesFinalDenoise'
 VIEWPORT = 'houdini:viewport'
+# Background session for batch renders (a delegate setting of new sessions only).
+RENDER_MODE = 'renderMode'
 # Draws of one frame before giving up (render_frame).
 MAX_DRAWS = 6
 
@@ -67,10 +69,11 @@ def _camera_dof(camera):
 
 
 @contextmanager
-def final_settings(camera):
+def final_settings(camera, batch=False):
     """Final samples, denoising and the render camera's depth of field for the delegate, and its
     final-frame path (houdini:viewport off: tiles, denoising at the end, final adaptive sampling
-    and denoiser settings), the viewport settings again afterwards. Not in the undo queue."""
+    and denoiser settings), the viewport settings again afterwards. Not in the undo queue.
+    batch: a background session (renderMode batch), which only applies to a new delegate."""
     if not ensure_globals():
         raise RuntimeError('Cycles: mayaHydra is not loaded')
     ensure_final_globals()
@@ -84,6 +87,8 @@ def final_settings(camera):
     from . import attr_name
     if cmds.attributeQuery(attr_name(VIEWPORT), node=GLOBALS, exists=True):
         values[VIEWPORT] = False
+    if batch and cmds.attributeQuery(attr_name(RENDER_MODE), node=GLOBALS, exists=True):
+        values[RENDER_MODE] = 'batch'
     undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
     cmds.undoInfo(stateWithoutFlush=False)
     old = {key: get_setting(key) for key in values}
@@ -247,7 +252,7 @@ def batch_render(option=None):
                     _log('Cycles: frame %g %s: sample %d/%d' % (frame, camera, sample, samples))
                 return False
 
-            with final_settings(camera):
+            with final_settings(camera, batch=True):
                 path = render_frame(camera, width, height, report, **flags)
             _log('Cycles: frame %g %s: %s (%.1f s)' % (frame, camera, path, time.time() - start))
 
