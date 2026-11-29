@@ -715,9 +715,13 @@ void HdCyclesCamera::Sync(HdSceneDelegate *sceneDelegate,
     }
 
     /* USD exposure (exposure, exposure:time/iso/fStop/responsivity) like Karma applies it. */
+    /* Cameras of hosts without exposure (mayaHydra's) give a linear scale of 0, which rendered
+     * black: then the exposure, or none. */
     _exposureScale = 1.0f;
-    if (auto ds = cameraSchema.GetLinearExposureScale()) {
-      _exposureScale = ds->GetTypedValue(0.0f);
+    const HdFloatDataSourceHandle linearDs = cameraSchema.GetLinearExposureScale();
+    const float linearScale = linearDs ? linearDs->GetTypedValue(0.0f) : 0.0f;
+    if (linearScale > 0.0f) {
+      _exposureScale = linearScale;
     }
     else if (auto ds = cameraSchema.GetExposure()) {
       _exposureScale = exp2f(ds->GetTypedValue(0.0f));
