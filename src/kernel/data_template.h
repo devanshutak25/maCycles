@@ -137,6 +137,7 @@ KERNEL_STRUCT_MEMBER(film, int, pass_denoising_roughness)
 KERNEL_STRUCT_MEMBER(film, int, pass_denoising_depth)
 KERNEL_STRUCT_MEMBER(film, int, pass_denoising_backward_motion)
 KERNEL_STRUCT_MEMBER(film, int, pass_denoising_specular_motion)
+KERNEL_STRUCT_MEMBER(film, int, pass_denoising_specular_hit_distance)
 KERNEL_STRUCT_MEMBER(film, int, denoising_pass_options_flag)
 /* AOVs. */
 KERNEL_STRUCT_MEMBER(film, int, pass_aov_color)
@@ -153,8 +154,12 @@ KERNEL_STRUCT_MEMBER(film, int, use_approximate_shadow_catcher)
 KERNEL_STRUCT_MEMBER(film, int, pass_guiding_color)
 KERNEL_STRUCT_MEMBER(film, int, pass_guiding_probability)
 KERNEL_STRUCT_MEMBER(film, int, pass_guiding_avg_roughness)
-/* Padding. */
-KERNEL_STRUCT_MEMBER(film, int, pad1)
+/* Baking: object index per pixel (in place of the padding). */
+KERNEL_STRUCT_MEMBER(film, int, pass_bake_object)
+/* Lights seen directly by the camera (Karma's CL). */
+KERNEL_STRUCT_MEMBER(film, int, pass_visible_lights)
+/* Padding to a multiple of 16 bytes. */
+KERNEL_STRUCT_MEMBER(film, int, pad_visible_lights1)
 KERNEL_STRUCT_END(KernelFilm)
 
 /* Integrator. */
@@ -236,7 +241,8 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_surface_guiding)
 KERNEL_STRUCT_MEMBER(integrator, int, use_volume_guiding)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_direct_light)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
-KERNEL_STRUCT_MEMBER(integrator, int, pad1)
+/* Nested dielectric priority of objects and shaders without one. */
+KERNEL_STRUCT_MEMBER(integrator, int, dielectric_default_priority)
 
 KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
 KERNEL_STRUCT_END(KernelIntegrator)

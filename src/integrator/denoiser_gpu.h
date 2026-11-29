@@ -65,6 +65,9 @@ class DenoiserGPU : public Denoiser {
   virtual bool denoise_filter_guiding_preprocess(DenoiseContext &context);
 
   bool denoise_pass(DenoiseContext &context, PassType pass_type);
+  bool denoise_pass(DenoiseContext &context, const DenoisePass &pass);
+  /* hdCycles: the denoised light group and light passes, from their noisy ones. */
+  bool denoise_on_request_passes(DenoiseContext &context);
 
   /* Returns true if task is fully handled. */
   virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) = 0;
@@ -83,7 +86,23 @@ class DenoiserGPU : public Denoiser {
       use_denoising_albedo = pass_info.use_denoising_albedo;
     }
 
+    /* hdCycles: a light group pass, which has no offset by type, or a light pass. Read the way
+     * the denoised pass is read: with or without the color. */
+    DenoisePass(const BufferPass &noisy_pass, const BufferPass &denoised_pass)
+        : type(noisy_pass.type),
+          is_lightgroup(!noisy_pass.lightgroup.empty()),
+          include_albedo(denoised_pass.include_albedo),
+          noisy_offset(noisy_pass.offset),
+          denoised_offset(denoised_pass.offset)
+    {
+      const PassInfo pass_info = noisy_pass.get_info();
+      num_components = pass_info.num_components;
+      use_denoising_albedo = pass_info.use_denoising_albedo;
+    }
+
     PassType type;
+    bool is_lightgroup = false;
+    bool include_albedo = false;
 
     int noisy_offset;
     int denoised_offset;
@@ -149,6 +168,10 @@ class DenoiserGPU : public Denoiser {
      * the (0.5, 0.5, 0.5). This flag indicates that the real albedo pass has been replaced with
      * the fake values and denoising of passes which do need albedo can no longer happen. */
     bool albedo_replaced_with_fake = false;
+
+    /* The guiding passes have been prefiltered in place (OIDN GPU Accurate prefilter). Mutable
+     * because the denoiser run gets a const context. */
+    mutable bool guides_prefiltered = false;
 
     /* Sub-pixel jitter offset of the current frame. This can be used for upscaling. */
     float2 pixel_jitter;

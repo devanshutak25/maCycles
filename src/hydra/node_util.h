@@ -10,10 +10,42 @@
 
 #include <pxr/base/vt/value.h>
 
+#include <string>
+#include <vector>
+
+CCL_NAMESPACE_BEGIN
+class ShaderGraph;
+class ShaderOutput;
+CCL_NAMESPACE_END
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 void SetNodeValue(CCL_NS::Node *node, const CCL_NS::SocketType &socket, const VtValue &value);
 
 VtValue GetNodeValue(const CCL_NS::Node *node, const CCL_NS::SocketType &socket);
+
+/* Karma's light projection (kma_light_projection) in a light shader: `uv` of the shading point the
+ * light is evaluated for in the light's perspective projection along -Z, with a field of view of
+ * twice `halfAngleDeg` scaled by `uscale` and `vscale` and moved by the offsets; `z` its distance
+ * from the light, `valid` 1 in front of the light and 0 behind, `world` the shading point in world
+ * space. */
+struct LightProjection {
+  CCL_NS::ShaderOutput *uv, *z, *valid, *world;
+};
+LightProjection BuildLightProjectionNodes(CCL_NS::ShaderGraph *graph,
+                                          float halfAngleDeg,
+                                          float uscale,
+                                          float vscale,
+                                          float uoffset,
+                                          float voffset);
+
+/* A Houdini ramp sampled at RAMP_TABLE_SIZE even positions in 0..1: `channels` floats per key in
+ * `values`, the key positions (evenly spaced when their count differs) and the interpolation of
+ * the segment from each key (Houdini's basis names, linear when missing). Returns `channels`
+ * floats per sample, the end values outside the keys. */
+std::vector<float> SampleRamp(std::vector<float> positions,
+                              const std::vector<float> &values,
+                              int channels,
+                              const std::vector<std::string> &bases);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

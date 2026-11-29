@@ -130,6 +130,15 @@ ccl_device_forceinline IntegratorShadowState integrator_shadow_path_init(
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, path_segment) = nullptr;
   }
 #  endif
+  /* No shadow color unless next event estimation sets one (light_sample_shadow_color_init). */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_COLOR) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, shadow_color_throughput) = zero_spectrum();
+  }
+  /* No shadow distance unless next event estimation sets one
+   * (light_sample_shadow_distance_init). */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_DISTANCE) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, shadow_distance) = FLT_MAX;
+  }
   return shadow_state;
 }
 
@@ -270,9 +279,16 @@ integrator_shadow_path_init(ccl_attr_maybe_unused KernelGlobals kg,
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, path_segment) = nullptr;
   }
-#  else
-  (void)kg;
 #  endif
+  /* No shadow color unless next event estimation sets one (light_sample_shadow_color_init). */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_COLOR) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, shadow_color_throughput) = zero_spectrum();
+  }
+  /* No shadow distance unless next event estimation sets one
+   * (light_sample_shadow_distance_init). */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_DISTANCE) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, shadow_distance) = FLT_MAX;
+  }
   return shadow_state;
 }
 

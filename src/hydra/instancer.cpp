@@ -10,6 +10,11 @@
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
 #include <pxr/base/tf/stringUtils.h>
+#include <pxr/base/vt/traits.h>
+#include <pxr/base/vt/typeHeaders.h> /* The element types VtVisitValue visits. */
+#include <pxr/base/vt/visitValue.h>
+#include <pxr/imaging/hd/categoriesSchema.h>
+#include <pxr/imaging/hd/instanceCategoriesSchema.h>
 #include <pxr/imaging/hd/instancedBySchema.h>
 #include <pxr/imaging/hd/instancerTopologySchema.h>
 #include <pxr/imaging/hd/primvarSchema.h>
@@ -29,6 +34,12 @@ HdCyclesInstancer::HdCyclesInstancer(HdSceneDelegate *delegate, const SdfPath &i
 
 HdCyclesInstancer::~HdCyclesInstancer() = default;
 
+const TfToken &HdCyclesInstancer::CategoriesPrimvar()
+{
+  static const TfToken name("__categories");
+  return name;
+}
+
 void HdCyclesInstancer::Sync(HdSceneDelegate *sceneDelegate,
                              HdRenderParam * /*renderParam*/,
                              HdDirtyBits *dirtyBits)
@@ -38,7 +49,9 @@ void HdCyclesInstancer::Sync(HdSceneDelegate *sceneDelegate,
   /* Sampled again for the prototypes, the transform or the instance transforms changed. */
   _samples.clear();
 
-  if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, GetId())) {
+  if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, GetId()) ||
+      (*dirtyBits & HdChangeTracker::DirtyCategories))
+  {
     SyncPrimvars();
   }
 }
@@ -158,15 +171,46 @@ void HdCyclesInstancer::SyncPrimvars()
     if (TfStringStartsWith(name.GetString(), "hydra:")) {
       continue; /* Instance transforms. */
     }
+    const VtValue raw = ReadPrimvar(primvars, name);
+    Primvar pv{name, 0, {}, {}};
+    /* Object settings of native instances, like the light group: UsdImaging moves the constant
+     * primvars of instanceable prims here. Kept with their own type, strings too. */
+    if (TfStringStartsWith(name.GetString(), "cycles:object:")) {
+      VtVisitValue(raw, [&](const auto &array) {
+        if constexpr (VtIsArray<std::decay_t<decltype(array)>>::value) {
+          pv.elements.assign(array.begin(), array.end());
+        }
+      });
+    }
     /* shortcut: one value per instance (an elementSize above 1 reads the wrong values), upgrade
      * when per-instance array primvars are needed. */
-    const VtValue value = PrimvarAsFloats(ReadPrimvar(primvars, name));
-    if (value.IsEmpty()) {
-      continue;
+    const VtValue value = PrimvarAsFloats(raw);
+    if (!value.IsEmpty()) {
+      pv.width = HdGetComponentCount(HdGetValueTupleType(value).type);
+      const float *data = static_cast<const float *>(HdGetValueData(value));
+      pv.values.assign(data, data + value.GetArraySize() * pv.width);
     }
-    const size_t width = HdGetComponentCount(HdGetValueTupleType(value).type);
-    const float *data = static_cast<const float *>(HdGetValueData(value));
-    _primvars.push_back({name, width, {data, data + value.GetArraySize() * width}});
+    if (pv.width > 0 || !pv.elements.empty()) {
+      _primvars.push_back(std::move(pv));
+    }
+  }
+
+  /* Light linking categories: HdsiLightLinkingSceneIndex puts those of the instanced prims on
+   * their instancer, per native instance or for all instances of a point instancer. */
+  _categories = {};
+  if (HdCategoriesSchema categories = HdCategoriesSchema::GetFromParent(prim.dataSource)) {
+    _categories = categories.GetIncludedCategoryNames();
+  }
+  if (HdVectorDataSourceHandle instanceDs =
+          HdInstanceCategoriesSchema::GetFromParent(prim.dataSource).GetCategoriesValues())
+  {
+    Primvar pv{CategoriesPrimvar(), 0, {}, std::vector<VtValue>(instanceDs->GetNumElements())};
+    for (size_t i = 0; i < pv.elements.size(); ++i) {
+      if (HdCategoriesSchema categories{HdContainerDataSource::Cast(instanceDs->GetElement(i))}) {
+        pv.elements[i] = VtValue(categories.GetIncludedCategoryNames());
+      }
+    }
+    _primvars.push_back(std::move(pv));
   }
 
   sceneDelegate->GetRenderIndex().GetChangeTracker().MarkInstancerClean(id);
@@ -182,27 +226,68 @@ static std::vector<HdCyclesInstancer::Primvar> ComposeNested(
 {
   const size_t numOwn = inner.size();
   for (HdCyclesInstancer::Primvar &pv : inner) {
-    std::vector<float> values;
-    values.reserve(numOuter * pv.values.size());
-    for (size_t p = 0; p < numOuter; ++p) {
-      values.insert(values.end(), pv.values.begin(), pv.values.end());
-    }
-    pv.values = std::move(values);
+    const auto repeat = [&](auto &own) {
+      std::remove_reference_t<decltype(own)> values;
+      values.reserve(numOuter * own.size());
+      for (size_t p = 0; p < numOuter; ++p) {
+        values.insert(values.end(), own.begin(), own.end());
+      }
+      own = std::move(values);
+    };
+    repeat(pv.values);
+    repeat(pv.elements);
   }
   for (const HdCyclesInstancer::Primvar &pv : outer) {
-    if (std::any_of(inner.begin(), inner.begin() + numOwn, [&](const auto &own) {
-          return own.name == pv.name;
-        }))
-    {
+    const auto match = std::find_if(inner.begin(), inner.begin() + numOwn, [&](const auto &own) {
+      return own.name == pv.name;
+    });
+    if (match != inner.begin() + numOwn) {
+      /* Instances belong to the light linking categories of all their instancers. */
+      if (pv.name == HdCyclesInstancer::CategoriesPrimvar()) {
+        static const VtArray<TfToken> none;
+        const auto tokens = [](const VtValue &value) -> const VtArray<TfToken> & {
+          return value.IsHolding<VtArray<TfToken>>() ? value.UncheckedGet<VtArray<TfToken>>() :
+                                                       none;
+        };
+        /* Merged once per outer instance and inner list, which all instances of an inner point
+         * instancer share, so they keep sharing one buffer. The keys are buffers of inner
+         * elements not replaced yet, all alive since the loop started. */
+        VtValue merged;
+        size_t mergedOuter = pv.elements.size(); /* None yet. */
+        const TfToken *mergedData = nullptr;
+        size_t mergedSize = 0;
+        for (size_t i = 0; i < match->elements.size() && i / numInner < pv.elements.size(); ++i) {
+          const VtArray<TfToken> &more = tokens(pv.elements[i / numInner]);
+          if (more.empty()) {
+            continue;
+          }
+          const VtArray<TfToken> &own = tokens(match->elements[i]);
+          if (i / numInner != mergedOuter || own.cdata() != mergedData || own.size() != mergedSize)
+          {
+            mergedOuter = i / numInner;
+            mergedData = own.cdata();
+            mergedSize = own.size();
+            VtArray<TfToken> categories = own;
+            for (const TfToken &category : more) {
+              categories.push_back(category);
+            }
+            merged = VtValue(std::move(categories));
+          }
+          match->elements[i] = merged;
+        }
+      }
       continue;
     }
-    inner.push_back({pv.name, pv.width, {}});
+    inner.push_back({pv.name, pv.width, {}, {}});
     HdCyclesInstancer::Primvar &composed = inner.back();
     for (size_t p = 0; p < numOuter; ++p) {
       for (size_t l = 0; l < numInner; ++l) {
         composed.values.insert(composed.values.end(),
                                pv.values.begin() + p * pv.width,
                                pv.values.begin() + (p + 1) * pv.width);
+        if (!pv.elements.empty()) {
+          composed.elements.push_back(pv.elements[p]);
+        }
       }
     }
   }
@@ -262,13 +347,21 @@ std::vector<VtMatrix4dArray> HdCyclesInstancer::ComputeInstanceTransforms(
   if (primvars) {
     for (const Primvar &pv : _primvars) {
       std::vector<float> values(instanceIndices.size() * pv.width, 0.0f);
+      std::vector<VtValue> elements(pv.elements.empty() ? 0 : instanceIndices.size());
       for (size_t i = 0; i < instanceIndices.size(); ++i) {
         const size_t index = instanceIndices[i];
         if ((index + 1) * pv.width <= pv.values.size()) {
           std::copy_n(&pv.values[index * pv.width], pv.width, &values[i * pv.width]);
         }
+        if (index < pv.elements.size()) {
+          elements[i] = pv.elements[index];
+        }
       }
-      localPrimvars.push_back({pv.name, pv.width, std::move(values)});
+      localPrimvars.push_back({pv.name, pv.width, std::move(values), std::move(elements)});
+    }
+    if (!_categories.empty()) {
+      std::vector<VtValue> elements(instanceIndices.size(), VtValue(_categories));
+      localPrimvars.push_back({CategoriesPrimvar(), 0, {}, std::move(elements)});
     }
   }
 

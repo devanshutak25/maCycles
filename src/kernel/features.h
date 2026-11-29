@@ -85,6 +85,18 @@ CCL_NAMESPACE_BEGIN
 /* Gaussian splats. */
 #define KERNEL_FEATURE_GSPLATS (1ULL << 32ULL)
 
+/* Nested dielectrics (shaders with a volume stack priority). */
+#define KERNEL_FEATURE_DIELECTRIC_PRIORITY (1ULL << 33ULL)
+
+/* Lights with a diffuse or glossy multiplier other than 1. */
+#define KERNEL_FEATURE_LIGHT_MULTIPLIERS (1ULL << 34ULL)
+
+/* Lights with a shadow color other than black. */
+#define KERNEL_FEATURE_SHADOW_COLOR (1ULL << 35ULL)
+
+/* Lights with a shadow distance, only blockers within it cast shadows. */
+#define KERNEL_FEATURE_SHADOW_DISTANCE (1ULL << 36ULL)
+
 /* Shader node feature mask, to specialize shader evaluation for kernels. */
 
 #define KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT \

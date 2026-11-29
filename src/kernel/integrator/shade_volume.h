@@ -429,7 +429,10 @@ ccl_device bool volume_octree_setup_single(KernelGlobals kg,
   /* Convert to object space. */
   float3 local_P = ray->P, local_D = ray->D;
   if (!(kernel_data_fetch(object_flag, entry.object) & SD_OBJECT_TRANSFORM_APPLIED)) {
-    const Transform itfm = object_fetch_transform(kg, entry.object, OBJECT_INVERSE_TRANSFORM);
+    /* At the ray time, like the shader evaluates the density: with transform motion blur the
+     * octree of the object is elsewhere in world space at other times. */
+    Transform itfm;
+    object_fetch_transform_motion_test(kg, entry.object, ray->time, &itfm);
     local_P = transform_point(&itfm, ray->P);
     local_D = transform_direction(&itfm, ray->D);
   }
@@ -1015,7 +1018,7 @@ ccl_device_inline bool volume_integrate_advance(KernelGlobals kg,
 /* -------------------------------------------------------------------- */
 /** \name Volume Scattering Probability Guiding
  *
- * Following https://kehanxuuu.github.io/vspg-website/ by Kehan Xu et. al.
+ * Following https://kehanxuuu.github.io/vspg-website/ by Kehan Xu et al.
  *
  * Instead of stopping at the first real scatter event, we step through the entire ray to gather
  * candidate scatter positions, and guide the probability of scattering inside a volume or
@@ -1426,7 +1429,7 @@ ccl_device_inline void volume_sample_indirect_scatter(
  * Integrate volume based on weighted delta tracking, from
  * [Spectral and Decomposition Tracking for Rendering Heterogeneous Volumes]
  * (https://disneyanimation.com/publications/spectral-and-decomposition-tracking-for-rendering-heterogeneous-volumes)
- * by Peter Kutz et. al.
+ * by Peter Kutz et al.
  *
  * The recursive Monte Carlo estimation of the Radiative Transfer Equation is
  * <L> = T(x -> y) / p(x -> y) * (L_e + sigma_s * L_s + sigma_n * L),
@@ -1998,6 +2001,10 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
 
   volume_direct_scatter_mis(ray, vstate, equiangular_coeffs, result);
 
+  if (sd->runtime_flag & SR_CACHE_MISS) {
+    return;
+  }
+
   /* Write accumulated emission. */
   if (!is_zero(vstate.emission)) {
     if (light_link_object_match(kg, light_link_receiver_forward(kg, state), sd->object)) {
@@ -2422,6 +2429,10 @@ ccl_device_forceinline void volume_integrate_ray_marching(
     }
   }
 
+  if (sd->runtime_flag & SR_CACHE_MISS) {
+    return;
+  }
+
   /* Write accumulated emission. */
   if (!is_zero(accum_emission)) {
     if (light_link_object_match(kg, light_link_receiver_forward(kg, state), sd->object)) {
@@ -2458,7 +2469,8 @@ ccl_device_forceinline void integrate_volume_direct_light(
 {
   PROFILING_INIT(kg, PROFILING_SHADE_VOLUME_DIRECT_LIGHT);
 
-  if (!kernel_data.integrator.use_direct_light || ls.emitter_id == EMITTER_NONE) {
+  if (!kernel_data.integrator.use_direct_light || ls.emitter_id == EMITTER_NONE ||
+      is_zero(throughput)) {
     return;
   }
 
@@ -2589,6 +2601,8 @@ ccl_device_forceinline void integrate_volume_direct_light(
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, volume_bounds_bounce) = INTEGRATOR_STATE(
       state, path, volume_bounds_bounce);
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, throughput) = throughput_phase;
+  light_sample_shadow_color_init(kg, shadow_state, ls.object, mis_weight);
+  light_sample_shadow_distance_init(kg, shadow_state, &ls, mis_weight);
 
   /* Write Light-group, +1 as light-group is int but we need to encode into a uint8_t. */
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, lightgroup) = ls.group + 1;
@@ -2700,6 +2714,12 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
     }
   }
 
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_MULTIPLIERS) {
+    /* Volume scattering is not scaled by the light multipliers, as in NEE. */
+    INTEGRATOR_STATE_WRITE(state, path, light_mult_diffuse_weight) = zero_spectrum();
+    INTEGRATOR_STATE_WRITE(state, path, light_mult_glossy_weight) = zero_spectrum();
+  }
+
   /* Update path state */
   INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = phase_pdf;
   const float3 previous_P = ray->P + ray->D * ray->tmin;
@@ -2769,7 +2789,7 @@ volume_integrate_event(KernelGlobals kg,
       else {
         /* If the direct scattering event is not at the same distance as the indirect one, the
          * direct light event will contribute to the out-scattered contribution of the current path
-         * segment and not to the incomming radiance from the segment direction. We therefore need
+         * segment and not to the incoming radiance from the segment direction. We therefore need
          * to adjust the unlit_throughput to include the scattering at the previous path vertex.
          */
         float3 scatterEval = one_float3();

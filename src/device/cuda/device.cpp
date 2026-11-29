@@ -14,6 +14,7 @@
 #  include "integrator/denoiser_oidn_gpu.h"  // IWYU pragma: keep
 
 #  include "util/string.h"
+#  include "util/time.h"
 #  ifdef _WIN32
 #    include "util/windows.h"
 #  endif
@@ -191,6 +192,8 @@ void device_cuda_info(vector<DeviceInfo> &devices)
                             (unsigned int)pci_location[1],
                             (unsigned int)pci_location[2]);
 
+    /* hdCycles: how long the denoiser probes take (device enumeration is on the UI thread). */
+    double probe_start = time_dt();
 #  if defined(WITH_OPENIMAGEDENOISE)
 #    if OIDN_VERSION >= 20300
     if (oidnIsCUDADeviceSupported(num)) {
@@ -199,12 +202,23 @@ void device_cuda_info(vector<DeviceInfo> &devices)
 #    endif
       info.denoisers |= DENOISER_OPENIMAGEDENOISE;
     }
+    LOG_DEBUG << "hdCycles: OpenImageDenoise CUDA probe of \"" << name << "\" took "
+              << time_dt() - probe_start << " s";
+    probe_start = time_dt();
 #  endif
 #  if defined(WITH_DLSS)
-    if (DLSSDenoiser::is_device_supported(info)) {
+    /* hdCycles: a candidate only, from the compute capability (DLSS Ray Reconstruction needs an
+     * RTX GPU, Turing 7.5 and newer): the NGX feature query takes long and enumeration runs on
+     * the UI thread when the renderer is selected. DLSSDenoiser::is_device_supported() does the
+     * real (cached) check when DLSS is used; without support the denoiser falls back. */
+    int cc_major = 0, cc_minor = 0;
+    cuDeviceGetAttribute(&cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, num);
+    cuDeviceGetAttribute(&cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, num);
+    if (cc_major * 10 + cc_minor >= 75) {
       info.denoisers |= DENOISER_DLSS;
     }
 #  endif
+    (void)probe_start;
 
     /* If device has a kernel timeout and no compute preemption, we assume
      * it is connected to a display and will freeze the display while doing

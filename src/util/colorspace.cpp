@@ -27,6 +27,7 @@ ustring u_colorspace_data("data");
 ustring u_colorspace_scene_linear("scene_linear");
 ustring u_colorspace_scene_linear_srgb("scene_linear_srgb");
 ustring u_colorspace_srgb("__builtin_srgb");
+ustring u_colorspace_srgb_float("__builtin_srgb_float");
 
 /* Cached data. */
 static thread_mutex cache_xyz_to_scene_linear_mutex;
@@ -177,13 +178,29 @@ ColorSpaceProcessor *ColorSpaceManager::get_processor(ustring colorspace)
 #endif
 }
 
+bool ColorSpaceManager::colorspace_exists(const char *colorspace)
+{
+#ifdef WITH_OCIO
+  try {
+    const OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig();
+    return config && config->getColorSpace(colorspace);
+  }
+  catch (const OCIO::Exception &exception) {
+    LOG_WARNING << "OCIO config error: " << exception.what();
+  }
+#endif
+  (void)colorspace;
+  return false;
+}
+
 bool ColorSpaceManager::colorspace_is_data(ustring colorspace)
 {
   if (colorspace == u_colorspace_data) {
     return true;
   }
   if (colorspace == u_colorspace_auto || colorspace == u_colorspace_scene_linear ||
-      colorspace == u_colorspace_scene_linear_srgb || colorspace == u_colorspace_srgb)
+      colorspace == u_colorspace_scene_linear_srgb || colorspace == u_colorspace_srgb ||
+      colorspace == u_colorspace_srgb_float)
   {
     return false;
   }
@@ -300,6 +317,10 @@ ustring ColorSpaceManager::detect_known_colorspace(ustring colorspace,
                                                    const char * /*file_format*/,
                                                    bool is_float)
 {
+  if (colorspace == u_colorspace_srgb_float) {
+    colorspace = is_float ? u_colorspace_srgb : u_colorspace_auto;
+  }
+
 #ifdef WITH_OCIO
   OCIO::ConstConfigRcPtr config = nullptr;
   try {
@@ -688,11 +709,15 @@ void ColorSpaceManager::to_scene_linear(ustring colorspace,
                                         bool ignore_alpha)
 {
 #ifdef WITH_OCIO
-  const OCIO::Processor *processor = (const OCIO::Processor *)get_processor(colorspace);
+  /* Scene linear sRGB is only the sRGB transfer function, on the scene linear primaries. */
+  const bool is_scene_linear_srgb = (colorspace == u_colorspace_scene_linear_srgb);
+  const OCIO::Processor *processor = is_scene_linear_srgb ?
+                                         nullptr :
+                                         (const OCIO::Processor *)get_processor(colorspace);
 
   /* The processor for sRGB is only a matrix on the primaries, so the sRGB transfer
    * function has to be undone before it. */
-  const bool expand_from_srgb = (colorspace == u_colorspace_srgb);
+  const bool expand_from_srgb = (colorspace == u_colorspace_srgb) || is_scene_linear_srgb;
 
   if (expand_from_srgb) {
     if (compress_as_srgb) {

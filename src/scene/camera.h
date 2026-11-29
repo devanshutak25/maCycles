@@ -60,6 +60,10 @@ class Camera : public Node {
   /* motion blur */
   NODE_SOCKET_API(float, shuttertime)
   NODE_SOCKET_API(MotionPosition, motion_position)
+  /* Where the frame time of the geometry lies in the shutter, as a fraction of the shutter: 0 at
+   * the start, 0.5 at the center, outside 0..1 for shutters not over the frame. FLT_MAX (default)
+   * uses the motion position. Volume velocity blur moves the density from that time. */
+  NODE_SOCKET_API(float, motion_time_offset)
   NODE_SOCKET_API_ARRAY(array<float>, shutter_curve)
   size_t shutter_table_offset;
 
@@ -74,6 +78,11 @@ class Camera : public Node {
   /* depth of field */
   NODE_SOCKET_API(float, focaldistance)
   NODE_SOCKET_API(float, aperturesize)
+  /* Complete chronological samples: aperture, focus, rotation, ratio. */
+  NODE_SOCKET_API_ARRAY(array<float>, dof_motion)
+  /* Complete chronological samples of KernelCameraIntrinsic (24 floats each), evenly spaced
+   * over the shutter (motion blur) or the previous to the next frame (motion pass). */
+  NODE_SOCKET_API_ARRAY(array<float>, intrinsic_motion)
   NODE_SOCKET_API(uint, blades)
   NODE_SOCKET_API(float, bladesrotation)
 
@@ -203,6 +212,8 @@ class Camera : public Node {
   /* Kernel camera data, copied here for dicing. */
   KernelCamera kernel_camera;
   array<DecomposedTransform> kernel_camera_motion;
+  array<float4> kernel_camera_dof_motion;
+  array<KernelCameraIntrinsic> kernel_camera_intrinsic_motion;
 
   /* Custom camera script. */
   std::string script_name;

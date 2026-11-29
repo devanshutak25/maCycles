@@ -31,7 +31,7 @@ set(LIB
 )
 cycles_external_libraries_append(LIB)
 
-add_executable(maya_shaders_node_dump ../houdini/src/shaders.cpp)
+add_executable(maya_shaders_node_dump ../houdini/src/shaders.cpp ../dome_texture.cpp ../parallax_occlusion.cpp)
 target_include_directories(maya_shaders_node_dump PRIVATE ../..)
 target_link_libraries(maya_shaders_node_dump PRIVATE ${LIB})
 target_compile_definitions(maya_shaders_node_dump PRIVATE $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX=1>)

@@ -24,6 +24,7 @@ import sys
 import hou
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import node_help  # noqa: E402
 import rendersettings2ds  # noqa: E402
 
 NODE_TYPE = "cyclesrendersettings"
@@ -92,27 +93,35 @@ def ensure_cycles_parms(node, ds_dir):
 # Render passes, laid out like Blender's view layer passes: (folder, [(row, [(parm, label,
 # [render var (name, source, source type, data type)])])]). Data and light passes have Blender's
 # names. Light path expressions have the names of Karma's AOVs and include the albedo, like
-# Karma's; Blender's light passes are divided by the color pass.
+# Karma's; Blender's light passes are divided by the color pass. Passes that hold data, not
+# colors, have float types: husk converts color types from the OCIO scene_linear role to the
+# output color space when saving (wrong for positions, IDs, ... unless scene_linear is the
+# output space).
 AOV_FOLDERS = [
     ("Data", [
         ("Include", [
             ("aov_depth", "Z", [("Depth", "depth", "raw", "float")]),
             ("aov_mist", "Mist", [("Mist", "mist", "raw", "float")]),
-            ("aov_position", "Position", [("Position", "position", "raw", "color3f")]),
-            ("aov_normal", "Normal", [("Normal", "normal", "raw", "color3f")]),
-            ("aov_vector", "Vector", [("Vector", "motion", "raw", "color4f")]),
-            ("aov_uv", "UV", [("UV", "uv", "raw", "color3f")]),
+            ("aov_position", "Position", [("Position", "position", "raw", "float3")]),
+            ("aov_normal", "Normal", [("Normal", "normal", "raw", "float3")]),
+            ("aov_vector", "Vector", [("Vector", "motion", "raw", "float4")]),
+            ("aov_uv", "UV", [("UV", "uv", "raw", "float3")]),
             ("aov_denoising", "Denoising Data", [
-                ("Denoising Normal", "denoising_normal", "raw", "color3f"),
+                ("Denoising Normal", "denoising_normal", "raw", "float3"),
                 ("Denoising Albedo", "denoising_albedo", "raw", "color3f"),
                 ("Denoising Depth", "denoising_depth", "raw", "float")]),
         ]),
         ("Indexes", [
             ("aov_object_index", "Object Index", [("IndexOB", "object_id", "raw", "float")]),
+            ("aov_material_index", "Material Index",
+             [("IndexMA", "material_id", "raw", "float")]),
         ]),
         ("Debug", [
             ("aov_sample_count", "Sample Count",
              [("Debug Sample Count", "sample_count", "raw", "float")]),
+            # CPU only, like Blender's (milliseconds per pixel)
+            ("aov_render_time", "Render Time",
+             [("Debug Render Time", "render_time", "raw", "float")]),
         ]),
     ]),
     ("Light", [
@@ -140,6 +149,13 @@ AOV_FOLDERS = [
             ("aov_volume_direct", "Direct", [("VolumeDir", "volume_direct", "raw", "color3f")]),
             ("aov_volume_indirect", "Indirect",
              [("VolumeInd", "volume_indirect", "raw", "color3f")]),
+            # Blender's debug passes of volume path guiding and null scattering
+            ("aov_volume_scatter", "Scatter",
+             [("VolumeScatter", "volume_scatter", "raw", "float")]),
+            ("aov_volume_transmit", "Transmit",
+             [("VolumeTransmit", "volume_transmit", "raw", "float")]),
+            ("aov_volume_majorant", "Majorant",
+             [("VolumeMajorant", "volume_majorant", "raw", "float")]),
         ]),
         ("Other", [
             ("aov_emission", "Emission", [("Emit", "emission", "raw", "color3f")]),
@@ -164,10 +180,14 @@ AOV_FOLDERS = [
              [("directglossyreflection", "C<RG>L", "lpe", "color3f")]),
             ("aov_lpe_indirectglossyreflection", "Indirect",
              [("indirectglossyreflection", "C<RG>.+L", "lpe", "color3f")]),
+            ("aov_lpe_albedoglossyreflection", "Albedo",
+             [("albedoglossyreflection", "C<RG>A", "lpe", "color3f")]),
         ]),
         ("Glossy Transmission", [
             ("aov_lpe_glossytransmission", "Combined",
              [("glossytransmission", "C<TG>.*L", "lpe", "color3f")]),
+            ("aov_lpe_albedoglossytransmission", "Albedo",
+             [("albedoglossytransmission", "C<TG>A", "lpe", "color3f")]),
         ]),
         ("Volume", [
             ("aov_lpe_combinedvolume", "Combined", [("combinedvolume", "CV.*L", "lpe", "color3f")]),
@@ -183,6 +203,55 @@ AOV_FOLDERS = [
     ]),
 ]
 
+# Blender's bake types (Combined is the beauty): (menu token, label, render var (name, source,
+# source type, data type)) of the data types, and (token, label, (name, Cycles pass, LPE prefix))
+# of the light types, whose pass depends on the Direct, Indirect and Color toggles.
+BAKE_DATA_TYPES = [
+    ("ao", "Ambient Occlusion", ("BakeAO", "ao", "raw", "color3f")),
+    ("shadow", "Shadow", ("BakeShadow", "shadow_catcher", "raw", "color3f")),
+    ("position", "Position", ("BakePosition", "position", "raw", "float3")),
+    ("normal", "Normal", ("BakeNormal", "normal", "raw", "float3")),
+    ("uv", "UV", ("BakeUV", "uv", "raw", "float3")),
+    ("roughness", "Roughness", ("BakeRoughness", "roughness", "raw", "float")),
+    ("emit", "Emit", ("BakeEmit", "emission", "raw", "color3f")),
+    ("environment", "Environment", ("BakeEnvironment", "background", "raw", "color3f")),
+]
+BAKE_LIGHT_TYPES = [
+    ("diffuse", "Diffuse", ("BakeDiffuse", "diffuse", "C<RD>")),
+    ("glossy", "Glossy", ("BakeGlossy", "glossy", "C<RG>")),
+    ("transmission", "Transmission", ("BakeTransmission", "transmission", "C<TG>")),
+]
+
+
+def bake_tables():
+    """(data types, light types) by token, for the AOV script."""
+    return ({token: var for token, _, var in BAKE_DATA_TYPES},
+            {token: var for token, _, var in BAKE_LIGHT_TYPES})
+
+
+def bake_parameters(bake_folder):
+    """Add Blender's Bake Type menu and its influence toggles at the top of the Bake folder."""
+    types = [("none", "None")] + [(t, label) for t, label, _ in BAKE_DATA_TYPES +
+                                  BAKE_LIGHT_TYPES]
+    menu = hou.MenuParmTemplate(
+        "bake_type", "Bake Type", [t for t, _ in types], [label for _, label in types],
+        help="Blender's Bake Type: adds its render var (Bake<Type>) to the baked render vars. "
+             "The beauty is Blender's Combined. Needs a Bake Object.")
+    light = " ".join("bake_type != " + t for t, _, _ in BAKE_LIGHT_TYPES)
+    toggles = []
+    for i, (name, label, help) in enumerate((
+            ("direct", "Direct", "Add direct lighting contribution."),
+            ("indirect", "Indirect", "Add indirect lighting contribution."),
+            ("color", "Color", "Multiply by the color (albedo): the light passes with the "
+                               "albedo, or the color pass alone."))):
+        toggle = hou.ToggleParmTemplate("bake_use_pass_" + name, label, default_value=True,
+                                        help=help)
+        toggle.setConditional(hou.parmCondType.HideWhen, "{ %s }" % light)
+        toggle.setJoinWithNext(i < 2)
+        toggles.append(toggle)
+    bake_folder.setParmTemplates([menu] + toggles + list(bake_folder.parmTemplates()))
+
+
 # Light path expressions using the same Cycles pass as a Blender light pass: only one of them can
 # be rendered, with or without the albedo.
 AOV_SHARED_PASS = {
@@ -195,10 +264,11 @@ AOV_SHARED_PASS = {
 # Python Script LOP inside the node: authors a render var for every enabled pass and shader AOV
 # and adds it to the render product.
 AOV_SCRIPT = """import hou
-from pxr import Sdf, Tf, UsdRender
+from pxr import Sdf, Tf, Usd, UsdGeom, UsdLux, UsdRender
 
 PASSES = %r
 CRYPTOMATTE = %r
+BAKE_DATA, BAKE_LIGHT = %r
 
 top = hou.pwd().parent()
 stage = hou.pwd().editableStage()
@@ -218,6 +288,7 @@ def add_var(name, source, source_type, data_type):
     prim.CreateAttribute("driver:parameters:aov:husk:format", Sdf.ValueTypeNames.String).Set(
         data_type)
     ordered_vars.AddTarget(var.GetPath())
+    return prim
 
 
 for parm, render_vars in PASSES:
@@ -229,7 +300,7 @@ levels = top.evalParm("aov_cryptomatte_levels")
 for parm, layer in CRYPTOMATTE:
     if top.evalParm(parm):
         for i in range((levels + 1) // 2):
-            add_var("%%s%%02d" %% (layer, i), "%%s%%02d" %% (layer, i), "raw", "color4f")
+            add_var("%%s%%02d" %% (layer, i), "%%s%%02d" %% (layer, i), "raw", "float4")
 
 for i in range(1, top.evalParm("shader_aovs") + 1):
     name = top.evalParm("shader_aov_name%%d" %% i)
@@ -245,10 +316,72 @@ for i in range(1, top.evalParm("primvar_aovs") + 1):
         add_var(name, name, "primvar", "color3f" if color else "float")
 
 # Light groups, with Blender's pass names
-for i in range(1, top.evalParm("lightgroups") + 1):
-    name = top.evalParm("lightgroup_name%%d" %% i)
-    if name:
-        add_var("Combined_" + name, "lightgroup:" + name, "raw", "color3f")
+groups = [top.evalParm("lightgroup_name%%d" %% i)
+          for i in range(1, top.evalParm("lightgroups") + 1)]
+warnings = []
+if top.evalParm("lightgroups_auto"):
+    # A group per light without one, named after the light, dome lights in "Environment", and
+    # the objects without a group in "Rest": a constant primvar on the root prims, inherited by
+    # every object below that has none of its own.
+    group_attr = "inputs:cycles:light:lightgroup"
+    named = {}
+    # Also the lights inside instanceable prims, which can only be read.
+    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
+        if not (prim.IsA(UsdLux.BoundableLightBase) or prim.IsA(UsdLux.NonboundableLightBase)):
+            continue
+        attr = prim.GetAttribute(group_attr)
+        name = attr.Get() if attr else None
+        if not name:
+            if prim.IsInstanceProxy():
+                warnings.append("Light %%s is inside an instanceable prim: no light group"
+                                %% prim.GetPath())
+                continue
+            dome = prim.GetTypeName() in ("DomeLight", "DomeLight_1")
+            name = "Environment" if dome else prim.GetName()
+            if not dome and named.setdefault(name, prim.GetPath()) != prim.GetPath():
+                warnings.append("Lights %%s and %%s share light group %%s"
+                                %% (named[name], prim.GetPath(), name))
+            prim.CreateAttribute(group_attr, Sdf.ValueTypeNames.String).Set(name)
+        groups.append(name)
+    for root in stage.GetPseudoRoot().GetChildren():
+        primvars = UsdGeom.PrimvarsAPI(root)
+        if not primvars.GetPrimvar("cycles:object:lightgroup").HasAuthoredValue():
+            primvars.CreatePrimvar("cycles:object:lightgroup", Sdf.ValueTypeNames.String,
+                                   UsdGeom.Tokens.constant).Set("Rest")
+    groups.append("Rest")
+added = set()
+denoise_groups = top.evalParm("lightgroups_denoise")
+for name in groups:
+    if name and name not in added:
+        added.add(name)
+        prim = add_var("Combined_" + name, "lightgroup:" + name, "raw", "color3f")
+        if denoise_groups:
+            # Denoised like the beauty when Denoise is on (per render var setting)
+            prim.CreateAttribute("driver:parameters:aov:cycles:denoise",
+                                 Sdf.ValueTypeNames.Bool).Set(True)
+
+# Blender's Bake Type: one more render var, the light ones by their Direct, Indirect and Color
+# influence (Blender's session.cpp bake passes; with Color, the light passes include the albedo)
+bake_type = top.parm("bake_type").evalAsString()
+if bake_type != "none" and not top.evalParm(hou.text.encodeParm("cycles:bake_object")):
+    warnings.append("Bake type " + bake_type + " needs a Bake Object")
+if bake_type in BAKE_DATA:
+    # Shadow: the delegate makes the Bake Object a shadow catcher, like Blender
+    add_var(*BAKE_DATA[bake_type])
+elif bake_type in BAKE_LIGHT:
+    name, lobe, lpe = BAKE_LIGHT[bake_type]
+    direct, indirect, color = (top.evalParm("bake_use_pass_" + p)
+                               for p in ("direct", "indirect", "color"))
+    part = "" if direct and indirect else "_direct" if direct else "_indirect"
+    if (direct or indirect) and color:
+        add_var(name, lpe + {"": ".*L", "_direct": "L", "_indirect": ".+L"}[part], "lpe",
+                "color3f")
+    elif direct or indirect:
+        add_var(name, lobe + part, "raw", "color3f")
+    elif color:
+        add_var(name, lobe + "_color", "raw", "color3f")
+    else:
+        warnings.append("Bake type " + bake_type + " needs Direct, Indirect or Color")
 
 # Image filter lists (slap comps) husk applies to the rendered AOVs
 filters = top.evalParm("imagefilters").split()
@@ -256,6 +389,12 @@ if filters:
     settings = stage.OverridePrim(top.evalParm("primpath"))
     settings.CreateRelationship("husk:orderedImageFilters").SetTargets(
         [Sdf.Path(path) for path in filters])
+
+if warnings:
+    try:
+        hou.pwd().addWarning("\\n".join(warnings))
+    except Exception:
+        print("Cycles Render Settings: " + "; ".join(warnings))
 """
 
 
@@ -384,6 +523,17 @@ def aov_parameters(passes_folder):
 
     lightgroup = hou.FolderParmTemplate("folder_aov_lightgroup", "Light Groups",
                                         folder_type=hou.folderType.Collapsible)
+    lightgroup.addParmTemplate(hou.ToggleParmTemplate(
+        "lightgroups_auto", "Light Group per Light", default_value=False,
+        help="Put every light without a Light Group in its own group, named after the light "
+             "prim, dome lights in Environment, and every object without a Light Group in Rest "
+             "(emissive objects), and render a Combined_<name> render var for each. Lights "
+             "must be above this node."))
+    lightgroup.addParmTemplate(hou.ToggleParmTemplate(
+        "lightgroups_denoise", "Denoise Light Groups", default_value=False,
+        help="Denoise the light group render vars too when Denoise is on (OpenImageDenoise or "
+             "OptiX, with the beauty's albedo and normal). Their sum stays close to the "
+             "denoised beauty. Not with DLSS or the denoiser upscale."))
     groups = hou.FolderParmTemplate("lightgroups", "Light Groups",
                                     folder_type=hou.folderType.MultiparmBlock)
     groups.setHelp("A Combined_<name> render var per light group: the light of the lights, "
@@ -418,7 +568,7 @@ def build_contents(subnet, sockets, ds_dir):
 
     aovs = subnet.createNode("pythonscript", "aovs")
     aovs.setInput(0, var)
-    aovs.parm("python").set(AOV_SCRIPT % (aov_passes(), CRYPTOMATTE))
+    aovs.parm("python").set(AOV_SCRIPT % (aov_passes(), CRYPTOMATTE, bake_tables()))
 
     settings = subnet.createNode("rendersettings", "settings")
     settings.setInput(0, aovs)
@@ -524,8 +674,8 @@ def top_parameters(sockets, reference):
         "blender_defaults", "Blender Defaults",
         script_callback="node = kwargs['node']; [node.parm(n).set(v) for n, v in %r]" % values,
         script_callback_language=hou.scriptLanguage.Python,
-        help="Set Blender's defaults for final renders: 4096 samples, denoising, Blue-Noise "
-             "sampling pattern, Light Threshold 0.01, bounces 12 total, 4 diffuse, 4 glossy, 12 "
+        help="Set Blender's defaults for final renders: 4096 samples, denoising, Light "
+             "Threshold 0.01, bounces 12 total, 4 diffuse, 4 glossy, 12 "
              "transmission, 0 volume and 8 transparent, Filter Glossy 1, Blackman-Harris pixel "
              "filter of width 1.5, transparent glass Roughness Threshold 0.1 and 3D Curves. "
              "Denoising stays on the GPU (Blender denoises final renders on the CPU). Revert to "
@@ -539,6 +689,9 @@ def top_parameters(sockets, reference):
         if entry.name() == "cycles_passes_1":
             entry = entry.clone()
             aov_parameters(entry)
+        elif entry.name() == "cycles_bake_1":
+            entry = entry.clone()
+            bake_parameters(entry)
         group.append(entry)
     return group
 
@@ -582,6 +735,15 @@ def main():
     definition.setExtraFileOption("SyncNodeVersion/IsPython", True)
     definition.setExtraFileOption("SyncNodeVersion/IsScript", True)
     definition.setExtraFileOption("UnlockOnCreate", False)
+    node_help.add_help(definition, lambda: node_help.hda_wiki(
+        definition, LABEL, "lop", "Render settings, product and render vars for Cycles in one node.",
+        ["Like the Karma Render Settings LOP, this node creates the render settings, render product "
+         "and render var primitives for rendering with Cycles: output picture, camera and "
+         "resolution at the top, and the Cycles render settings below, laid out like Blender's "
+         "Cycles render properties. Unlike the Cycles tab of the Render Settings LOP, every "
+         "setting is authored, so the node fully defines the render.", "",
+         "See _Render settings_ and _AOVs and render passes_ in the %s (`render-settings.md`, "
+         "`aovs.md`)." % node_help.MANUAL]), log)
     definition.save(hda_path)
 
     # Check that the node creates the render prims with the expected settings.
@@ -624,6 +786,45 @@ def main():
                     "renderproduct_combineddiffuse", "renderproduct_AOV",
                     "renderproduct_Cd", "renderproduct_Combined_key"]:
         raise RuntimeError("Unexpected split render products %r" % products)
+    test.parm("splitrendervars").set(False)
+    lights = stage.createNode("pythonscript")
+    lights.parm("python").set("\n".join([
+        "import hou",
+        "from pxr import UsdGeom, UsdLux",
+        "stage = hou.pwd().editableStage()",
+        "UsdLux.SphereLight.Define(stage, '/lights/key')",
+        "UsdLux.DomeLight.Define(stage, '/lights/dome')",
+        "UsdGeom.Xform.Define(stage, '/geo')"]))
+    test.setInput(0, lights)
+    test.parm("lightgroups_auto").set(True)
+    stage_prims = test.stage()
+    product = stage_prims.GetPrimAtPath("/Render/%s/Products/renderproduct" % test.name())
+    targets = [str(t).rsplit("/", 1)[1]
+               for t in product.GetRelationship("orderedVars").GetTargets()]
+    dome = stage_prims.GetPrimAtPath("/lights/dome").GetAttribute(
+        "inputs:cycles:light:lightgroup").Get()
+    rest = stage_prims.GetPrimAtPath("/geo").GetAttribute("primvars:cycles:object:lightgroup")
+    if targets[5:] != ["Combined_key", "Combined_Environment", "Combined_Rest"] or \
+            dome != "Environment" or rest.Get() != "Rest":
+        raise RuntimeError("Unexpected automatic light groups %r, %r" % (targets, dome))
+    # Bake Type: Glossy without Color is the raw pass
+    test.parm("lightgroups_auto").set(False)
+    bake_object = test.parm(hou.text.encodeParm("cycles:bake_object"))
+    bake_object.set("/geo")
+    test.parm("bake_type").set("glossy")
+    test.parm("bake_use_pass_color").set(False)
+    glossy = test.stage().GetPrimAtPath("/Render/%s/Vars/BakeGlossy" % test.name())
+    source = glossy.GetAttribute("sourceName").Get() if glossy else None
+    if source != "glossy":
+        raise RuntimeError("Unexpected bake type render var source %r" % source)
+    # Bake Type: Shadow bakes the Shadow Catcher pass
+    test.parm("bake_type").set("shadow")
+    shadow = test.stage().GetPrimAtPath("/Render/%s/Vars/BakeShadow" % test.name())
+    if not shadow or shadow.GetAttribute("sourceName").Get() != "shadow_catcher":
+        raise RuntimeError("Unexpected Shadow bake type render var %r" % shadow)
+    for parm in (bake_object, test.parm("bake_type"), test.parm("bake_use_pass_color")):
+        parm.revertToDefaults()
+    test.setInput(0, None)
     test.parm("blender_defaults").pressButton()
     settings_prim = test.stage().GetPrimAtPath("/Render/%s" % test.name())
     for name, value in rendersettings2ds.BLENDER_DEFAULTS.items():

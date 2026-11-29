@@ -6,9 +6,14 @@
 #include "hydra/render_buffer.h"
 #include "hydra/session.h"
 #include "util/half.h"
+#include "util/time.h"
 
 #include <pxr/base/gf/vec3i.h>
+#include <pxr/base/tf/getenv.h>
 #include <pxr/base/gf/vec4f.h>
+
+#include <cmath>
+#include <cstdio>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -49,12 +54,11 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
     format = HdFormatFloat32;
   }
 
+  const auto lock = LockData();
   if (unsigned(dimensions[0]) == _width && unsigned(dimensions[1]) == _height && format == _format)
   {
     return true;
   }
-
-  const std::lock_guard<std::recursive_mutex> lock(_dataMutex);
 
   if (IsMapped()) {
     TF_RUNTIME_ERROR("HdCyclesRenderBuffer::Allocate called while buffer is mapped.");
@@ -72,7 +76,7 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
 
 void HdCyclesRenderBuffer::_Deallocate()
 {
-  const std::lock_guard<std::recursive_mutex> lock(_dataMutex);
+  const auto lock = LockData();
   _width = 0u;
   _height = 0u;
   _format = HdFormatInvalid;
@@ -86,7 +90,21 @@ void HdCyclesRenderBuffer::_Deallocate()
 
 void *HdCyclesRenderBuffer::Map()
 {
-  _dataMutex.lock();
+  /* Resizing frees the data the session thread may be writing (the viewport maps the depth AOV
+   * on every redraw, right after a resize allocated it again). */
+  /* HD_CYCLES_TIMING_LOCK: waits for the output driver's write longer than 1 ms. */
+  static const bool timeLock = TfGetenvBool("HD_CYCLES_TIMING_LOCK", false);
+  const double start = timeLock ? time_dt() : 0.0;
+  const auto lock = LockData();
+  if (timeLock) {
+    const double waitedMs = (time_dt() - start) * 1000.0;
+    if (waitedMs > 1.0) {
+      printf("hdCycles timing: render buffer %s Map waited %.3f ms (thread %lu)\n",
+             GetId().GetText(),
+             waitedMs,
+             NativeThreadId());
+    }
+  }
   // With a resource set (display driver texture) the data holds the final image only
   if (_data.size() != _dataSize) {
     _data.resize(_dataSize);
@@ -100,7 +118,6 @@ void *HdCyclesRenderBuffer::Map()
 void HdCyclesRenderBuffer::Unmap()
 {
   --_mapped;
-  _dataMutex.unlock();
 }
 
 bool HdCyclesRenderBuffer::IsMapped() const
@@ -137,6 +154,7 @@ VtValue HdCyclesRenderBuffer::GetResource(bool multiSampled) const
 void HdCyclesRenderBuffer::SetResource(const VtValue &resource)
 {
   _resource = resource;
+  _hasResource = !resource.IsEmpty();
 }
 
 namespace {
@@ -148,9 +166,11 @@ struct SimpleConversion {
   }
 };
 struct IdConversion {
+  /* Rounded: the ID AOVs are averaged over the samples, which can leave them just below the
+   * ID (large polygon indices, adaptive sampling). */
   static int32_t convert(const float value)
   {
-    return static_cast<int32_t>(value) - 1;
+    return static_cast<int32_t>(std::lround(value)) - 1;
   }
 };
 struct UInt8Conversion {

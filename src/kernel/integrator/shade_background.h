@@ -228,7 +228,8 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
       return SHADER_EVAL_CACHE_MISS;
     }
 
-    const float3 eval = shader_eval * light_eval.eval_fac;
+    const Spectrum eval = shader_eval * light_eval.eval_fac *
+                          light_path_multiplier(kg, state, klight);
     if (is_zero(eval)) {
       continue;
     }
@@ -239,8 +240,14 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
 
     /* Write to render buffer. */
     guiding_record_background(kg, state, eval, mis_weight);
-    film_write_surface_emission(
-        kg, state, eval, mis_weight, render_buffer, object_lightgroup(kg, klight->object_id));
+    film_write_surface_emission(kg,
+                                state,
+                                eval,
+                                mis_weight,
+                                render_buffer,
+                                object_lightgroup(kg, klight->object_id),
+                                true,
+                                klight);
   }
 
   return SHADER_EVAL_OK;

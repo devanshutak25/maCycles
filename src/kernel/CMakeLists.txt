@@ -39,6 +39,7 @@ set(SRC_KERNEL_CLOSURE_HEADERS
   closure/bsdf_hair.h
   closure/bssrdf.h
   closure/emissive.h
+  closure/openpbr_util.h
   closure/volume.h
   closure/volume_util.h
   closure/volume_henyey_greenstein.h
@@ -87,6 +88,8 @@ set(SRC_KERNEL_SVM_HEADERS
   svm/math_util.h
   svm/integer_math.h
   svm/mix.h
+  svm/mx_node_types.h
+  svm/mx_pattern.h
   svm/node_types.h
   svm/node_types_template.h
   svm/noise.h
@@ -141,6 +144,7 @@ set(SRC_KERNEL_GEOM_HEADERS
   geom/object.h
   geom/point.h
   geom/point_intersect.h
+  geom/point_lifetime.h
   geom/primitive.h
   geom/shader_data.h
   geom/triangle.h

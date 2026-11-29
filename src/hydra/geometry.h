@@ -7,17 +7,32 @@
 
 #include "hydra/config.h"
 #include "hydra/instancer.h"
+#include "hydra/mesh_light.h"
 
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/rprim.h>
+#include <pxr/imaging/hd/tokens.h>
 
+#include <functional>
 #include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
-template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Base {
+/* Hydra syncs only the prims of the render tags a render pass draws: the render pass hides the
+ * Cycles objects of the others (a mesh that became a guide, the viewer's purpose toggles). */
+class HdCyclesRenderTagVisibility {
+ public:
+  virtual ~HdCyclesRenderTagVisibility() = default;
+  /* With the scene locked. */
+  virtual void SetRenderTagVisible(CCL_NS::Scene *scene, bool visible) = 0;
+};
+
+template<typename Base, typename CyclesBase>
+class HdCyclesGeometry : public Base, public HdCyclesRenderTagVisibility {
  public:
   HdCyclesGeometry(const PXR_NS::SdfPath &rprimId);
+
+  void SetRenderTagVisible(CCL_NS::Scene *scene, bool visible) override;
 
   void Sync(PXR_NS::HdSceneDelegate *sceneDelegate,
             PXR_NS::HdRenderParam *renderParam,
@@ -29,6 +44,9 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
   void Finalize(PXR_NS::HdRenderParam *renderParam) override;
 
  protected:
+  /* Shader of the geometry without a material. */
+  virtual CCL_NS::Shader *GetDefaultShader(CCL_NS::Scene *scene) const;
+
   void _InitRepr(const PXR_NS::TfToken &reprToken, PXR_NS::HdDirtyBits *dirtyBits) override;
 
   PXR_NS::HdDirtyBits _PropagateDirtyBits(PXR_NS::HdDirtyBits bits) const override;
@@ -39,28 +57,84 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
 
   /* Object color of every instance, from a constant displayColor value. */
   void SetInstanceColor(const PXR_NS::VtValue &value);
+  /* Object alpha of every instance, from a constant displayOpacity value. */
+  void SetInstanceAlpha(const PXR_NS::VtValue &value);
 
   /* The first numPoints of the points primvar, at the motion steps when they move over the
-   * shutter. `points` is its value at the current frame. With `indices`, position i is
-   * points[indices[i]] (the caller checks that the indices are in range). */
-  void SetPositions(CCL_NS::Attribute *attr_P,
-                    const PXR_NS::HdPrimvarsSchema &primvars,
-                    const PXR_NS::VtVec3fArray &points,
-                    size_t numPoints,
-                    const PXR_NS::VtIntArray &indices = {});
+   * shutter. `points` is its value at the current frame. `remap`, if set, converts the points
+   * of every step (e.g. curve control points to Cycles curve keys) before that. */
+  void SetPositions(
+      CCL_NS::Attribute *attr_P,
+      const PXR_NS::HdPrimvarsSchema &primvars,
+      const PXR_NS::VtVec3fArray &points,
+      size_t numPoints,
+      const std::function<PXR_NS::VtVec3fArray(const PXR_NS::VtVec3fArray &)> &remap = {},
+      const PXR_NS::TfToken &pointsPrimvar = PXR_NS::HdTokens->points);
+
+  /* Times of the motion steps of this object: none when its motion blur is off, its own number
+   * of steps or of transform (`deform` false) or deformation samples when set. `ds` is the
+   * animated value, for samples from the time samples of the stage. */
+  std::vector<float> GetObjectMotionTimes(const PXR_NS::HdSampledDataSourceHandle &ds = nullptr,
+                                          bool deform = false) const;
+
+  /* Constant "cycles:object:<setting>" primvar, empty if not authored. */
+  static PXR_NS::VtValue GetObjectSetting(const PXR_NS::HdPrimvarsSchema &primvars,
+                                          const std::string &setting);
 
   CyclesBase *_geom = nullptr;
   std::vector<CCL_NS::Object *> _instances;
-  const HdCyclesSession *_session = nullptr;
+  // Ray visibility of the instances from the prim, and whether its render tag is drawn
+  unsigned int _visibility = ~0u;
+  // Per instance when the instancer has per-instance ray visibility settings, else empty
+  std::vector<unsigned int> _instanceVisibility;
+  bool _renderTagVisible = true;
+  // Blender's object Camera Cull and Distance Cull settings
+  bool _cameraCull = false;
+  bool _distanceCull = false;
+  HdCyclesSession *_session = nullptr;
 
  private:
+  /* Dirty bits of syncs skipped while the scene was locked (HdCyclesSession::CanDeferSync), and
+   * the time_dt() of the first of them, 0 when none is. */
+  PXR_NS::HdDirtyBits _deferredBits = 0;
+  double _deferredSince = 0.0;
+  // Refits for new points since the last BVH rebuild (dynamic BVH only)
+  int _refitStreak = 0;
+
   void Initialize(PXR_NS::HdRenderParam *renderParam);
 
   void InitializeInstance(const int index);
+  void SetPrimIdAttribute(CCL_NS::Object *instance) const;
   void UpdateObjectSettings(const PXR_NS::HdContainerDataSourceHandle &primDs);
   void SetInstancePrimvars(CCL_NS::Scene *scene,
                            const PXR_NS::HdContainerDataSourceHandle &primDs,
                            const std::vector<HdCyclesInstancer::Primvar> &primvars);
+
+  // Per-instance "cycles:object:<setting>" primvars of the instancer (Primvar::elements)
+  std::vector<HdCyclesInstancer::Primvar> _instanceSettings;
+
+  // UsdLux LightAPI / MeshLightAPI on the prim (Houdini's Geometry Light LOP)
+  HdCyclesGeometryLight _light;
+
+  // Per-object motion blur settings: 0 steps or samples use the Motion Steps render setting
+  struct MotionSettings {
+    int steps = 0;
+    int transformSamples = 0;
+    int deformSamples = 0;
+    // Instance Motion Samples of the instancer, for the transforms
+    int instanceSamples = 0;
+    bool fromStage = false;
+    // Karma's Velocity Blur: -1 not authored, 0 none, 1 velocity, 2 acceleration
+    int velocityBlur = -1;
+    bool operator!=(const MotionSettings &other) const
+    {
+      return steps != other.steps || transformSamples != other.transformSamples ||
+             deformSamples != other.deformSamples || instanceSamples != other.instanceSamples ||
+             fromStage != other.fromStage || velocityBlur != other.velocityBlur;
+    }
+  };
+  bool _useMotionBlur = true;
+  MotionSettings _motion;
 
   PXR_NS::GfMatrix4d _geomTransform;
   // Transforms at the motion steps when moving over the shutter, else empty

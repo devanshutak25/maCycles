@@ -340,8 +340,17 @@ ccl_device_inline float surface_shader_bsdf_eval_pdfs(const KernelGlobals kg,
 
     if (CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
       if (CLOSURE_IS_BSDF(sc->type)) {
+        /* Guided directions follow the rule of BSDF sampling (see bsdf_microfacet_sample): none
+         * on the other side of Ng than of the shading normal. Evaluation alone allows them, so
+         * on smooth shaded geometry guided paths went through the surface and were biased.
+         * Thin glass transmission and rough translucent store a flipped N and sample with -Ng. */
+        const bool flipped = sc->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID ||
+                             sc->type == CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID;
+        const float3 Ng = (sd->type & PRIMITIVE_CURVE) ? sc->N : (flipped ? -sd->Ng : sd->Ng);
         float bsdf_pdf = 0.0f;
-        const Spectrum eval = bsdf_eval(kg, sd, sc, wo, &bsdf_pdf);
+        const Spectrum eval = ((dot(Ng, wo) < 0.0f) != (dot(sc->N, wo) < 0.0f)) ?
+                                  zero_spectrum() :
+                                  bsdf_eval(kg, sd, sc, wo, &bsdf_pdf);
         kernel_assert(bsdf_pdf >= 0.0f);
         if (bsdf_pdf != 0.0f) {
           if (!_surface_shader_exclude(sc->type, light_shader_flags)) {

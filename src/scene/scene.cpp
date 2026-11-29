@@ -182,20 +182,22 @@ void Scene::device_update(Device *device_, Progress &progress)
   const bool print_stats = need_data_update();
   bool kernels_reloaded = false;
 
+  /* Time the whole update, not only the part before the kernels are loaded. */
+  const scoped_callback_timer timer([this, print_stats](double time) {
+    if (update_stats) {
+      update_stats->scene.times.add_entry({"device_update", time});
+
+      if (print_stats) {
+        printf("Update statistics:\n%s\n", update_stats->full_report().c_str());
+      }
+    }
+  });
+
   while (true) {
+    /* Only report the last pass when the scene was updated while loading the kernels. */
     if (update_stats) {
       update_stats->clear();
     }
-
-    const scoped_callback_timer timer([this, print_stats](double time) {
-      if (update_stats) {
-        update_stats->scene.times.add_entry({"device_update", time});
-
-        if (print_stats) {
-          printf("Update statistics:\n%s\n", update_stats->full_report().c_str());
-        }
-      }
-    });
 
     /* The order of updates is important, because there's dependencies between
      * the different managers, using data computed by previous managers. */
@@ -457,6 +459,10 @@ bool Scene::need_global_attribute(AttributeStandard std) const
   if (std == ATTR_STD_UV) {
     return Pass::contains(passes, PASS_UV);
   }
+  /* Tangent space normal bakes of the Hydra delegate, with tangents like Blender's. */
+  if (std == ATTR_STD_UV_TANGENT || std == ATTR_STD_UV_TANGENT_SIGN) {
+    return bake_manager->get_baking() && Pass::contains(passes, PASS_UV);
+  }
   if (std == ATTR_STD_VOLUME_VELOCITY || std == ATTR_STD_VOLUME_VELOCITY_X ||
       std == ATTR_STD_VOLUME_VELOCITY_Y || std == ATTR_STD_VOLUME_VELOCITY_Z)
   {
@@ -575,7 +581,7 @@ void Scene::update_kernel_features()
         kernel_features |= KERNEL_FEATURE_OBJECT_MOTION;
       }
     }
-    if (object->get_is_shadow_catcher() && !geom->is_light()) {
+    if (is_shadow_catcher(object)) {
       kernel_features |= KERNEL_FEATURE_SHADOW_CATCHER;
     }
     if (geom->is_hair()) {
@@ -601,6 +607,20 @@ void Scene::update_kernel_features()
       if (light->get_use_caustics()) {
         has_caustics_light = true;
       }
+      if (!light->is_background_light() &&
+          (light->get_diffuse_factor() != 1.0f || light->get_specular_factor() != 1.0f))
+      {
+        kernel_features |= KERNEL_FEATURE_LIGHT_MULTIPLIERS;
+      }
+      if (light->get_shadow_distance() < FLT_MAX) {
+        kernel_features |= KERNEL_FEATURE_SHADOW_DISTANCE;
+      }
+    }
+    if (object->get_dielectric_priority() > 0) {
+      kernel_features |= KERNEL_FEATURE_DIELECTRIC_PRIORITY;
+    }
+    if (reduce_max(object->get_shadow_color()) > 0.0f) {
+      kernel_features |= KERNEL_FEATURE_SHADOW_COLOR;
     }
     if (object->has_light_linking()) {
       kernel_features |= KERNEL_FEATURE_LIGHT_LINKING;
@@ -668,6 +688,9 @@ bool Scene::update_camera_resolution(Progress &progress, int width, int height)
 
   if (camera->set_screen_size(width, height)) {
     camera->device_update(device, &dscene, this);
+    /* With motion blur the camera re-adds its shutter table: upload it, else the tables stay
+     * tagged and need_reset() resets the render after every resolution change. */
+    lookup_tables->device_update(device, &dscene, this);
     update_data = true;
   }
 
@@ -709,6 +732,11 @@ static void log_kernel_features(const uint64_t features)
   LOG_INFO << "Use Light Linking " << string_from_bool(features & KERNEL_FEATURE_LIGHT_LINKING);
   LOG_INFO << "Use Shadow Linking " << string_from_bool(features & KERNEL_FEATURE_SHADOW_LINKING);
   LOG_INFO << "Use Gaussian Splats " << string_from_bool(features & KERNEL_FEATURE_GSPLATS);
+  LOG_INFO << "Use Light Multipliers "
+           << string_from_bool(features & KERNEL_FEATURE_LIGHT_MULTIPLIERS);
+  LOG_INFO << "Use Shadow Color " << string_from_bool(features & KERNEL_FEATURE_SHADOW_COLOR);
+  LOG_INFO << "Use Shadow Distance "
+           << string_from_bool(features & KERNEL_FEATURE_SHADOW_DISTANCE);
 }
 
 bool Scene::load_kernels(Progress &progress)
@@ -820,10 +848,7 @@ bool Scene::has_shadow_catcher()
   if (shadow_catcher_modified_) {
     has_shadow_catcher_ = false;
     for (Object *object : objects) {
-      /* Shadow catcher flags on lights only controls effect on other objects, it's
-       * not catching shadows itself. This is on by default, so ignore to avoid
-       * performance impact when there is no actual shadow catcher. */
-      if (object->get_is_shadow_catcher() && !object->get_geometry()->is_light()) {
+      if (is_shadow_catcher(object)) {
         has_shadow_catcher_ = true;
         break;
       }
@@ -833,6 +858,17 @@ bool Scene::has_shadow_catcher()
   }
 
   return has_shadow_catcher_;
+}
+
+bool Scene::is_shadow_catcher(const Object *object) const
+{
+  /* Shadow catcher flags on lights only controls effect on other objects, it's
+   * not catching shadows itself. This is on by default, so ignore to avoid
+   * performance impact when there is no actual shadow catcher. Paths only split at camera
+   * hits (or at the bake target), so objects invisible to the camera catch nothing either. */
+  return object->get_is_shadow_catcher() && !object->get_geometry()->is_light() &&
+         ((object->get_visibility() & PATH_RAY_VISIBILITY_CAMERA) ||
+          bake_manager->get_baking());
 }
 
 void Scene::tag_shadow_catcher_modified()

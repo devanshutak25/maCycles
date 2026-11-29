@@ -23,6 +23,11 @@ class HdCyclesVolume final : public HdCyclesGeometry<PXR_NS::HdVolume, CCL_NS::V
   void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
                 PXR_NS::HdDirtyBits dirtyBits,
                 bool &rebuild) override;
+
+  // Clipping, precision and Simplify resolution the field images were loaded with
+  float _clipping = 0.001f;
+  int _precision = 16;
+  float _resolution = 1.0f;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

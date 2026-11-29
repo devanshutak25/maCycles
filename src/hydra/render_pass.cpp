@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/render_pass.h"
+#include "hydra/bake.h"
 #include "hydra/camera.h"
+#include "hydra/geometry.h"
 #include "hydra/output_driver.h"
 #include "hydra/render_buffer.h"
 #include "hydra/render_delegate.h"
@@ -14,18 +16,38 @@
 #  include "hydra/display_driver.h"
 #endif
 
+#include "scene/background.h"
+#include "scene/bake.h"
 #include "scene/camera.h"
+#include "scene/film.h"
+#include "scene/geometry.h"
+#include "scene/image.h"
 #include "scene/integrator.h"
+#include "scene/light.h"
+#include "scene/object.h"
+#include "scene/particles.h"
+#include "scene/procedural.h"
 #include "scene/scene.h"
+#include "scene/scene_attributes.h"
+#include "scene/shader.h"
+#include "scene/tables.h"
 
 #include "session/session.h"
 
+#include "util/log.h"
+
 #include <pxr/base/arch/export.h>
+#include <pxr/base/tf/getenv.h>
+#include <pxr/base/tf/stringUtils.h>
+#include <pxr/imaging/hd/collectionExpressionEvaluator.h>
+#include <pxr/imaging/hd/collectionsSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
+#include <pxr/imaging/hd/utils.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -36,6 +58,113 @@ static std::mutex activePassMutex;
 static HdCyclesRenderPass *activePass = nullptr;
 /* Set by hosts rendering final frames, see HdCyclesSetRenderCallback. */
 static std::atomic<HdCyclesRenderCallback> renderCallback = nullptr;
+
+namespace {
+
+/* Names of the modified sockets of a node. */
+std::string ModifiedSockets(const Node *node)
+{
+  std::string result;
+  for (const SocketType &socket : node->type->inputs) {
+    if (node->socket_is_modified(socket)) {
+      result += " " + socket.name.string();
+    }
+  }
+  return result;
+}
+
+/* Number of modified nodes, with the first one and its modified sockets. */
+template<typename T> std::string ModifiedNodes(const T &nodes)
+{
+  int count = 0;
+  std::string first;
+  for (const Node *node : nodes) {
+    if (node->is_modified() && count++ == 0) {
+      first = " first " + node->name.string() + ":" + ModifiedSockets(node);
+    }
+  }
+  return count ? " (" + std::to_string(count) + first + ")" : std::string();
+}
+
+/* HD_CYCLES_DEBUG_RESTART: why the render pass resets the session, in the Cycles log (husk
+ * prints it, not TF warnings). Call it before the reset clears the update tags. */
+void LogRestart(Scene *scene,
+                const bool sceneChanged,
+                const bool settingsChanged,
+                const bool displayChanged)
+{
+  std::string parts;
+  const auto add = [&](const bool modified, const char *name, const std::string &detail = {}) {
+    if (modified) {
+      parts += std::string(" ") + name + detail;
+    }
+  };
+  const auto sockets = [](const Node *node) { return " (" + ModifiedSockets(node) + " )"; };
+  add(scene->camera->is_modified(), "camera", sockets(scene->camera));
+  add(scene->film->is_modified(), "film", sockets(scene->film));
+  add(scene->integrator->is_modified(), "integrator", sockets(scene->integrator));
+  add(scene->background->is_modified(), "background", sockets(scene->background));
+  add(scene->scene_attribute->is_modified(), "scene_attributes");
+  add(scene->object_manager->need_update(), "objects", ModifiedNodes(scene->objects));
+  add(scene->geometry_manager->need_update(), "geometry", ModifiedNodes(scene->geometry));
+  add(scene->light_manager->need_update(), "lights");
+  add(scene->shader_manager->need_update(), "shaders", ModifiedNodes(scene->shaders));
+  add(scene->image_manager->need_update(), "images");
+  add(scene->lookup_tables->need_update(), "lookup_tables");
+  add(scene->particle_system_manager->need_update(), "particles");
+  add(scene->bake_manager->need_update(), "bake");
+  add(scene->procedural_manager->need_update(), "procedurals");
+  LOG_WARNING << "HD_CYCLES_DEBUG_RESTART: reset by"
+              << (scene->need_reset() ? " need_reset" : "")
+              << (sceneChanged ? " sceneChanged" : "") << (settingsChanged ? " settings" : "")
+              << (displayChanged ? " display" : "")
+              << "; modified:" << (parts.empty() ? std::string(" none") : parts);
+}
+
+/* The rprims of Selected to Active bake sources: prim paths and their descendants (a group), or
+ * USD collections "/prim.collection:name", separated by spaces. */
+std::vector<std::string> ResolveBakeSources(HdRenderIndex *renderIndex, const std::string &sources)
+{
+  static const char *const collectionSeparator = ".collection:";
+  const SdfPathVector rprims = renderIndex->GetRprimIds();
+  const HdSceneIndexBaseRefPtr sceneIndex = renderIndex->GetTerminalSceneIndex();
+  std::vector<std::string> prims;
+  for (const std::string &entry : TfStringTokenize(sources)) {
+    const size_t collection = entry.find(collectionSeparator);
+    if (collection == std::string::npos) {
+      const SdfPath path(entry);
+      if (!path.IsAbsolutePath()) {
+        continue;
+      }
+      for (const SdfPath &id : rprims) {
+        if (id.HasPrefix(path)) {
+          prims.push_back(id.GetString());
+        }
+      }
+      continue;
+    }
+    const SdfPath path(entry.substr(0, collection));
+    if (!sceneIndex || !path.IsAbsolutePath()) {
+      continue;
+    }
+    const HdPathExpressionDataSourceHandle expression =
+        HdCollectionsSchema::GetFromParent(sceneIndex->GetPrim(path).dataSource)
+            .GetCollection(TfToken(entry.substr(collection + std::strlen(collectionSeparator))))
+            .GetMembershipExpression();
+    if (!expression) {
+      continue;
+    }
+    const HdCollectionExpressionEvaluator evaluator(sceneIndex, expression->GetTypedValue(0.0f));
+    for (const SdfPath &id : rprims) {
+      if (evaluator.Match(id)) {
+        prims.push_back(id.GetString());
+      }
+    }
+  }
+  return prims;
+}
+
+}  // namespace
 
 HdCyclesRenderPass::HdCyclesRenderPass(HdRenderIndex *index,
                                        const HdRprimCollection &collection,
@@ -86,30 +215,44 @@ int HdCyclesRenderPass::GetProgress(int *sample, int *samples, float *progress) 
 
 bool HdCyclesRenderPass::IsConverged() const
 {
-  /* Changed settings or re-synced prims restart the render at the next execute. */
+  /* A batch render that failed (e.g. kernels or OSL shaders the device could not load) never
+   * writes its result: it is done, so husk finishes instead of waiting for it forever. */
+  const Session *const session = _renderParam->session;
+  if (session->params.background && session->progress.get_error()) {
+    return true;
+  }
+
+  /* Changed settings or re-synced prims restart the render at the next execute, a deferred
+   * CommitResources runs at the next sync. */
   if (GetRenderIndex()->GetRenderDelegate()->GetRenderSettingsVersion() != _lastSettingsVersion ||
-      _renderParam->IsResyncing())
+      _renderParam->IsResyncing() || _renderParam->sceneChanged || _renderParam->commitDeferred)
   {
     return false;
   }
 
-  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
-    if (aovBinding.renderBuffer && !aovBinding.renderBuffer->IsConverged()) {
-      return false;
-    }
+  /* The viewport does not wait for the AOV bindings lock, which the output driver holds for a
+   * whole update. husk does: the final write marks the buffers converged under it, so _Execute
+   * cannot see a render that is being written as unconverged and start() it again once done. */
+  std::unique_lock<std::recursive_mutex> bindingsLock;
+  if (session->params.background) {
+    bindingsLock = _renderParam->LockAovBindings();
   }
-
-  return true;
+  return _renderParam->AovBindingsConverged();
 }
 
 void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassState,
-                                  const TfTokenVector & /*renderTags*/)
+                                  const TfTokenVector &renderTags)
 {
   Scene *const scene = _renderParam->session->scene.get();
   Session *const session = _renderParam->session;
 
   if (session->progress.get_cancel()) {
     return;  // Something went wrong and cannot continue without recreating the session
+  }
+
+  if (session->progress.get_error() && !_errorReported) {
+    _errorReported = true;
+    TF_RUNTIME_ERROR("Cycles render failed: %s", session->progress.get_error_message().c_str());
   }
 
   /* Final frames wait for the scene, the viewport draws what is there and comes back. */
@@ -120,11 +263,38 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
 
     const unsigned int settingsVersion = renderDelegate->GetRenderSettingsVersion();
 
+    // Hydra syncs only the prims of the drawn render tags: hide the others, which keep their
+    // Cycles objects (a prim whose purpose became guide, the viewer's purpose toggles). An empty
+    // list draws every tag.
+    HdRenderIndex *const renderIndex = GetRenderIndex();
+    const unsigned int renderTagVersion = renderIndex->GetChangeTracker().GetRenderTagVersion();
+    if (renderTags != _lastRenderTags || renderTagVersion != _lastRenderTagVersion) {
+      _lastRenderTags = renderTags;
+      _lastRenderTagVersion = renderTagVersion;
+      for (const SdfPath &id : renderIndex->GetRprimIds()) {
+        // The render index hands out const prims, the Cycles objects are this delegate's
+        if (auto *const prim = dynamic_cast<HdCyclesRenderTagVisibility *>(
+                const_cast<HdRprim *>(renderIndex->GetRprim(id))))
+        {
+          const TfToken tag = renderIndex->GetRenderTag(id);
+          prim->SetRenderTagVisible(
+              scene,
+              renderTags.empty() ||
+                  std::find(renderTags.begin(), renderTags.end(), tag) != renderTags.end());
+        }
+      }
+    }
+
     // Update requested AOV bindings
     const HdRenderPassAovBindingVector &aovBindings = renderPassState->GetAovBindings();
+    const bool bakeChanged = _renderParam->bakeChanged.exchange(false);
+    const bool denoiseAovsChanged = _renderParam->denoiseAovsChanged.exchange(false);
     if (_renderParam->GetAovBindings() != aovBindings ||
         // Need to resync passes when denoising is enabled or disabled to update the pass mode
-        (settingsVersion != _lastSettingsVersion && scene->integrator->use_denoise_is_modified()))
+        // (also of the light groups, which DLSS and the denoiser upscale leave noisy)
+        _renderParam->AovDenoiseChanged() ||
+        // and for the bake input passes, and the light groups Karma's denoise filter names
+        bakeChanged || denoiseAovsChanged)
     {
       if (_renderParam->SyncAovBindings(aovBindings)) {
         // Every shader writes the primvar AOVs: rebuild the shaders, then export the primvars
@@ -132,18 +302,54 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         _renderParam->RequestResync(true, true);
         _renderParam->UpdateDefaultSurface();
       }
+    }
 
-      if (renderDelegate->IsDisplaySupported()) {
-        // Update display pass to the first requested color AOV
-        const HdRenderPassAovBinding displayAovBinding = !aovBindings.empty() ?
-                                                             aovBindings.front() :
-                                                             HdRenderPassAovBinding();
-        if (displayAovBinding.aovName == HdAovTokens->color && displayAovBinding.renderBuffer) {
-          _renderParam->SetDisplayAovBinding(displayAovBinding);
+    /* Texture baking: the bake target among the objects of this sync. */
+    const BakeSettings bake = _renderParam->GetBake();
+    if (!bake.object.empty() || scene->bake_manager->get_baking()) {
+      SetBakeTarget(scene, bake);
+      /* Again after scene changes: the version also stamps the sources' ray tracing BVH, which
+       * the output driver keeps while it stays the same.
+       * shortcut: collection edits on prims outside the render index bump no version; they apply
+       * with the next scene change. */
+      const unsigned int sceneVersion = renderIndex->GetChangeTracker().GetSceneStateVersion();
+      const std::string sources = bake.useSources() ? bake.sources : std::string();
+      if (sources != _lastBakeSources || sceneVersion != _lastBakeSourcesVersion) {
+        _lastBakeSources = sources;
+        _lastBakeSourcesVersion = sceneVersion;
+        _renderParam->SetBakeSourcePrims(sources.empty() ?
+                                             std::vector<std::string>() :
+                                             ResolveBakeSources(renderIndex, sources),
+                                         sceneVersion);
+      }
+    }
+
+    bool displayChanged = false;
+    if (renderDelegate->IsDisplaySupported()) {
+      /* The display driver draws the first requested color AOV into an OpenGL texture. Houdini
+       * draws the environment map of a dome light over AOVs given as textures (its viewport
+       * shows only the dome then), so with a dome light the output driver writes that AOV
+       * like the others, as Houdini expects from Karma. */
+      // From the render index: the scene's light state lags one reset behind
+      const bool hasDomeLight = !GetRenderIndex()
+                                     ->GetSprimSubtree(HdPrimTypeTokens->domeLight,
+                                                       SdfPath::AbsoluteRootPath())
+                                     .empty();
+      HdRenderPassAovBinding displayAovBinding;
+      if (!aovBindings.empty() && aovBindings.front().aovName == HdAovTokens->color &&
+          aovBindings.front().renderBuffer && !hasDomeLight)
+      {
+        displayAovBinding = aovBindings.front();
+      }
+      const HdRenderPassAovBinding previous = _renderParam->GetDisplayAovBinding();
+      if (displayAovBinding != previous) {
+        if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(previous.renderBuffer))
+        {
+          renderBuffer->SetResource(VtValue());
         }
-        else {
-          _renderParam->SetDisplayAovBinding(HdRenderPassAovBinding());
-        }
+        _renderParam->SetDisplayAovBinding(displayAovBinding);
+        // The new target got none of the updates so far (black once the render converged)
+        displayChanged = true;
       }
     }
 
@@ -206,10 +412,25 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     scene->camera->set_full_width(displaySize[0]);
     scene->camera->set_full_height(displaySize[1]);
 
+    float exposureScale = 1.0f;
     if (const auto *const camera = static_cast<const HdCyclesCamera *>(
             renderPassState->GetCamera()))
     {
-      camera->ApplyCameraSettings(_renderParam, scene->camera, aspectRatio);
+      // husk sends the render settings' aspectRatioConformPolicy as a setting, unless the host
+      // overrides the window policy of the camera
+      CameraUtilConformWindowPolicy windowPolicy = renderPassState->GetWindowPolicy();
+      const VtValue conform = renderDelegate->GetRenderSetting(
+          HdCyclesRenderSettingsTokens->aspectRatioConformPolicy);
+      if (!renderPassState->GetOverrideWindowPolicy() && !_renderParam->IsViewport()) {
+        const TfToken policy = conform.IsHolding<TfToken>() ?
+                                   conform.UncheckedGet<TfToken>() :
+                                   TfToken(conform.GetWithDefault<std::string>(""));
+        if (!policy.IsEmpty()) {
+          windowPolicy = HdUtils::ToConformWindowPolicy(policy);
+        }
+      }
+      camera->ApplyCameraSettings(_renderParam, scene->camera, windowPolicy, aspectRatio);
+      exposureScale = camera->GetExposureScale();
     }
     else {
       HdCyclesCamera::ApplyCameraSettings(_renderParam,
@@ -220,11 +441,85 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
                                           aspectRatio);
     }
 
-    _renderParam->SetProjectionMatrix(renderPassState->GetProjectionMatrix());
+    scene->film->set_exposure(_renderParam->GetFilmExposure() * exposureScale);
 
-    // Reset session if the session, scene, camera or AOV bindings changed
-    if (scene->need_reset() || settingsVersion != _lastSettingsVersion) {
+    /* Another camera prim is a cut: DLSS drops the history of the previous view. A pass without
+     * a camera prim is not one: it keeps the last camera, so a host that sends one in between
+     * does not reset every frame. */
+    bool cameraCut = false;
+    if (const HdCamera *const passCamera = renderPassState->GetCamera()) {
+      if (passCamera->GetId() != _lastCameraId) {
+        cameraCut = !_lastCameraId.IsEmpty();
+        _lastCameraId = passCamera->GetId();
+        ++scene->integrator->denoise_history_id;
+      }
+    }
+    /* The interactive motion pass moves the camera from motion[0]: after a cut that is the other
+     * camera, after motion blur a shutter sample. Start without camera motion then. */
+    const bool interactiveMotion = scene->need_motion() == Scene::MOTION_PASS_INTERACTIVE;
+    if (interactiveMotion && (cameraCut || !_lastInteractiveMotion)) {
+      array<Transform> motion(2);
+      motion[0] = motion[1] = scene->camera->get_matrix();
+      scene->camera->set_motion(motion);
+      scene->camera->set_fov_pre(scene->camera->get_fov());
+    }
+    _lastInteractiveMotion = interactiveMotion;
+
+    /* Adaptive subdivision dices in pixels of the render camera, like Blender's default dicing
+     * camera, or of the Dicing Camera setting's camera (with the render resolution). Only
+     * tessellation reads it, so changes do not restart the render. */
+    for (const SocketType &socket : scene->camera->type->inputs) {
+      // Setting an array takes it from the camera; dicing needs none (motion, shutter curve)
+      if (!socket.is_array()) {
+        scene->dicing_camera->set_value(socket, *scene->camera, socket);
+      }
+    }
+    // Dice for the most zoomed-in focal sample; a copy, because the setter takes the array. This
+    // also clears samples a Dicing Camera prim left when it is no longer set.
+    array<float> intrinsicMotion = scene->camera->get_intrinsic_motion();
+    scene->dicing_camera->set_intrinsic_motion(intrinsicMotion);
+    const std::string &dicingCameraPath = _renderParam->GetDicing().camera;
+    if (!dicingCameraPath.empty() && SdfPath::IsValidPathString(dicingCameraPath)) {
+      if (const auto *const dicingCamera = static_cast<const HdCyclesCamera *>(
+              GetRenderIndex()->GetSprim(HdPrimTypeTokens->camera, SdfPath(dicingCameraPath))))
+      {
+        dicingCamera->ApplyCameraSettings(
+            _renderParam, scene->dicing_camera, CameraUtilFit, aspectRatio);
+      }
+    }
+    scene->dicing_camera->set_offscreen_dicing_scale(_renderParam->GetDicing().offscreenScale);
+
+    _renderParam->SetProjectionMatrix(renderPassState->GetProjectionMatrix());
+    HdCyclesSession::RenderCamera renderCamera;
+    renderCamera.perspective = scene->camera->get_camera_type() == CAMERA_PERSPECTIVE;
+    renderCamera.nearclip = scene->camera->get_nearclip();
+    if (const auto shutter = _renderParam->GetShutterSetting()) {
+      renderCamera.shutterOpen = shutter->first;
+      renderCamera.shutterClose = shutter->second;
+    }
+    else if (const HdCamera *const camera = renderPassState->GetCamera()) {
+      renderCamera.shutterOpen = float(camera->GetShutterOpen());
+      renderCamera.shutterClose = float(camera->GetShutterClose());
+    }
+    _renderParam->SetRenderCamera(renderCamera);
+
+    // Reset session if the session, scene, camera or AOV bindings changed. The session thread may
+    // have updated the scene since the sync changed it (sceneChanged).
+    const bool sceneChanged = _renderParam->sceneChanged.exchange(false);
+    const bool reset = scene->need_reset() || sceneChanged ||
+                       settingsVersion != _lastSettingsVersion || displayChanged;
+    if (reset) {
+      static const bool debugRestart = TfGetenvBool("HD_CYCLES_DEBUG_RESTART", false);
+      if (debugRestart) {
+        LogRestart(
+            scene, sceneChanged, settingsVersion != _lastSettingsVersion, displayChanged);
+      }
       _lastSettingsVersion = settingsVersion;
+
+      /* Simplify's Camera and Distance Culling for this camera, again after every sync, which
+       * may move objects or change their visibility. Culling only changes when the camera, the
+       * objects or the settings did, which all reset. */
+      _renderParam->CullObjects(scene);
 
       // Reset convergence state of all render buffers
       _renderParam->ResetConverged();
@@ -251,12 +546,21 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       buffer_params.height = buffer_params.window_height;
 
       session->reset(session->params, buffer_params);
+      // Background sessions do not restart the clock at a reset (total time per husk frame)
+      if (session->params.background) {
+        session->progress.set_start_time();
+      }
     }
 
     scene->mutex.unlock();
 
-    // Start Cycles render thread if not already running
-    session->start();
+    // Start Cycles render thread if not already running. A background session's thread stops
+    // when the render is done: start it again only until the new render is done (restarting a
+    // finished one resets its progress). Not just at the reset: the thread may have been
+    // finishing the previous render then.
+    if (!session->params.background || reset || !IsConverged()) {
+      session->start();
+    }
 
     renderDelegate->SendResync();
   }
@@ -271,25 +575,21 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
 void HdCyclesRenderPass::WaitForRender(const HdCyclesRenderCallback callback) const
 {
   /* Final frames in hosts that draw once per frame (Maya's ogsRender through mayaHydra): render
-   * to completion before the host reads the render buffers. A resync needs another sync first,
-   * which the host's next draw does: stop waiting, HdCyclesRenderProgress tells it. */
+   * to completion before the host reads the render buffers. Changes that need another sync stop
+   * the wait: the host draws again (HdCyclesRenderProgress tells it). */
   Session *const session = _renderParam->session;
   const HdRenderDelegate *const renderDelegate = GetRenderIndex()->GetRenderDelegate();
-  while (renderDelegate->GetRenderSettingsVersion() == _lastSettingsVersion &&
-         !_renderParam->IsResyncing() && !session->progress.get_cancel() &&
-         !session->progress.get_error())
-  {
-    bool converged = true;
-    for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
-      if (aovBinding.renderBuffer && !aovBinding.renderBuffer->IsConverged()) {
-        converged = false;
-        break;
-      }
+  while (!session->progress.get_cancel() && !session->progress.get_error()) {
+    if (renderDelegate->GetRenderSettingsVersion() != _lastSettingsVersion ||
+        _renderParam->IsResyncing() || _renderParam->sceneChanged ||
+        _renderParam->commitDeferred || _renderParam->AovBindingsConverged())
+    {
+      break;
     }
     int sample, samples;
     float progress;
     GetProgress(&sample, &samples, &progress);
-    if (converged || callback(sample, samples, progress) != 0) {
+    if (callback(sample, samples, progress) != 0) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

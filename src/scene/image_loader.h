@@ -22,10 +22,15 @@ struct ImageLoaderParams {
   string texture_cache_path;
   ustring colorspace;
   ImageAlphaType alpha_type;
+  /* Decode sRGB on load: a tile of a UDIM set where another tile is decoded. */
+  bool decode_srgb = false;
 
   /* Error reporting. */
   std::atomic<int> &load_failure_num;
   std::atomic<int> &tx_failure_num;
+
+  /* Set when cancelled before metadata was complete. */
+  bool &metadata_incomplete;
 };
 
 /* Image loader base class, that can be subclassed to load image data

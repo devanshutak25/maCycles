@@ -133,6 +133,13 @@ void HdCyclesDisplayDriver::gl_context_dispose()
 
 void HdCyclesDisplayDriver::next_tile_begin() {}
 
+bool HdCyclesDisplayDriver::update_needed()
+{
+  // No color AOV bound (dome lights, other first AOV): the output driver writes the AOVs.
+  // No context before the first draw: update_begin() would fail and log an error.
+  return gl_context_ && _renderParam->GetDisplayAovBinding().renderBuffer != nullptr;
+}
+
 bool HdCyclesDisplayDriver::update_begin(const Params &params,
                                          const int texture_width,
                                          const int texture_height)
@@ -251,6 +258,9 @@ void HdCyclesDisplayDriver::zero()
 
 void HdCyclesDisplayDriver::draw(const Params &params)
 {
+  /* Used after GetDisplayAovBinding()'s lock: draw() runs in the render pass's Execute, on the
+   * thread that also removes render buffers (Hydra's change processing, Finalize ->
+   * RemoveAovBinding), so the buffer cannot be deleted meanwhile. */
   auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(
       _renderParam->GetDisplayAovBinding().renderBuffer);
   if (!renderBuffer ||  // Ensure this render buffer matches the texture dimensions
@@ -284,10 +294,7 @@ void HdCyclesDisplayDriver::draw(const Params &params)
     texDesc.sampleCount = HgiSampleCount1;
 
     texture_ = _hgi->CreateTexture(texDesc);
-
-    /* Hydra reads the texture once an update is in it, before that the render buffer's data,
-     * which has the final image: offscreen contexts (Maya's ogsRender) may not get updates. */
-    renderBuffer->SetResource(VtValue());
+    renderBuffer->SetResource(VtValue());  // Empty until the first upload below
   }
 
   HgiGLTexture *const texture = dynamic_cast<HgiGLTexture *>(texture_.Get());
@@ -384,6 +391,9 @@ void HdCyclesDisplayDriver::draw(const Params &params)
   glFlush();
 
   need_update_ = false;
+
+  /* Houdini shows the texture once it holds an image, until then the pixels the output driver
+   * writes. Set again after the render pass gave the buffer back to the output driver. */
   renderBuffer->SetResource(VtValue(texture_));
 }
 

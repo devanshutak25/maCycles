@@ -66,6 +66,9 @@ set(SRC_OSL
   node_mix_float.osl
   node_mix_vector.osl
   node_mix_vector_non_uniform.osl
+  node_mx_flake.osl
+  node_mx_hextile.osl
+  node_mx_noise.osl
   node_noise_texture.osl
   node_normal.osl
   node_normal_map.osl
@@ -110,6 +113,7 @@ set(SRC_OSL
   node_uv_map.osl
   node_principled_bsdf.osl
   node_rgb_to_bw.osl
+  node_open_pbr_bsdf.osl
 )
 
 get_filename_component(OSL_SHADER_HINT ${OSL_COMPILER} DIRECTORY)

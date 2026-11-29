@@ -155,8 +155,13 @@ ccl_device_forceinline void integrate_surface_emission(KernelGlobals kg,
       kg, state, path_visibility, path_flag, sd);
 
   guiding_record_surface_emission(kg, state, L, mis_weight);
-  film_write_surface_emission(
-      kg, state, L, mis_weight, render_buffer, object_lightgroup(kg, sd->object));
+  film_write_surface_emission(kg,
+                              state,
+                              L,
+                              mis_weight,
+                              render_buffer,
+                              object_lightgroup(kg, sd->object),
+                              (sd->object_flag & SD_OBJECT_GEOMETRY_LIGHT) != 0);
 }
 
 ccl_device int integrate_surface_ray_portal(KernelGlobals kg,
@@ -402,7 +407,20 @@ ccl_device
   const float bsdf_pdf = surface_shader_bsdf_eval(
       kg, state, sd, ls.D, &bsdf_eval, ls.shader, avg_roughness_squared);
 
+  /* The light's diffuse and glossy multipliers. Not on an MNEE caustic: its last event before the
+   * light is a refraction through the caster, which is unscaled like the forward path's. */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_MULTIPLIERS) && mnee_vertex_count == 0 &&
+      ls.type != LIGHT_TRIANGLE)
+  {
+    const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ls.prim);
+    if (klight->diffuse_fac != 1.0f || klight->glossy_fac != 1.0f) {
+      bsdf_eval_mul_diffuse_glossy(&bsdf_eval, klight->diffuse_fac, klight->glossy_fac);
+    }
+  }
+
   Ray ray ccl_optional_struct_init;
+  /* MNEE has no shadow color: the caustic path is not a shadow of the light. */
+  float mis_weight = 0.0f;
 
 #ifdef __MNEE__
   if (mnee_vertex_count > 0) {
@@ -418,7 +436,7 @@ ccl_device
   else
 #endif /* __MNEE__ */
   {
-    const float mis_weight = light_sample_mis_weight_nee(kg, ls.pdf, bsdf_pdf);
+    mis_weight = light_sample_mis_weight_nee(kg, ls.pdf, bsdf_pdf);
     bsdf_eval_mul(&bsdf_eval, light_shader_eval * ls.eval_fac / ls.pdf * mis_weight);
 
     /* Path termination for constant light shader. */
@@ -457,6 +475,8 @@ ccl_device
       ls.group,
       mnee_vertex_count,
       is_constant_light_shader);
+  light_sample_shadow_color_init(kg, shadow_state, ls.object, mis_weight);
+  light_sample_shadow_distance_init(kg, shadow_state, &ls, mis_weight);
 
   if (is_transmission) {
 #ifdef __VOLUME__
@@ -610,6 +630,17 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
       INTEGRATOR_STATE_WRITE(state, path, pass_glossy_weight) = bsdf_eval_pass_glossy_weight(
           &bsdf_eval);
     }
+  }
+
+  /* The diffuse and glossy split of the full (MIS) evaluation in the throughput, so a light hit
+   * next scales by the same lobe weights as NEE. Transparent bounces keep the previous split. */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_MULTIPLIERS) &&
+      !(label & LABEL_TRANSPARENT))
+  {
+    INTEGRATOR_STATE_WRITE(state, path, light_mult_diffuse_weight) = bsdf_eval_pass_diffuse_weight(
+        &bsdf_eval);
+    INTEGRATOR_STATE_WRITE(state, path, light_mult_glossy_weight) = bsdf_eval_pass_glossy_weight(
+        &bsdf_eval);
   }
 
   /* Update path state */
@@ -774,6 +805,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
   /* Setup shader data. */
   ShaderData sd;
   integrate_surface_shader_setup(kg, state, &sd);
+  dielectric_stack_setup_surface(kg, state, &sd);
   PROFILING_SHADER(sd.object, sd.shader);
 
   int continue_path_label = 0;
@@ -888,7 +920,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
     }
 
 #  ifdef __DENOISING_FEATURES__
-    film_write_denoising_features_surface_volume(kg, state, &sd, render_buffer);
+    film_write_denoising_features_surface_volume(kg, state, path_flag, &sd, render_buffer);
 #  endif
 
     PROFILING_EVENT(PROFILING_SHADE_SURFACE_INDIRECT_LIGHT);
@@ -900,6 +932,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
     volume_stack_enter_exit<false>(kg, state, &sd);
   }
 #endif
+
+  if (continue_path_label & LABEL_TRANSMIT) {
+    dielectric_stack_enter_exit(kg, state, &sd, continue_path_label);
+  }
 
   return continue_path_label;
 }

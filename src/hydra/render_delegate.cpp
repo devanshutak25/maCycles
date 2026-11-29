@@ -6,7 +6,11 @@
 #include "hydra/render_delegate.h"
 #include "hydra/camera.h"
 #include "hydra/curves.h"
+#include "hydra/cylinder_light.h"
 #include "hydra/field.h"
+#ifdef WITH_HOUDINI_IMAGES
+#  include "hydra/houdini_image.h"
+#endif
 #include "hydra/instancer.h"
 #include "hydra/light.h"
 #include "hydra/material.h"
@@ -31,17 +35,34 @@
 #include "scene/shader.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
+#include "util/hash.h"
+#include "util/log.h"
 #include "util/murmurhash.h"
+#include "util/path.h"
 #include "util/string.h"
+#include "util/task.h"
+#include "util/time.h"
+#include "util/version.h"
 #include "session/session.h"
 
 #include <array>
+#include <atomic>
+#include <cctype>
+#include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <tuple>
 
 #include <pxr/base/gf/math.h>
+#include <pxr/base/js/json.h>
 #include <pxr/base/tf/getenv.h>
+#include <pxr/base/tf/stringUtils.h>
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
@@ -59,6 +80,7 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
     (openvdbAsset)
     (houdiniFieldAsset)
     (reloadTextures)
+    ((houdiniCopTextureChanged, "houdini:cop_texture_changed"))
 );
 // clang-format on
 
@@ -68,6 +90,9 @@ const TfTokenVector kSupportedRPrimTypes = {
     HdPrimTypeTokens->basisCurves,
     HdPrimTypeTokens->mesh,
     HdPrimTypeTokens->points,
+#if PXR_VERSION >= 2511
+    HdPrimTypeTokens->particleField,
+#endif
 #ifdef WITH_OPENVDB
     HdPrimTypeTokens->volume,
 #endif
@@ -75,12 +100,15 @@ const TfTokenVector kSupportedRPrimTypes = {
 
 const TfTokenVector kSupportedSPrimTypes = {
     HdPrimTypeTokens->camera,
-    HdPrimTypeTokens->material,
+    /* Hydra syncs sprims in this order: lights before materials, so that a world material
+     * knows its dome light (HdCyclesSession::SetWorldMaterial) on the first sync. */
+    HdPrimTypeTokens->cylinderLight,
     HdPrimTypeTokens->diskLight,
     HdPrimTypeTokens->distantLight,
     HdPrimTypeTokens->domeLight,
     HdPrimTypeTokens->rectLight,
     HdPrimTypeTokens->sphereLight,
+    HdPrimTypeTokens->material,
 };
 
 const TfTokenVector kSupportedBPrimTypes = {
@@ -101,6 +129,17 @@ std::string GetStringSetting(const VtValue &value, const std::string &defaultVal
     return value.UncheckedGet<TfToken>().GetString();
   }
   return VtValue::Cast<std::string>(value).GetWithDefault(defaultValue);
+}
+
+/* An image of a true displacement shader read again (Reload Textures, a changed COP): sync its
+ * material again, whose displacement hash includes the image files
+ * (ShaderGraph::compute_displacement_hash), so a changed image displaces the meshes again from
+ * their authored points (HdCyclesMaterial::Sync). Only shading would update otherwise. */
+void RequestDisplacementResync(HdCyclesSession *session, const Shader *shader)
+{
+  if (shader->has_displacement && shader->get_displacement_method() != DISPLACE_BUMP) {
+    session->RequestMaterialResync(shader->name.string());
+  }
 }
 
 // Scene nodes whose sockets are exposed as "cycles:<node>:<socket>" render settings
@@ -124,18 +163,70 @@ Node *FindSettingNode(Scene *scene, const std::string &key, ustring &socketName)
   return nullptr;
 }
 
+// Integrator sockets of the denoiser that HdCyclesDelegate::UpdateDenoiser sets
+const char *const kDenoiserSockets[] = {"denoiser_type",
+                                        "denoiser_passes",
+                                        "denoise_start_sample",
+                                        "denoiser_prefilter",
+                                        "denoiser_quality",
+                                        "denoiser_upscale_factor"};
+
+/* Copy the sockets of `from` (a scratch node of the same type) that differ into `node`, with the
+ * scene locked only when one does: the session thread reads the scene nodes locked, and a lock
+ * stalls the caller during a scene update and makes the session redo it. Returns whether one
+ * differed. */
+bool CopyChangedSockets(HdCyclesSession *renderParam,
+                        Node *node,
+                        const Node &from,
+                        const std::vector<const SocketType *> &sockets)
+{
+  /* Compared unlocked: only this thread writes the settings' sockets, except the sample subset
+   * and aa_samples, which the session thread sets to the same values on reset (a benign race,
+   * the next change compares again). */
+  std::vector<const SocketType *> changed;
+  for (const SocketType *socket : sockets) {
+    /* Settings do not set node sockets (the scratch node has none). */
+    const bool nodeSocket = socket->type == SocketType::NODE ||
+                            socket->type == SocketType::NODE_ARRAY;
+    if (!nodeSocket && !from.equals_value(*node, *socket)) {
+      changed.push_back(socket);
+    }
+  }
+  if (changed.empty()) {
+    return false;
+  }
+  const SceneLock lock(renderParam);
+  for (const SocketType *socket : changed) {
+    node->set_value(*socket, from, *socket);
+  }
+  return true;
+}
+
 // Settings fixed when the session is created
 bool IsSessionSetting(const TfToken &key)
 {
   return key == HdCyclesRenderSettingsTokens->device ||
          key == HdCyclesRenderSettingsTokens->threads ||
+         key == HdCyclesRenderSettingsTokens->useCpuToo ||
+         key == HdCyclesRenderSettingsTokens->gpuDevices ||
          key == HdCyclesRenderSettingsTokens->shadingSystem ||
          key == HdCyclesRenderSettingsTokens->useResolutionDivider ||
          key == HdCyclesRenderSettingsTokens->curveShape ||
          key == HdCyclesRenderSettingsTokens->useTextureCache ||
          key == HdCyclesRenderSettingsTokens->autoTextureCache ||
          key == HdCyclesRenderSettingsTokens->textureCachePath ||
-         key == HdCyclesRenderSettingsTokens->textureLimit;
+         key == HdCyclesRenderSettingsTokens->textureLimit ||
+         key == HdCyclesRenderSettingsTokens->tileSize ||
+         key == HdCyclesRenderSettingsTokens->pixelSize ||
+         key == HdCyclesRenderSettingsTokens->useSpatialSplits ||
+         key == HdCyclesRenderSettingsTokens->useCompactBvh ||
+         key == HdCyclesRenderSettingsTokens->curveSubdivisions ||
+         key == HdCyclesRenderSettingsTokens->useSimplify ||
+         key == HdCyclesRenderSettingsTokens->textureResolution ||
+         key == HdCyclesRenderSettingsTokens->textureResolutionRender ||
+         key == HdCyclesRenderSettingsTokens->bvhTimeSteps ||
+         key == HdCyclesRenderSettingsTokens->useCurvesBvh ||
+         key == HdCyclesRenderSettingsTokens->renderMode;
 }
 
 SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
@@ -157,6 +248,33 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
   if (it != settings.end() && VtValue::Cast<bool>(it->second).GetWithDefault(false)) {
     params.shadingsystem = SHADINGSYSTEM_OSL;
   }
+
+  // Like Blender, only final renders use tiles: the viewport shows every sample, a tiled render
+  // reaches the render buffers when it is done (see HdCyclesSession::CreateSession).
+  it = settings.find(HdCyclesRenderSettingsTokens->houdiniViewport);
+  const bool viewport = it != settings.end() &&
+                        VtValue::Cast<bool>(it->second).GetWithDefault(false);
+  params.use_auto_tile = !viewport;
+  /* The viewport keeps the device's normal number of GPU integrator states instead of growing
+   * them into spare memory, which leaves VRAM to Houdini and starts faster. husk and other final
+   * renders keep the growth. The CYCLES_CONCURRENT_STATES_* overrides still apply. */
+  params.use_gpu_concurrent_states_growth = !viewport;
+  /* husk renders (renderMode "batch") run as a background session, like Blender's F12 render:
+   * no lower resolution start, rarer progressive updates, denoising only at the end. */
+  it = settings.find(HdCyclesRenderSettingsTokens->renderMode);
+  params.background = !viewport && it != settings.end() &&
+                      GetStringSetting(it->second, "") == "batch";
+  it = settings.find(HdCyclesRenderSettingsTokens->tileSize);
+  if (it != settings.end()) {
+    params.tile_size = std::clamp(
+        VtValue::Cast<int>(it->second).GetWithDefault(params.tile_size), 8, 8192);
+  }
+  // Blender's viewport Pixel Size: final renders always use full resolution pixels
+  it = settings.find(HdCyclesRenderSettingsTokens->pixelSize);
+  if (viewport && it != settings.end()) {
+    params.pixel_size = std::max(1, std::atoi(GetStringSetting(it->second, "1").c_str()));
+  }
+  params.temp_dir = std::filesystem::temp_directory_path().string();
 
   // Lower resolution start of renders after a change, fixed when the session is created
   it = settings.find(HdCyclesRenderSettingsTokens->useResolutionDivider);
@@ -205,6 +323,54 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
       }
     }
   }
+  /* GPU subset, like the device checkboxes in Blender's preferences: comma separated indices
+   * into the GPUs of the chosen type or parts of their names or ids (PCI bus), empty or "*" for
+   * all of them. */
+  it = settings.find(HdCyclesRenderSettingsTokens->gpuDevices);
+  const std::string gpuDevices = it != settings.end() ? GetStringSetting(it->second, "") : "";
+  if (!devices.empty() && devices.front().type != DEVICE_CPU && !gpuDevices.empty() &&
+      gpuDevices != "*")
+  {
+    vector<string> tokens;
+    string_split(tokens, string_to_lower(gpuDevices), ",");
+    vector<DeviceInfo> chosen;
+    for (size_t i = 0; i < devices.size(); i++) {
+      for (const string &part : tokens) {
+        const string token = string_strip(part);
+        const bool index = std::all_of(token.begin(), token.end(), [](const unsigned char c) {
+          return std::isdigit(c) != 0;
+        });
+        if (index ? token == std::to_string(i) :
+                    string_to_lower(devices[i].id + " " + devices[i].description).find(token) != string::npos)
+        {
+          chosen.push_back(devices[i]);
+          break;
+        }
+      }
+    }
+    if (chosen.empty()) {
+      TF_WARN("Cycles: no GPU matches cycles:gpu_devices \"%s\", using all of them",
+              gpuDevices.c_str());
+      /* husk hides TF warnings, the Cycles log reaches its output. */
+      LOG_WARNING << "No GPU matches cycles:gpu_devices \"" << gpuDevices
+                  << "\", using all of them";
+    }
+    else {
+      devices = chosen;
+    }
+  }
+
+  /* Blender's CPU checkbox next to the GPUs. get_multi_device leaves the CPU out of interactive
+   * renders and frees a CPU thread for each GPU in background (husk) renders. */
+  it = settings.find(HdCyclesRenderSettingsTokens->useCpuToo);
+  if (!devices.empty() && devices.front().type != DEVICE_CPU && it != settings.end() &&
+      VtValue::Cast<bool>(it->second).GetWithDefault(false))
+  {
+    for (const DeviceInfo &info : Device::available_devices(DEVICE_MASK_CPU)) {
+      devices.push_back(info);
+    }
+  }
+
   if (devices.empty()) {
     devices = Device::available_devices(DEVICE_MASK_CPU);
     if (!devices.empty()) {
@@ -225,6 +391,19 @@ SceneParams GetSceneParams(const HdRenderSettingsMap &settings, const SessionPar
 {
   SceneParams params;
   params.shadingsystem = sessionParams.shadingsystem;
+
+  /* Like Blender (sync.cpp get_scene_params), interactive scenes load all UDIM tiles, use the
+   * interactive motion pass and the full closure count. Unlike Blender, final renders also
+   * build the dynamic BVH: the static one (applied transforms of single user geometry) was not
+   * faster on the CPU and took 0.8 s longer to load (session 37 timing). */
+  params.background = sessionParams.background;
+  params.bvh_type = BVH_TYPE_DYNAMIC;
+  /* shortcut: static only via env until OptiX timing shows a win; HD_CYCLES_BVH_TYPE=static
+   * (or dynamic) sets it, like Blender's developer-only Debug BVH Type. */
+  const std::string bvhType = TfGetenv("HD_CYCLES_BVH_TYPE");
+  if (bvhType == "static" || bvhType == "dynamic") {
+    params.bvh_type = bvhType == "static" ? BVH_TYPE_STATIC : BVH_TYPE_DYNAMIC;
+  }
 
   // Curve shape is fixed when the scene is created, like the shading system
   auto it = settings.find(HdCyclesRenderSettingsTokens->curveShape);
@@ -251,7 +430,443 @@ SceneParams GetSceneParams(const HdRenderSettingsMap &settings, const SessionPar
     params.texture_limit = std::max(0, std::atoi(GetStringSetting(it->second, "off").c_str()));
   }
 
+  // Blender's Performance > Acceleration Structure and Curves > Curve Subdivisions
+  it = settings.find(HdCyclesRenderSettingsTokens->useSpatialSplits);
+  if (it != settings.end()) {
+    params.use_bvh_spatial_split = VtValue::Cast<bool>(it->second).GetWithDefault(false);
+  }
+  it = settings.find(HdCyclesRenderSettingsTokens->useCompactBvh);
+  if (it != settings.end()) {
+    params.use_bvh_compact_structure = VtValue::Cast<bool>(it->second).GetWithDefault(true);
+  }
+  it = settings.find(HdCyclesRenderSettingsTokens->curveSubdivisions);
+  if (it != settings.end()) {
+    params.hair_subdivisions = std::clamp(
+        VtValue::Cast<int>(it->second).GetWithDefault(params.hair_subdivisions), 0, 24);
+  }
+  /* Blender shows these for the GPU and for CPUs without Embree (Cycles' own BVH2). */
+  it = settings.find(HdCyclesRenderSettingsTokens->bvhTimeSteps);
+  if (it != settings.end()) {
+    params.num_bvh_time_steps = std::clamp(
+        VtValue::Cast<int>(it->second).GetWithDefault(params.num_bvh_time_steps), 0, 16);
+  }
+  it = settings.find(HdCyclesRenderSettingsTokens->useCurvesBvh);
+  if (it != settings.end()) {
+    params.use_bvh_unaligned_nodes = VtValue::Cast<bool>(it->second).GetWithDefault(true);
+  }
+
+  /* Blender's Simplify Texture Resolution, of the viewport or of final renders, only while
+   * Simplify is on (sync.cpp get_scene_params).
+   * shortcut: Simplify does not gate the Texture Size Limit like in Blender, which saved scenes
+   * use without it; gate it too if exact Blender parity matters more. */
+  it = settings.find(HdCyclesRenderSettingsTokens->useSimplify);
+  if (it != settings.end() && VtValue::Cast<bool>(it->second).GetWithDefault(false)) {
+    it = settings.find(HdCyclesRenderSettingsTokens->houdiniViewport);
+    const bool viewport = it != settings.end() &&
+                          VtValue::Cast<bool>(it->second).GetWithDefault(false);
+    it = settings.find(viewport ? HdCyclesRenderSettingsTokens->textureResolution :
+                                  HdCyclesRenderSettingsTokens->textureResolutionRender);
+    if (it != settings.end()) {
+      params.texture_resolution = std::clamp(
+          VtValue::Cast<float>(it->second).GetWithDefault(1.0f), 1e-5f, 1.0f);
+    }
+  }
+
   return params;
+}
+
+/* Image files of the scene's used shaders (materials, lights, world), a file per UDIM tile.
+ * Called with the scene locked.
+ * shortcut: the files are checked to exist, not to load (corrupt files, OSL textures are not
+ * seen), count the image manager's load failures if farms need that. */
+std::vector<std::string> GetTextureFiles(Scene *scene)
+{
+  std::vector<std::string> files;
+  for (Shader *shader : scene->shaders) {
+    /* Deleted and unassigned shaders stay in the scene unreferenced, Cycles loads none of their
+     * images. */
+    if (!shader->graph || shader->reference_count() == 0) {
+      continue;
+    }
+    for (ShaderNode *node : shader->graph->nodes) {
+      string filename;
+      array<int> tiles;
+      if (node->type == ImageTextureNode::get_node_type()) {
+        const ImageTextureNode *image = static_cast<ImageTextureNode *>(node);
+        filename = image->get_filename().string();
+        tiles = image->get_tiles();
+      }
+      else if (node->type == EnvironmentTextureNode::get_node_type()) {
+        filename = static_cast<EnvironmentTextureNode *>(node)->get_filename().string();
+      }
+      if (filename.empty()) {
+        continue;
+      }
+      if (tiles.empty()) {
+        files.push_back(filename);
+      }
+      /* The tile file names ImageManager::add_image loads. */
+      for (const int tile : tiles) {
+        string tileFilename = filename;
+        string_replace(tileFilename, "<UDIM>", string_printf("%04d", tile));
+        string_replace(tileFilename,
+                       "<UVTILE>",
+                       string_printf("u%d_v%d", (tile - 1001) % 10 + 1, (tile - 1001) / 10 + 1));
+        files.push_back(tileFilename);
+      }
+    }
+  }
+  return files;
+}
+
+/* A Cycles setting from Karma Render Settings LOP attributes, used while the Cycles setting is not
+ * authored, so scenes set up for Karma render alike. Karma's LOP authors all its attributes, also
+ * at its defaults. `value` gets the settings and the first Karma attribute's value, and returns
+ * the Cycles value, empty for no opinion. */
+struct KarmaFallback {
+  TfToken cycles;
+  std::vector<TfToken> karma;
+  std::function<VtValue(const HdRenderSettingsMap &settings, const VtValue &first)> value;
+};
+
+/* Trace Bias or Trace Max of Karma Texture Baker as a Cycles distance (>= 0, 0 no limit): the
+ * constant, also when the baker reads it from an attribute or a texture (warned). */
+VtValue KarmaTraceDistance(const HdRenderSettingsMap &settings,
+                           const VtValue &value,
+                           const char *mode)
+{
+  if (value.IsEmpty()) {
+    return VtValue();
+  }
+  const auto it = settings.find(TfToken(mode));
+  const std::string source = it == settings.end() ? "" : GetStringSetting(it->second, "");
+  if (TfStringContains(source, "attr") || TfStringContains(source, "tex")) {
+    /* Once: Houdini sets the settings again on every change. */
+    static std::once_flag warned;
+    std::call_once(warned, [] {
+      TF_WARN("Karma Texture Baker trace bias or max from an attribute or texture is not "
+              "supported: the constants are used");
+    });
+  }
+  return VtValue(std::max(VtValue::Cast<float>(value).GetWithDefault(0.0f), 0.0f));
+}
+
+/* Karma's Add Holdout Shadows To Beauty: a "background" image filter with "shadowcatcherenable"
+ * on (husd/karmautils.py _make_imagefilters), which puts the holdout shadows into the beauty
+ * alpha. */
+bool HasHoldoutShadowFilter(const std::string &imageFilters)
+{
+  if (imageFilters.find("shadowcatcherenable") == std::string::npos) {
+    return false;
+  }
+  const JsValue root = JsParseString(imageFilters);
+  if (!root.IsArray()) {
+    return false;
+  }
+  for (const JsValue &filter : root.GetJsArray()) {
+    if (!filter.IsArray()) {
+      continue;
+    }
+    const JsArray &entry = filter.GetJsArray();
+    if (entry.size() < 2 || !entry[0].IsString() || entry[0].GetString() != "background" ||
+        !entry[1].IsObject())
+    {
+      continue;
+    }
+    const JsObject &args = entry[1].GetJsObject();
+    const auto it = args.find("shadowcatcherenable");
+    if (it != args.end() && ((it->second.IsBool() && it->second.GetBool()) ||
+                             (it->second.IsInt() && it->second.GetInt() != 0)))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* The AOVs Karma's denoise image filter denoises: its "aovs" list, render var names
+ * (husd/karmautils.py _make_denoiser, the Denoise AOVs parameter of the Karma LOP). */
+std::vector<std::string> DenoiseFilterAovs(const std::string &imageFilters)
+{
+  std::vector<std::string> aovs;
+  if (imageFilters.find("\"denoise\"") == std::string::npos) {
+    return aovs;
+  }
+  const JsValue root = JsParseString(imageFilters);
+  if (!root.IsArray()) {
+    return aovs;
+  }
+  for (const JsValue &filter : root.GetJsArray()) {
+    if (!filter.IsArray()) {
+      continue;
+    }
+    const JsArray &entry = filter.GetJsArray();
+    if (entry.size() < 2 || !entry[0].IsString() || entry[0].GetString() != "denoise" ||
+        !entry[1].IsObject())
+    {
+      continue;
+    }
+    const JsObject &args = entry[1].GetJsObject();
+    const auto it = args.find("aovs");
+    if (it == args.end() || !it->second.IsArray()) {
+      continue;
+    }
+    for (const JsValue &aov : it->second.GetJsArray()) {
+      if (aov.IsString()) {
+        aovs.push_back(aov.GetString());
+      }
+    }
+  }
+  return aovs;
+}
+
+const std::vector<KarmaFallback> &GetKarmaFallbacks()
+{
+  using Settings = HdRenderSettingsMap;
+  static const TfToken diffuseLimit("karma:object:diffuselimit");
+  static const TfToken reflectLimit("karma:object:reflectlimit");
+  static const TfToken refractLimit("karma:object:refractlimit");
+  static const TfToken volumeLimit("karma:object:volumelimit");
+  static const TfToken colorLimit("karma:global:colorlimit");
+  static const TfToken imageFilter("karma:global:imagefilter");
+  static const TfToken bakeLow("karma:global:bake_low");
+  static const TfToken bakeMode("karma:global:bake_mode");
+  static const TfToken bakeTraceset("karma:global:bake_traceset");
+  static const TfToken bakeCage("karma:global:bake_cage");
+  static const TfToken bakeCageMode("karma:global:bake_cagemode");
+
+  const auto find = [](const Settings &settings, const TfToken &key) {
+    const auto it = settings.find(key);
+    return it == settings.end() ? VtValue() : it->second;
+  };
+  /* Karma's limits are floats, picked stochastically between the integers around them. */
+  const auto limit = [](const VtValue &value) {
+    const VtValue number = VtValue::Cast<float>(value);
+    return number.IsEmpty() ?
+               VtValue() :
+               VtValue(int(std::lround(std::max(number.UncheckedGet<float>(), 0.0f))));
+  };
+  const auto inverse = [](const VtValue &value) {
+    const float x = VtValue::Cast<float>(value).GetWithDefault(0.0f);
+    return x > 0.0f ? VtValue(1.0f / x) : VtValue();
+  };
+  /* The engine of Karma's denoise image filter, `[["denoise", {"engine": "oidn", ...}], ...]` as
+   * the LOP writes it with json.dumps, empty without one.
+   * shortcut: string search, not a JSON parse; parse it if other writers' spacing matters. */
+  const auto denoiseEngine = [](const VtValue &value) -> std::optional<std::string> {
+    if (value.IsEmpty()) {
+      return std::nullopt;
+    }
+    const std::string filters = GetStringSetting(value, "");
+    const size_t denoise = filters.find("[\"denoise\",");
+    if (denoise == std::string::npos) {
+      return std::string();
+    }
+    static const std::string engineKey = "\"engine\": \"";
+    const size_t engine = filters.find(engineKey, denoise);
+    if (engine == std::string::npos) {
+      return std::string("oidn");
+    }
+    const size_t begin = engine + engineKey.size();
+    return filters.substr(begin, filters.find('"', begin) - begin);
+  };
+
+  static const std::vector<KarmaFallback> fallbacks = {
+      /* Path Traced Samples: Cycles is a path tracer (one indirect ray per bounce). */
+      {HdCyclesRenderSettingsTokens->samples,
+       {TfToken("karma:global:pathtracedsamples")},
+       [](const Settings &, const VtValue &first) { return VtValue::Cast<int>(first); }},
+      {TfToken("cycles:integrator:max_diffuse_bounce"),
+       {diffuseLimit},
+       [=](const Settings &, const VtValue &first) { return limit(first); }},
+      {TfToken("cycles:integrator:max_glossy_bounce"),
+       {reflectLimit},
+       [=](const Settings &, const VtValue &first) { return limit(first); }},
+      {TfToken("cycles:integrator:max_transmission_bounce"),
+       {refractLimit},
+       [=](const Settings &, const VtValue &first) { return limit(first); }},
+      {TfToken("cycles:integrator:max_volume_bounce"),
+       {volumeLimit},
+       [=](const Settings &, const VtValue &first) { return limit(first); }},
+      /* Karma has no total limit: a path does at most the sum of the limits. */
+      {TfToken("cycles:integrator:max_bounce"),
+       {diffuseLimit, reflectLimit, refractLimit, volumeLimit},
+       [=](const Settings &settings, const VtValue &) {
+         int total = 0;
+         bool any = false;
+         /* Karma's defaults (RenderPropertiesKA.json) stand in for the limits not authored. */
+         const std::pair<TfToken, int> limits[] = {
+             {diffuseLimit, 1}, {reflectLimit, 4}, {refractLimit, 4}, {volumeLimit, 0}};
+         for (const auto &[key, fallback] : limits) {
+           const VtValue value = limit(find(settings, key));
+           total += value.IsEmpty() ? fallback : value.UncheckedGet<int>();
+           any = any || !value.IsEmpty();
+         }
+         return any ? VtValue(total) : VtValue();
+       }},
+      /* Only the indirect limit: Cycles' direct clamp also clamps emission and the background
+       * seen by the camera. */
+      {TfToken("cycles:integrator:sample_clamp_indirect"),
+       {TfToken("karma:global:colorlimitindlinked"),
+        colorLimit,
+        TfToken("karma:global:colorlimitindirect")},
+       [=](const Settings &settings, const VtValue &first) {
+         const bool shared = VtValue::Cast<bool>(first).GetWithDefault(true);
+         const VtValue value = VtValue::Cast<float>(
+             find(settings, shared ? colorLimit : TfToken("karma:global:colorlimitindirect")));
+         return value.IsEmpty() ? VtValue() :
+                                  VtValue(std::max(value.UncheckedGet<float>(), 0.0f));
+       }},
+      {TfToken("cycles:integrator:use_denoise"),
+       {imageFilter},
+       [=](const Settings &, const VtValue &first) {
+         const std::optional<std::string> engine = denoiseEngine(first);
+         return engine ? VtValue(!engine->empty()) : VtValue();
+       }},
+      /* Other engines keep Cycles' denoiser. */
+      {TfToken("cycles:integrator:denoiser_type"),
+       {imageFilter},
+       [=](const Settings &, const VtValue &first) {
+         const std::optional<std::string> engine = denoiseEngine(first);
+         return !engine ? VtValue() :
+                *engine == "oidn" ? VtValue(TfToken("openimagedenoise")) :
+                *engine == "optix" ? VtValue(TfToken("optix")) :
+                                     VtValue();
+       }},
+      /* Karma's dicing quality 2 dices twice as finely as 1: half the Cycles dicing rate. */
+      {HdCyclesRenderSettingsTokens->dicingRate,
+       {TfToken("karma:global:dicingqualityscale")},
+       [=](const Settings &, const VtValue &first) { return inverse(first); }},
+      {HdCyclesRenderSettingsTokens->offscreenDicingScale,
+       {TfToken("karma:global:offscreenquality")},
+       [=](const Settings &, const VtValue &first) { return inverse(first); }},
+      {HdCyclesRenderSettingsTokens->dicingCamera,
+       {TfToken("karma:global:dicingcamera")},
+       [](const Settings &, const VtValue &first) {
+         const std::string camera = GetStringSetting(first, "");
+         return camera.empty() ? VtValue() : VtValue(camera);
+       }},
+      {TfToken("cycles:integrator:use_light_tree"),
+       {TfToken("karma:global:light_sampling_mode")},
+       [](const Settings &, const VtValue &first) {
+         return first.IsEmpty() ? VtValue() : VtValue(GetStringSetting(first, "") != "Uniform");
+       }},
+      {TfToken("cycles:integrator:seed"),
+       {TfToken("karma:global:randomseed")},
+       [](const Settings &, const VtValue &first) { return VtValue::Cast<int>(first); }},
+      {HdCyclesRenderSettingsTokens->abortMissingTexture,
+       {TfToken("karma:global:abortmissingtexture")},
+       [](const Settings &, const VtValue &first) { return VtValue::Cast<bool>(first); }},
+      {HdCyclesRenderSettingsTokens->abortNoGpu,
+       {TfToken("karma:global:abortnogpudevice")},
+       [](const Settings &, const VtValue &first) { return VtValue::Cast<bool>(first); }},
+      /* Karma's LOP authors its Enable Motion Blur as disableMotionBlur, this is for others. */
+      {HdCyclesRenderSettingsTokens->disableMotionBlur,
+       {TfToken("karma:global:enablemblur")},
+       [](const Settings &, const VtValue &first) {
+         const VtValue enable = VtValue::Cast<bool>(first);
+         return enable.IsEmpty() ? VtValue() : VtValue(!enable.UncheckedGet<bool>());
+       }},
+      {HdCyclesRenderSettingsTokens->disableDepthOfField,
+       {TfToken("karma:global:enable_dof")},
+       [](const Settings &, const VtValue &first) {
+         const VtValue enable = VtValue::Cast<bool>(first);
+         return enable.IsEmpty() ? VtValue() : VtValue(!enable.UncheckedGet<bool>());
+       }},
+      /* Karma Texture Baker (husd/karmatexturebaker.py): one render settings prim per UDIM tile,
+       * the Low Res Mesh baked alone (single) or from the other meshes (trace). It hides the
+       * meshes it does not bake from (Render Visibility), and authors no High Res Mesh. */
+      {HdCyclesRenderSettingsTokens->bakeObject,
+       {bakeLow, TfToken("karma:global:bake_pbox_mode")},
+       [=](const Settings &settings, const VtValue &first) {
+         const std::string low = GetStringSetting(first, "");
+         const std::string pbox = GetStringSetting(
+             find(settings, TfToken("karma:global:bake_pbox_mode")), "world");
+         if (!low.empty() && pbox != "world") {
+           static std::once_flag warned;
+           std::call_once(warned, [] {
+             TF_WARN("Karma Texture Baker P shading space other than World Space is not "
+                     "supported: P is in world space");
+           });
+         }
+         return low.empty() ? VtValue() : VtValue(low);
+       }},
+      {HdCyclesRenderSettingsTokens->bakeUVMap,
+       {TfToken("karma:global:bake_uv")},
+       [](const Settings &, const VtValue &first) {
+         const std::string uv = GetStringSetting(first, "");
+         return uv.empty() ? VtValue() : VtValue(uv);
+       }},
+      {HdCyclesRenderSettingsTokens->bakeUdim,
+       {TfToken("karma:global:bake_udim")},
+       [](const Settings &, const VtValue &first) { return VtValue::Cast<int>(first); }},
+      {HdCyclesRenderSettingsTokens->bakeSelectedToActive,
+       {bakeMode},
+       [=](const Settings &, const VtValue &first) {
+         if (first.IsEmpty()) {
+           return VtValue();
+         }
+         const std::string mode = GetStringSetting(first, "");
+         if (mode == "uvmatch") {
+           static std::once_flag warned;
+           std::call_once(warned, [] {
+             TF_WARN("Karma Texture Baker UV Match mode is not supported: the Low Res Mesh is "
+                     "baked alone");
+           });
+         }
+         return VtValue(mode == "trace");
+       }},
+      /* All meshes: the baker hides those its High Res Mesh pattern (a Houdini prim pattern, not
+       * a path) does not match, and the bake skips hidden meshes of "/". */
+      {HdCyclesRenderSettingsTokens->bakeSource,
+       {bakeMode, bakeTraceset},
+       [=](const Settings &settings, const VtValue &) {
+         if (GetStringSetting(find(settings, bakeMode), "") != "trace") {
+           return VtValue();
+         }
+         const std::string traceset = GetStringSetting(find(settings, bakeTraceset), "");
+         if (!traceset.empty() && traceset != "*") {
+           static std::once_flag warned;
+           std::call_once(warned, [] {
+             TF_WARN("Karma Texture Baker trace sets are not supported: rays hit every mesh "
+                     "visible to rays");
+           });
+         }
+         return VtValue(std::string("/"));
+       }},
+      {HdCyclesRenderSettingsTokens->bakeCageObject,
+       {bakeCage, bakeCageMode},
+       [=](const Settings &settings, const VtValue &first) {
+         const std::string cage = GetStringSetting(first, "");
+         const std::string mode = GetStringSetting(find(settings, bakeCageMode), "");
+         if (cage.empty() || mode.empty()) {
+           return VtValue();
+         }
+         /* Cage Offset is the Cycles extrusion (Trace Bias), without a cage object. */
+         if (mode == "cageuv") {
+           static std::once_flag warned;
+           std::call_once(warned, [] {
+             TF_WARN("Karma Texture Baker cage mode UV Match is not supported (the cage needs "
+                     "the Low Res Mesh's topology): no cage");
+           });
+         }
+         if (mode != "cagetopology") {
+           return VtValue();
+         }
+         return VtValue(cage);
+       }},
+      {HdCyclesRenderSettingsTokens->bakeCageExtrusion,
+       {TfToken("karma:global:bake_trace_bias"), TfToken("karma:global:bake_trace_bias_opt")},
+       [=](const Settings &settings, const VtValue &first) {
+         return KarmaTraceDistance(settings, first, "karma:global:bake_trace_bias_opt");
+       }},
+      {HdCyclesRenderSettingsTokens->bakeMaxRayDistance,
+       {TfToken("karma:global:bake_trace_max"), TfToken("karma:global:bake_trace_max_opt")},
+       [=](const Settings &settings, const VtValue &first) {
+         return KarmaTraceDistance(settings, first, "karma:global:bake_trace_max_opt");
+       }},
+  };
+  return fallbacks;
 }
 
 HdCyclesResyncSceneIndexPtr FindResyncSceneIndex(const HdSceneIndexBaseRefPtr &sceneIndex)
@@ -267,6 +882,27 @@ HdCyclesResyncSceneIndexPtr FindResyncSceneIndex(const HdSceneIndexBaseRefPtr &s
     }
   }
   return nullptr;
+}
+
+/* Viewport CPU renders leave two threads to the Houdini UI, which otherwise stalls on redraws
+ * while the render holds every core (about 6 % less render speed). Only the render arena shrinks:
+ * a session thread count would limit TBB in the whole Houdini process (see SetRenderSetting). An
+ * authored Threads count is used instead. GPU devices and husk keep all threads. */
+void SetViewportCpuThreads(const HdCyclesSession &renderParam, const HdRenderSettingsMap &settings)
+{
+  DeviceInfo &info = renderParam.session->device->info;
+  if (!renderParam.IsViewport() || info.type != DEVICE_CPU) {
+    return;
+  }
+  const auto it = settings.find(HdCyclesRenderSettingsTokens->threads);
+  const int authored = it != settings.end() ? VtValue::Cast<int>(it->second).GetWithDefault(0) :
+                                              0;
+  /* All threads: the CPU device was created with them and made thread globals for that many.
+   * Not the current count, so a setting sent again does not take two more. */
+  const int all = TaskScheduler::max_concurrency();
+  const int threads = authored > 0 ? std::min(authored, all) : std::max(1, all - 2);
+  /* A running render sized its thread globals by the count at its start: only lower it then. */
+  info.cpu_threads = renderParam.IsSessionUnused() ? threads : std::min(threads, info.cpu_threads);
 }
 
 }  // namespace
@@ -297,6 +933,10 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
 
     SetRenderSetting(setting.first, setting.second);
   }
+  /* The defaults of settings that are not authored (Automatic sampling pattern), and Simplify,
+   * a session setting skipped above. */
+  UpdateSampling();
+  UpdateDicing();
 }
 
 HdCyclesDelegate::~HdCyclesDelegate() = default;
@@ -395,6 +1035,11 @@ HdRprim *HdCyclesDelegate::CreateRprim(const TfToken &typeId, const SdfPath &rpr
   if (typeId == HdPrimTypeTokens->points) {
     return new HdCyclesPoints(rprimId);
   }
+#if PXR_VERSION >= 2511
+  if (typeId == HdPrimTypeTokens->particleField) {
+    return new HdCyclesPoints(rprimId, true);
+  }
+#endif
 #ifdef WITH_OPENVDB
   if (typeId == HdPrimTypeTokens->volume) {
     return new HdCyclesVolume(rprimId);
@@ -417,6 +1062,9 @@ HdSprim *HdCyclesDelegate::CreateSprim(const TfToken &typeId, const SdfPath &spr
   }
   if (typeId == HdPrimTypeTokens->material) {
     return new HdCyclesMaterial(sprimId);
+  }
+  if (typeId == HdPrimTypeTokens->cylinderLight) {
+    return new HdCyclesCylinderLight(sprimId);
   }
   if (typeId == HdPrimTypeTokens->diskLight || typeId == HdPrimTypeTokens->distantLight ||
       typeId == HdPrimTypeTokens->domeLight || typeId == HdPrimTypeTokens->rectLight ||
@@ -476,13 +1124,122 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
 {
   TF_UNUSED(tracker);
 
-  const SceneLock lock(_renderParam.get());
+  /* HD_CYCLES_TIMING_LOCK: the scene lock waits of the prim syncs since the last commit. */
+  static const bool timeLock = TfGetenvBool("HD_CYCLES_TIMING_LOCK", false);
+  if (timeLock && _renderParam->lockWaits > 0) {
+    printf(
+        "hdCycles timing: sync waited %.3f ms for the scene lock (%d locks, max %.3f ms, "
+        "thread %lu; commit thread %lu)\n",
+        double(_renderParam->lockWaitUs.exchange(0)) / 1000.0,
+        _renderParam->lockWaits.exchange(0),
+        double(_renderParam->lockWaitMaxUs.exchange(0)) / 1000.0,
+        _renderParam->lockWaitMaxThread.exchange(0),
+        NativeThreadId());
+  }
+  if (timeLock) {
+    /* Geometry::Type order. */
+    static const char *const geometryTypes[] = {"mesh", "curves", "volume", "points"};
+    for (int type = 0; type < 4; ++type) {
+      HdCyclesSession::SyncHold &hold = _renderParam->syncHolds[type];
+      const int syncs = hold.syncs.exchange(0);
+      if (syncs > 0) {
+        printf(
+            "hdCycles timing: %s sync held the scene lock %.3f ms (%d syncs, max %.3f ms; "
+            "%d staged %.3f ms before the lock)\n",
+            geometryTypes[type],
+            double(hold.heldUs.exchange(0)) / 1000.0,
+            syncs,
+            double(hold.heldMaxUs.exchange(0)) / 1000.0,
+            hold.staged.exchange(0),
+            double(hold.stagedUs.exchange(0)) / 1000.0);
+      }
+    }
+  }
 
-  _renderParam->UpdateScene();
+  /* The locked work below only applies what prims and settings changed under a SceneLock (they
+   * all lock: deleted nodes, lights, light linking, the world) and the COP images. Without such
+   * a change, take no lock: the session thread may hold it for a whole scene update (BVH,
+   * images), which would stall Houdini's UI thread on every redraw. */
+  const bool locked = _renderParam->lockedSinceCommit || _copTexturesChanged;
+  /* The viewport does not wait for the session thread's scene update, it retries at the next
+   * sync (IsConverged stays false). Safe: until then the render shows the scene without this
+   * commit's world and light linking update, and keeps deleted nodes a little longer, which
+   * the next update replaces. Batch renders wait, they have no UI to keep responsive. */
+  const bool tryLock = !_renderParam->session->params.background;
+  if (locked) {
+    const SceneLock lock(_renderParam.get(), tryLock);
+    if (lock.OwnsLock()) {
+      if (timeLock) {
+        printf("hdCycles timing: commit waited %.3f ms for the scene lock (thread %lu)\n",
+               lock.waitedMs,
+               NativeThreadId());
+        /* Its own lock is not a sync lock. */
+        _renderParam->lockWaits = 0;
+        _renderParam->lockWaitUs = 0;
+        _renderParam->lockWaitMaxUs = 0;
+        _renderParam->lockWaitMaxThread = 0;
+      }
+      CommitLocked(lock);
+      /* Cleared locked, so that a SceneLock waiting for this one sets it again. */
+      _renderParam->lockedSinceCommit = false;
+    }
+    _renderParam->commitDeferred = !lock.OwnsLock();
+  }
+
   _renderParam->rprimsResyncing = false;
+  _renderParam->materialsResyncing = false;
 
   /* Requests of the prims just synced, for the next sync. */
   SendResync();
+}
+
+void HdCyclesDelegate::CommitLocked(const SceneLock &lock)
+{
+  TF_UNUSED(lock);
+#ifdef WITH_HOUDINI_IMAGES
+  /* houdini:cop_texture_changed: convert the op: images again, through Houdini's resolver cache
+   * again so that its viewport keeps watching their COPs, and update the shaders whose image file
+   * changed. Only the op: images: this is set every frame of a time dependent COP, other images
+   * would stat files and list UDIM directories each time. */
+  if (_copTexturesChanged.exchange(false)) {
+    HdCycles::ForgetHoudiniOpImages();
+    const auto convertAgain = [](auto *image) {
+      const ustring file = image->get_filename();
+      if (!HdCycles::IsHoudiniOpImage(file.string())) {
+        return false;
+      }
+      const ustring resolved(HdCycles::ResolveHoudiniImage(file.string()));
+      if (resolved == file) {
+        return false;
+      }
+      image->set_filename(resolved);
+      image->handle.clear();
+      return true;
+    };
+    bool changed = false;
+    for (Shader *shader : lock.scene->shaders) {
+      bool shaderChanged = false;
+      for (ShaderNode *node : shader->graph->nodes) {
+        if (node->type == ImageTextureNode::get_node_type()) {
+          shaderChanged |= convertAgain(static_cast<ImageTextureNode *>(node));
+        }
+        else if (node->type == EnvironmentTextureNode::get_node_type()) {
+          shaderChanged |= convertAgain(static_cast<EnvironmentTextureNode *>(node));
+        }
+      }
+      if (shaderChanged) {
+        shader->tag_update(lock.scene);
+        RequestDisplacementResync(_renderParam.get(), shader);
+        changed = true;
+      }
+    }
+    if (changed) {
+      ++_settingsVersion;
+    }
+  }
+#endif
+
+  _renderParam->UpdateScene();
 }
 
 /* Called at the start of HdRenderIndex::SyncAll, which syncs the prims SendResync() dirtied. */
@@ -493,6 +1250,7 @@ void HdCyclesDelegate::Update()
   if (_renderParam->resyncPending.exchange(false)) {
     ++_settingsVersion;
   }
+  _renderParam->deferredPending = false;
 }
 
 void HdCyclesDelegate::SendResync()
@@ -500,24 +1258,39 @@ void HdCyclesDelegate::SendResync()
   if (!_renderIndex) {
     return;
   }
-  const bool materials = _renderParam->resyncMaterials.exchange(false);
-  const bool rprims = _renderParam->resyncRprims.exchange(false);
-  if (!(materials || rprims) || !_renderIndex) {
-    return;
-  }
-
+  /* Checked before taking the requests: they stay queued until the scene index is found. */
   HdCyclesResyncSceneIndexPtr resyncSceneIndex = GetResyncSceneIndex();
   if (!resyncSceneIndex) {
-    TF_WARN("No Cycles resync scene index, changed render settings may need a render restart");
+    if (_renderParam->IsResyncing()) {
+      TF_WARN("No Cycles resync scene index, changed render settings may need a render restart");
+    }
+    return;
+  }
+  const bool materials = _renderParam->resyncMaterials.exchange(false);
+  const bool rprims = _renderParam->resyncRprims.exchange(false);
+  const std::set<std::string> materialIds = _renderParam->TakeMaterialResyncs();
+  const std::vector<std::pair<SdfPath, TfToken>> deferred = _renderParam->TakeDeferredSyncs();
+  if (!(materials || rprims || !materialIds.empty() || !deferred.empty())) {
     return;
   }
 
   const SdfPath &root = SdfPath::AbsoluteRootPath();
   HdSceneIndexObserver::DirtiedPrimEntries entries;
+  const HdDataSourceLocatorSet materialLocators = {HdMaterialSchema::GetDefaultLocator()};
   if (materials) {
-    const HdDataSourceLocatorSet locators = {HdMaterialSchema::GetDefaultLocator()};
     for (const SdfPath &id : _renderIndex->GetSprimSubtree(HdPrimTypeTokens->material, root)) {
-      entries.emplace_back(id, locators);
+      entries.emplace_back(id, materialLocators);
+    }
+    _renderParam->materialsResyncing = true;
+  }
+  else {
+    for (const std::string &material : materialIds) {
+      /* A world material may not be synced yet: its first sync sees its world. */
+      if (SdfPath::IsValidPathString(material) &&
+          _renderIndex->GetSprim(HdPrimTypeTokens->material, SdfPath(material)))
+      {
+        entries.emplace_back(SdfPath(material), materialLocators);
+      }
     }
   }
   if (rprims) {
@@ -539,8 +1312,24 @@ void HdCyclesDelegate::SendResync()
      * sync does already: another one would re-read every rprim and restart the render again. */
     _renderParam->rprimsResyncing = true;
   }
+  /* Prims whose sync found the scene locked (DeferSync). They keep their dirty bits themselves:
+   * any locator syncs them again. Skips prims removed since. */
+  const HdDataSourceLocatorSet deferredLocators = {HdXformSchema::GetDefaultLocator()};
+  for (const auto &[id, sprimType] : deferred) {
+    if (sprimType.IsEmpty() ? _renderIndex->GetRprim(id) != nullptr :
+                              _renderIndex->GetSprim(sprimType, id) != nullptr)
+    {
+      entries.emplace_back(id, deferredLocators);
+    }
+  }
   resyncSceneIndex->Resync(entries);
-  _renderParam->resyncPending = true;
+  /* One restart per round for the resync requests, none for deferred prims only. */
+  if (materials || rprims || !materialIds.empty()) {
+    _renderParam->resyncPending = true;
+  }
+  if (!deferred.empty()) {
+    _renderParam->deferredPending = true;
+  }
 }
 
 HdCyclesResyncSceneIndexPtr HdCyclesDelegate::GetResyncSceneIndex()
@@ -582,8 +1371,43 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
     status += " | " + substatus;
   }
 
+  Session *const session = _renderParam->session;
+  /* The scheduler's sample count (RenderScheduler::set_sample_params). */
+  const int samplesTotal = session->params.use_sample_subset ?
+                               std::max(std::min(session->params.sample_subset_offset +
+                                                     session->params.sample_subset_length,
+                                                 session->params.samples) -
+                                            session->params.sample_subset_offset,
+                                        0) :
+                               session->params.samples;
+  const int samplesDone = std::min(progress.get_current_sample(), samplesTotal);
+  /* Remaining time from the render time so far, like Blender's status bar. */
+  const double remaining = (fractionDone > 0.0 && fractionDone < 1.0) ?
+                               renderTime * (1.0 / fractionDone - 1.0) :
+                               0.0;
+  /* A multi device (several GPUs, or GPU and CPU) lists its devices instead of "Multi Device". */
+  std::string device;
+  if (session->device) {
+    for (const DeviceInfo &info : session->device->info.multi_devices) {
+      device += (device.empty() ? "" : " + ") + info.description;
+    }
+    if (device.empty()) {
+      device = session->device->info.description;
+    }
+  }
+
   VtDictionary renderStats = {{"rendererName", VtValue("Cycles")},
-                              {"rendererVersion", VtValue(GfVec3i(0, 0, 0))},
+                              {"rendererVersion",
+                               VtValue(GfVec3i(CYCLES_VERSION_MAJOR,
+                                               CYCLES_VERSION_MINOR,
+                                               CYCLES_VERSION_PATCH))},
+                              {"cyclesSamples",
+                               VtValue(std::to_string(samplesDone) + " / " +
+                                       std::to_string(samplesTotal))},
+                              {"cyclesRemaining",
+                               VtValue(remaining > 0.0 ? time_human_readable_from_seconds(remaining) :
+                                                         std::string("-"))},
+                              {"cyclesDevice", VtValue(device)},
                               {"percentDone", VtValue(floor_to_int(fractionDone * 100))},
                               {"fractionDone", VtValue(fractionDone)},
                               {"loadClockTime", VtValue(totalTime - renderTime)},
@@ -591,6 +1415,20 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
                               {"totalClockTime", VtValue(totalTime)},
                               {"totalMemory", VtValue(stats.mem_used)},
                               {"renderProgressAnnotation", VtValue(status)}};
+
+  /* Material translation warnings (MaterialWarning) for the viewport overlay and the image
+   * metadata, which artists see rather than the console: the count (always, the overlay row) and,
+   * when there are any, the count and the first messages (metadata, too long for the overlay). */
+  std::vector<std::string> warnings;
+  const size_t count = _renderParam->GetMaterialWarnings(warnings);
+  renderStats["cyclesWarningCount"] = VtValue(int(count));
+  if (count) {
+    std::string text = std::to_string(count) + (count == 1 ? " warning: " : " warnings: ");
+    for (size_t i = 0; i < warnings.size(); i++) {
+      text += (i ? " | " : "") + warnings[i];
+    }
+    renderStats["cyclesWarnings"] = VtValue(count > warnings.size() ? text + " | ..." : text);
+  }
 
   // Cryptomatte metadata of the specification, which husk writes into the image with the stats
   Scene *const scene = _renderParam->session->scene.get();
@@ -616,6 +1454,59 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
     }
   }
 
+  /* Farm aborts, like Karma's Cancel Render on No Working GPU Devices and Redshift's Abort on
+   * Missing Resources: husk stops with "Delegate fatal error" when huskErrorStatus is not 0. */
+  const auto enabled = [&](const TfToken &key) {
+    return VtValue::Cast<bool>(GetRenderSetting(key)).GetWithDefault(false);
+  };
+  std::string abortReason;
+  if (enabled(HdCyclesRenderSettingsTokens->abortNoGpu) && session->device &&
+      (session->device->info.type == DEVICE_CPU || progress.get_error()))
+  {
+    /* The device error through the progress, which locks it against the render threads. */
+    abortReason = "no working GPU device (" +
+                  (session->device->info.type == DEVICE_CPU ? device :
+                                                              progress.get_error_message()) +
+                  ")";
+  }
+  if (abortReason.empty() && enabled(HdCyclesRenderSettingsTokens->abortMissingTexture)) {
+    /* Don't wait for a scene update in progress, the next stats call checks again. */
+    std::vector<std::string> files;
+    bool locked = false;
+    {
+      const thread_scoped_lock lock(scene->mutex, std::try_to_lock);
+      if (lock.owns_lock()) {
+        files = GetTextureFiles(scene);
+        locked = true;
+      }
+    }
+    /* Files are checked outside the scene lock (slow network storage), again when they change. */
+    const std::lock_guard<std::mutex> lock(_abortMutex);
+    if (locked && files != _checkedTextures) {
+      _missingTexture.clear();
+      for (const std::string &file : files) {
+        if (!path_exists(file)) {
+          _missingTexture = file;
+          break;
+        }
+      }
+      _checkedTextures = std::move(files);
+    }
+    if (!_missingTexture.empty()) {
+      abortReason = "missing texture " + _missingTexture;
+    }
+  }
+  if (!abortReason.empty()) {
+    renderStats["huskErrorStatus"] = VtValue(1);
+    renderStats["renderProgressAnnotation"] = VtValue("Cycles abort: " + abortReason);
+    /* Stats are polled while rendering: report the reason once. */
+    if (!_abortReported.exchange(true)) {
+      TF_RUNTIME_ERROR("Cycles render aborted: %s", abortReason.c_str());
+      /* husk hides TF errors at every verbosity, the Cycles log reaches the farm log. */
+      LOG_ERROR << "Cycles render aborted: " << abortReason;
+    }
+  }
+
   return renderStats;
 }
 
@@ -636,9 +1527,7 @@ HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) c
   if (name == HdAovTokens->normal) {
     return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
   }
-  if (name == HdAovTokens->primId || name == HdAovTokens->instanceId ||
-      name == HdAovTokens->elementId)
-  {
+  if (name == HdAovTokens->primId || name == HdAovTokens->instanceId) {
     return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
   }
 
@@ -683,6 +1572,15 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       "Sample Offset",
       HdCyclesRenderSettingsTokens->sampleOffset,
       VtValue(0),
+  });
+
+  /* Interactive viewport (progressive display, NDC depth, viewport sampling and denoising, DLSS)
+   * for hosts that apply the descriptor defaults, like mayaHydra. Houdini sets it itself, husk
+   * and usdrecord apply no defaults and render final frames. */
+  descriptors.push_back({
+      "Interactive Viewport",
+      HdCyclesRenderSettingsTokens->houdiniViewport,
+      VtValue(true),
   });
 
   /* World shader without a dome light. Angles in degrees, like Blender's UI. */
@@ -738,11 +1636,57 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
   Session *const session = _renderParam->session;
   const std::vector<float> motionTimes = _renderParam->GetMotionTimes();
 
+#ifdef WITH_HOUDINI_IMAGES
+  /* Houdini's viewport sets this when a COP read by an op: image changed (or the frame of a time
+   * dependent one), which syncs no material (KNOWN_ISSUES #55). It sets it on its main thread,
+   * also while a sync runs, and only then clears the changed COPs from its resolver cache (all of
+   * them on frame changes): converting here read the stale raster, left the COP unwatched once
+   * Houdini cleared it, and blocked the main thread on the scene. The next sync converts. */
+  if (key == _tokens->houdiniCopTextureChanged) {
+    _copTexturesChanged = true;
+    return;
+  }
+#endif
+
   /* Houdini's viewport creates the render delegate without settings and sets them afterwards,
    * also the ones it restarts the delegate for. Recreate the session for those while nothing
    * uses it, then set the other settings again on it. */
-  _settingsMap[key] = value;
+  /* Houdini sets the settings of a render settings prim that went away (display flag moved above
+   * it) to empty values: they go back to their defaults, not to zero (zero film exposure renders
+   * black). */
+  if (value.IsEmpty()) {
+    _settingsMap.erase(key);
+  }
+  else {
+    _settingsMap[key] = value;
+  }
+  /* Karma settings only set the Cycles settings they are a fallback for. */
+  if (TfStringStartsWith(key.GetString(), "karma:")) {
+    /* Karma Texture Baker's normal ranges and world space axes. Output only: restart the render,
+     * so a finished one gets them too. */
+    static const TfToken imageFilter("karma:global:imagefilter");
+    if (key == imageFilter &&
+        _renderParam->SetBakeShifts(ParseBakeShifts(GetStringSetting(value, ""))))
+    {
+      ++_settingsVersion;
+    }
+    if (key == imageFilter) {
+      _renderParam->holdoutShadowAlpha = HasHoldoutShadowFilter(GetStringSetting(value, ""));
+      _renderParam->SetDenoiseAovs(DenoiseFilterAovs(GetStringSetting(value, "")));
+    }
+    ApplyKarmaFallbacks(key);
+    return;
+  }
+  /* Authored or unset: no longer from Karma (unset gets Karma's value again at the end). */
+  _karmaFallbacks.erase(key);
+  /* Simplify also gates the Max Subdivision of meshes, which needs no new session. */
+  if (key == HdCyclesRenderSettingsTokens->useSimplify) {
+    UpdateDicing();
+  }
   if (IsSessionSetting(key)) {
+    if (key == HdCyclesRenderSettingsTokens->threads) {
+      SetViewportCpuThreads(*_renderParam, _settingsMap);
+    }
     /* A thread count limits TBB in the whole process, which hangs Houdini with one thread: keep
      * the count the session was created with (all threads, unless husk set it). */
     HdRenderSettingsMap settings = _settingsMap;
@@ -759,10 +1703,12 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     _renderParam->RecreateSession(params, sceneParams);
     settings = _settingsMap;
     for (const auto &[otherKey, otherValue] : settings) {
-      if (!IsSessionSetting(otherKey)) {
+      /* Settings from Karma are set again by their Karma settings. */
+      if (!IsSessionSetting(otherKey) && !_karmaFallbacks.count(otherKey)) {
         SetRenderSetting(otherKey, otherValue);
       }
     }
+    UpdateSampling();
     return;
   }
 
@@ -770,19 +1716,28 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     _renderParam->SetStageMetersPerUnit(
         VtValue::Cast<double>(value).GetWithDefault(_renderParam->GetStageMetersPerUnit()));
   }
+  else if (key == HdCyclesRenderSettingsTokens->stageUpAxis) {
+    _renderParam->SetStageUpAxis(
+      VtValue::Cast<TfToken>(value).GetWithDefault(_renderParam->GetStageUpAxis()));
+  }
   else if (key == HdCyclesRenderSettingsTokens->timeLimit) {
-    session->set_time_limit(
-        VtValue::Cast<double>(value).GetWithDefault(session->params.time_limit));
+    session->set_time_limit(value.IsEmpty() ? SessionParams().time_limit :
+                                              VtValue::Cast<double>(value).GetWithDefault(
+                                                  session->params.time_limit));
   }
   else if (key == HdCyclesRenderSettingsTokens->samples) {
     static const int max_samples = Integrator::MAX_SAMPLES;
-    int samples = VtValue::Cast<int>(value).GetWithDefault(session->params.samples);
+    int samples = value.IsEmpty() ?
+                      SessionParams().samples :
+                      VtValue::Cast<int>(value).GetWithDefault(session->params.samples);
     samples = std::min(std::max(1, samples), max_samples);
     session->set_samples(samples);
   }
   else if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
-    session->params.sample_subset_offset = VtValue::Cast<int>(value).GetWithDefault(
-        session->params.sample_subset_offset);
+    session->params.sample_subset_offset = value.IsEmpty() ?
+                                               0 :
+                                               VtValue::Cast<int>(value).GetWithDefault(
+                                                   session->params.sample_subset_offset);
     session->params.sample_subset_length = Integrator::MAX_SAMPLES;
     session->params.use_sample_subset = session->params.sample_subset_offset > 0;
     ++_settingsVersion;
@@ -792,6 +1747,31 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     /* Houdini redraws a viewport render that has not converged about every 0.2 s: show new
      * samples at each redraw, instead of every 2 s after a few seconds. */
     session->params.max_display_update_interval = _renderParam->IsViewport() ? 0.2 : 0.0;
+    session->params.use_auto_tile = !_renderParam->IsViewport();
+    /* The session was created before this setting arrived: the devices read the growth flag
+     * when they first allocate integrator states, so set it there too (see GetSessionParams). */
+    session->params.use_gpu_concurrent_states_growth = !_renderParam->IsViewport();
+    session->device->use_gpu_concurrent_states_growth =
+        session->params.use_gpu_concurrent_states_growth;
+    session->device->foreach_device([&](Device *renderDevice) {
+      renderDevice->use_gpu_concurrent_states_growth =
+          session->params.use_gpu_concurrent_states_growth;
+    });
+    /* Runs again for each new session, which is created before this setting arrives. */
+    SetViewportCpuThreads(*_renderParam, _settingsMap);
+    /* Pixel Size and Simplify's Texture Resolution differ in the viewport: set one again when
+     * it came before this setting, which sets all session settings (may recreate the session,
+     * so nothing after this uses it). */
+    for (const TfToken &setting :
+         {HdCyclesRenderSettingsTokens->pixelSize, HdCyclesRenderSettingsTokens->useSimplify})
+    {
+      const auto it = _settingsMap.find(setting);
+      if (it != _settingsMap.end()) {
+        const VtValue settingValue = it->second;
+        SetRenderSetting(setting, settingValue);
+        break;
+      }
+    }
   }
   else if (key == HdCyclesRenderSettingsTokens->houdiniFps) {
     const double fps = _renderParam->GetFramesPerSecond();
@@ -821,11 +1801,122 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
                                  get(HdCyclesRenderSettingsTokens->dofFocusDistance, 0.0f));
     ++_settingsVersion;
   }
-  else if (key == HdCyclesRenderSettingsTokens->disableMotionBlur) {
-    _renderParam->SetMotionBlurDisabled(VtValue::Cast<bool>(value).GetWithDefault(false));
+  else if (key == HdCyclesRenderSettingsTokens->disableMotionBlur ||
+           key == HdCyclesRenderSettingsTokens->instantaneousShutter)
+  {
+    /* instantaneousShutter is the deprecated UsdRenderSettings name of disableMotionBlur. */
+    const auto get = [&](const TfToken &setting) {
+      const auto it = _settingsMap.find(setting);
+      return it != _settingsMap.end() && VtValue::Cast<bool>(it->second).GetWithDefault(false);
+    };
+    _renderParam->SetMotionBlurDisabled(get(HdCyclesRenderSettingsTokens->disableMotionBlur) ||
+                                        get(HdCyclesRenderSettingsTokens->instantaneousShutter));
+  }
+  else if (key == HdCyclesRenderSettingsTokens->disableDepthOfField) {
+    const bool disabled = VtValue::Cast<bool>(value).GetWithDefault(false);
+    /* Camera only: restart the render, so a finished one gets it too. */
+    if (_renderParam->depthOfFieldDisabled.exchange(disabled) != disabled) {
+      ++_settingsVersion;
+    }
   }
   else if (key == HdCyclesRenderSettingsTokens->motionSteps) {
     _renderParam->SetMotionSteps(VtValue::Cast<int>(value).GetWithDefault(1));
+  }
+  else if (key == HdCyclesRenderSettingsTokens->dicingRate ||
+           key == HdCyclesRenderSettingsTokens->previewDicingRate ||
+           key == HdCyclesRenderSettingsTokens->maxSubdivisions ||
+           key == HdCyclesRenderSettingsTokens->offscreenDicingScale ||
+           key == HdCyclesRenderSettingsTokens->dicingCamera ||
+           key == HdCyclesRenderSettingsTokens->simplifySubdivision ||
+           key == HdCyclesRenderSettingsTokens->simplifySubdivisionRender ||
+           key == HdCyclesRenderSettingsTokens->volumeResolution ||
+           key == HdCyclesRenderSettingsTokens->useCameraCull ||
+           key == HdCyclesRenderSettingsTokens->useDistanceCull ||
+           key == HdCyclesRenderSettingsTokens->cameraCullMargin ||
+           key == HdCyclesRenderSettingsTokens->distanceCullMargin)
+  {
+    UpdateDicing();
+  }
+  else if (key == HdCyclesRenderSettingsTokens->samplingPattern ||
+           key == HdCyclesRenderSettingsTokens->scramblingDistance ||
+           key == HdCyclesRenderSettingsTokens->seed ||
+           key == HdCyclesRenderSettingsTokens->autoScramblingDistance ||
+           key == HdCyclesRenderSettingsTokens->previewScramblingDistance ||
+           key == HdCyclesRenderSettingsTokens->usePreviewAdaptiveSampling ||
+           key == HdCyclesRenderSettingsTokens->previewAdaptiveThreshold ||
+           key == HdCyclesRenderSettingsTokens->previewAdaptiveMinSamples ||
+           key == HdCyclesRenderSettingsTokens->useAnimatedSeed ||
+           key == HdCyclesRenderSettingsTokens->houdiniFrame)
+  {
+    /* Set from all of them by UpdateSampling() below. */
+  }
+  else if (key == HdCyclesRenderSettingsTokens->materialOverride) {
+    _renderParam->SetMaterialOverride(GetStringSetting(value, ""));
+  }
+  else if (key == HdCyclesRenderSettingsTokens->bakeObject ||
+           key == HdCyclesRenderSettingsTokens->bakeInstance ||
+           key == HdCyclesRenderSettingsTokens->bakeUVMap ||
+           key == HdCyclesRenderSettingsTokens->bakeSelectedToActive ||
+           key == HdCyclesRenderSettingsTokens->bakeSource ||
+           key == HdCyclesRenderSettingsTokens->bakeCageObject ||
+           key == HdCyclesRenderSettingsTokens->bakeCageExtrusion ||
+           key == HdCyclesRenderSettingsTokens->bakeMaxRayDistance ||
+           key == HdCyclesRenderSettingsTokens->bakeUdim)
+  {
+    const auto get = [&](const TfToken &setting) {
+      const auto it = _settingsMap.find(setting);
+      return it == _settingsMap.end() ? VtValue() : it->second;
+    };
+    const auto getFloat = [&](const TfToken &setting) {
+      return std::max(0.0f, VtValue::Cast<float>(get(setting)).GetWithDefault(0.0f));
+    };
+    BakeSettings bake;
+    bake.object = GetStringSetting(get(HdCyclesRenderSettingsTokens->bakeObject), "");
+    bake.instance = std::max(
+        0, VtValue::Cast<int>(get(HdCyclesRenderSettingsTokens->bakeInstance)).GetWithDefault(0));
+    bake.uvMap = GetStringSetting(get(HdCyclesRenderSettingsTokens->bakeUVMap), "");
+    bake.selectedToActive =
+        VtValue::Cast<bool>(get(HdCyclesRenderSettingsTokens->bakeSelectedToActive))
+            .GetWithDefault(false);
+    bake.sources = GetStringSetting(get(HdCyclesRenderSettingsTokens->bakeSource), "");
+    bake.cage = GetStringSetting(get(HdCyclesRenderSettingsTokens->bakeCageObject), "");
+    bake.cageExtrusion = getFloat(HdCyclesRenderSettingsTokens->bakeCageExtrusion);
+    bake.maxRayDistance = getFloat(HdCyclesRenderSettingsTokens->bakeMaxRayDistance);
+    bake.udim = std::max(
+        1001,
+        VtValue::Cast<int>(get(HdCyclesRenderSettingsTokens->bakeUdim)).GetWithDefault(1001));
+    _renderParam->SetBake(bake);
+  }
+  else if (key == HdCyclesRenderSettingsTokens->bakeNormalSpace) {
+    const std::string space = GetStringSetting(value, "tangent");
+    const int bakeNormalSpace = space == "world" ? 0 : space == "object" ? 1 : 2;
+    /* Output only: restart the render, so a finished one gets it too. */
+    if (_renderParam->bakeNormalSpace.exchange(bakeNormalSpace) != bakeNormalSpace) {
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->bakeNormalR ||
+           key == HdCyclesRenderSettingsTokens->bakeNormalG ||
+           key == HdCyclesRenderSettingsTokens->bakeNormalB)
+  {
+    static const std::string axes[] = {"pos_x", "pos_y", "pos_z", "neg_x", "neg_y", "neg_z"};
+    const int channel = key == HdCyclesRenderSettingsTokens->bakeNormalR ? 0 :
+                        key == HdCyclesRenderSettingsTokens->bakeNormalG ? 1 :
+                                                                           2;
+    const std::string axis = GetStringSetting(value, axes[channel]);
+    const auto found = std::find(std::begin(axes), std::end(axes), axis);
+    const int index = found != std::end(axes) ? int(found - std::begin(axes)) : channel;
+    /* Output only: restart the render, so a finished one gets it too. */
+    if (_renderParam->bakeNormalSwizzle[channel].exchange(index) != index) {
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->bakeMargin) {
+    const int bakeMargin = std::max(0, VtValue::Cast<int>(value).GetWithDefault(16));
+    /* Output only: restart the render, so a finished one gets it too. */
+    if (_renderParam->bakeMargin.exchange(bakeMargin) != bakeMargin) {
+      ++_settingsVersion;
+    }
   }
   else if (key == HdCyclesRenderSettingsTokens->shutterOpen ||
            key == HdCyclesRenderSettingsTokens->shutterClose)
@@ -860,9 +1951,18 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
      * diffuse surfaces. Cycles has no bounces without the replace factor. */
     const bool add = _fastGiMethod == "add";
     const float factor = _fastGi ? _aoFactor : 0.0f;
-    scene->integrator->set_ao_factor(add ? 0.0f : factor);
-    scene->integrator->set_ao_additive_factor(add ? factor : 0.0f);
-    scene->integrator->set_ao_bounces(_fastGi ? _aoBounces : 0);
+    Integrator *const integrator = scene->integrator;
+    const std::unique_ptr<Node> scratch = integrator->type->create(integrator->type);
+    Integrator &ao = static_cast<Integrator &>(*scratch);
+    ao.set_ao_factor(add ? 0.0f : factor);
+    ao.set_ao_additive_factor(add ? factor : 0.0f);
+    ao.set_ao_bounces(_fastGi ? _aoBounces : 0);
+    CopyChangedSockets(_renderParam.get(),
+                       integrator,
+                       ao,
+                       {integrator->type->find_input(ustring("ao_factor")),
+                        integrator->type->find_input(ustring("ao_additive_factor")),
+                        integrator->type->find_input(ustring("ao_bounces"))});
     ++_settingsVersion;
   }
   else {
@@ -878,9 +1978,56 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
                                   _settingsMap.count(HdCyclesRenderSettingsTokens->aoBounces) ||
                                   _settingsMap.count(HdCyclesRenderSettingsTokens->aoFactor);
       const SocketType *socket = node->type->find_input(socketName);
-      if (socket && !(fastGiSocket && fastGiAuthored)) {
-        SetNodeValue(node, *socket, value);
+      /* Set from the Shadow Catcher pass, like Blender (HdCyclesSession::SyncAovBindings). */
+      const bool approximateShadowCatcher = node == scene->film &&
+                                            socketName == "use_approximate_shadow_catcher";
+      /* Node sockets are not settings (CopyChangedSockets skips them), and copying one onto the
+       * scratch node would reference the shader without releasing it. */
+      const bool nodeSocket = socket && (socket->type == SocketType::NODE ||
+                                         socket->type == SocketType::NODE_ARRAY);
+      /* The viewport denoises with its own prefilter and quality (UpdateDenoiser below). */
+      const bool finalDenoiseSocket = node == scene->integrator && _renderParam->IsViewport() &&
+                                      (socketName == "denoiser_prefilter" ||
+                                       socketName == "denoiser_quality");
+      /* The viewport has its own adaptive sampling settings too (UpdateSampling below). */
+      const bool finalAdaptiveSocket = node == scene->integrator && _renderParam->IsViewport() &&
+                                       (socketName == "use_adaptive_sampling" ||
+                                        socketName == "adaptive_threshold" ||
+                                        socketName == "adaptive_min_samples");
+      /* Unset, motion blur follows the shutter (below), set once. */
+      const bool unsetMotionBlur = node == scene->integrator && socketName == "motion_blur" &&
+                                   value.IsEmpty();
+      if (socket && !nodeSocket && !(fastGiSocket && fastGiAuthored) &&
+          !approximateShadowCatcher && !finalDenoiseSocket && !finalAdaptiveSocket &&
+          !unsetMotionBlur)
+      {
+        /* Set on a scratch node, copied with the scene locked when it changes. */
+        const std::unique_ptr<Node> scratch = node->type->create(node->type);
+        if (value.IsEmpty()) {
+          scratch->set_default_value(*socket);
+          /* Karma's Volume Limit default, as on a new scene (HdCyclesSession::CreateSession). */
+          if (node == scene->integrator && socketName == "max_volume_bounce") {
+            static_cast<Integrator *>(scratch.get())->set_max_volume_bounce(0);
+          }
+        }
+        else {
+          /* From the current value: one SetNodeValue cannot convert (an unknown menu item)
+           * leaves the socket unchanged, as before the scratch node. */
+          scratch->set_value(*socket, *node, *socket);
+          SetNodeValue(scratch.get(), *socket, value);
+        }
+        CopyChangedSockets(_renderParam.get(), node, *scratch, {socket});
         ++_settingsVersion;
+
+        /* The render pass multiplies it by the exposure of the camera. */
+        if (node == scene->film && socketName == "exposure") {
+          _renderParam->SetFilmExposure(scene->film->get_exposure());
+        }
+
+        /* Karma priorities set the scene default when it is not authored (or no longer is). */
+        if (node == scene->integrator && socketName == "dielectric_default_priority") {
+          _renderParam->SetDielectricDefaultAuthored(!value.IsEmpty());
+        }
 
         /* The session overwrites the integrator sample subset with its own on every reset. */
         if (node == scene->integrator &&
@@ -895,40 +2042,206 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     }
   }
 
+  /* Without the Cycles Motion Blur setting, motion blur is on while the shutter is open, as in
+   * Karma: husk and the Houdini viewport send the camera's shutter as shutter:open / close.
+   * disableMotionBlur keeps it off, so the Vector pass still gets the motion (Cycles writes none
+   * with motion blur). shortcut: a shutter only on the camera (a host that sends no shutter
+   * settings) leaves it off; set it from the camera sync if one needs it. */
+  static const TfToken motionBlurSetting("cycles:integrator:motion_blur");
+  if ((key == motionBlurSetting || key == HdCyclesRenderSettingsTokens->shutterOpen ||
+       key == HdCyclesRenderSettingsTokens->shutterClose ||
+       key == HdCyclesRenderSettingsTokens->disableMotionBlur ||
+       key == HdCyclesRenderSettingsTokens->instantaneousShutter) &&
+      !_settingsMap.count(motionBlurSetting))
+  {
+    const auto shutter = _renderParam->GetShutterSetting();
+    Integrator *const integrator = scene->integrator;
+    const std::unique_ptr<Node> scratch = integrator->type->create(integrator->type);
+    static_cast<Integrator &>(*scratch).set_motion_blur(shutter &&
+                                                        shutter->second > shutter->first &&
+                                                        !_renderParam->IsMotionBlurDisabled());
+    if (CopyChangedSockets(_renderParam.get(),
+                           integrator,
+                           *scratch,
+                           {integrator->type->find_input(ustring("motion_blur"))}))
+    {
+      ++_settingsVersion;
+    }
+  }
+
   /* Motion blur on or off, or a new shutter: geometry and cameras need their motion steps. */
   if (_renderParam->GetMotionTimes() != motionTimes) {
     _renderParam->RequestResync(false, true);
   }
 
   if (TfStringStartsWith(key.GetString(), "cycles:integrator:denois") ||
+      key == HdCyclesRenderSettingsTokens->denoisingInputPasses ||
+      key == HdCyclesRenderSettingsTokens->previewDenoisingInputPasses ||
+      key == HdCyclesRenderSettingsTokens->previewDenoisingPrefilter ||
+      key == HdCyclesRenderSettingsTokens->previewDenoisingQuality ||
+      key == HdCyclesRenderSettingsTokens->previewDenoisingUpscaleQuality ||
       key == HdCyclesRenderSettingsTokens->houdiniViewport)
   {
-    UpdateDenoiser();
+    /* The menus have no socket of their own: restart the render when they change the passes, so
+     * the denoiser gets its passes from the start (and a finished render is denoised again). */
+    if (UpdateDenoiser() && (key == HdCyclesRenderSettingsTokens->denoisingInputPasses ||
+                             key == HdCyclesRenderSettingsTokens->previewDenoisingInputPasses ||
+                             key == HdCyclesRenderSettingsTokens->previewDenoisingPrefilter ||
+                             key == HdCyclesRenderSettingsTokens->previewDenoisingQuality ||
+                             key == HdCyclesRenderSettingsTokens->previewDenoisingUpscaleQuality))
+    {
+      ++_settingsVersion;
+    }
+  }
+  /* After the settings it reads: its own, the sample count, adaptive sampling, the denoiser and
+   * the viewport. The frame only matters with Animated Seed (Houdini sets it during playback). */
+  const bool samplingInput =
+      TfStringStartsWith(key.GetString(), "cycles:integrator:") ||
+      key == HdCyclesRenderSettingsTokens->samples ||
+      key == HdCyclesRenderSettingsTokens->autoScramblingDistance ||
+      key == HdCyclesRenderSettingsTokens->previewScramblingDistance ||
+      key == HdCyclesRenderSettingsTokens->usePreviewAdaptiveSampling ||
+      key == HdCyclesRenderSettingsTokens->previewAdaptiveThreshold ||
+      key == HdCyclesRenderSettingsTokens->previewAdaptiveMinSamples ||
+      key == HdCyclesRenderSettingsTokens->useAnimatedSeed ||
+      key == HdCyclesRenderSettingsTokens->denoisingInputPasses ||
+      key == HdCyclesRenderSettingsTokens->previewDenoisingInputPasses ||
+      key == HdCyclesRenderSettingsTokens->houdiniViewport ||
+      (key == HdCyclesRenderSettingsTokens->houdiniFrame &&
+       VtValue::Cast<bool>(GetRenderSetting(HdCyclesRenderSettingsTokens->useAnimatedSeed))
+           .GetWithDefault(false));
+  if (samplingInput && UpdateSampling()) {
+    ++_settingsVersion;
   }
 
   SendResync();
+
+  if (value.IsEmpty()) {
+    ApplyKarmaFallbacks(key);
+  }
 }
 
-void HdCyclesDelegate::UpdateDenoiser()
+void HdCyclesDelegate::ApplyKarmaFallbacks(const TfToken &key)
 {
-  Integrator *const integrator = _renderParam->session->scene->integrator;
+  for (const KarmaFallback &fallback : GetKarmaFallbacks()) {
+    if (fallback.cycles != key &&
+        std::find(fallback.karma.begin(), fallback.karma.end(), key) == fallback.karma.end())
+    {
+      continue;
+    }
+    /* An authored Cycles setting wins. */
+    const bool fromKarma = _karmaFallbacks.count(fallback.cycles) != 0;
+    if (_settingsMap.count(fallback.cycles) && !fromKarma) {
+      continue;
+    }
+    const auto first = _settingsMap.find(fallback.karma.front());
+    const VtValue value = fallback.value(
+        _settingsMap, first == _settingsMap.end() ? VtValue() : first->second);
+    if (value.IsEmpty() && !fromKarma) {
+      continue;
+    }
+    /* Empty resets it to the Cycles default. Setting it erases it from _karmaFallbacks. */
+    SetRenderSetting(fallback.cycles, value);
+    if (!value.IsEmpty()) {
+      _karmaFallbacks.insert(fallback.cycles);
+    }
+  }
+}
 
-  /* The sockets set for DLSS, from their settings when it is not used. */
-  for (const char *name : {"denoiser_type",
-                           "denoiser_passes",
-                           "denoise_start_sample",
-                           "denoiser_quality",
-                           "denoiser_upscale_factor",
-                           "scrambling_distance"})
+void HdCyclesDelegate::UpdateDicing()
+{
+  // Blender's Subdivision panel and Simplify, with Blender's defaults and limits
+  const auto get = [&](const TfToken &setting, const auto fallback) {
+    const auto it = _settingsMap.find(setting);
+    return it == _settingsMap.end() ?
+               fallback :
+               VtValue::Cast<decltype(fallback)>(it->second).GetWithDefault(fallback);
+  };
+  HdCyclesSession::DicingSettings dicing;
+  dicing.rate = std::max(0.1f, get(HdCyclesRenderSettingsTokens->dicingRate, 1.0f));
+  dicing.previewRate = std::max(0.1f, get(HdCyclesRenderSettingsTokens->previewDicingRate, 8.0f));
+  dicing.maxLevel = std::clamp(get(HdCyclesRenderSettingsTokens->maxSubdivisions, 12), 0, 16);
+  dicing.offscreenScale = std::max(1.0f,
+                                   get(HdCyclesRenderSettingsTokens->offscreenDicingScale, 4.0f));
+  if (const auto it = _settingsMap.find(HdCyclesRenderSettingsTokens->dicingCamera);
+      it != _settingsMap.end())
   {
+    dicing.camera = GetStringSetting(it->second, "");
+  }
+  dicing.simplify = get(HdCyclesRenderSettingsTokens->useSimplify, false);
+  dicing.simplifyLevel = std::max(
+      0, get(HdCyclesRenderSettingsTokens->simplifySubdivisionRender, 6));
+  dicing.previewSimplifyLevel = std::max(
+      0, get(HdCyclesRenderSettingsTokens->simplifySubdivision, 6));
+  dicing.previewVolumeResolution = std::clamp(
+      get(HdCyclesRenderSettingsTokens->volumeResolution, 1.0f), 0.0f, 1.0f);
+  _renderParam->SetDicing(dicing);
+
+  // Blender's Simplify > Culling, with Blender's defaults
+  HdCyclesSession::CullSettings culling;
+  culling.simplify = dicing.simplify;
+  culling.useCameraCull = get(HdCyclesRenderSettingsTokens->useCameraCull, false);
+  culling.useDistanceCull = get(HdCyclesRenderSettingsTokens->useDistanceCull, false);
+  culling.cameraCullMargin = std::max(
+      0.0f, get(HdCyclesRenderSettingsTokens->cameraCullMargin, 0.1f));
+  culling.distanceCullMargin = std::max(
+      0.0f, get(HdCyclesRenderSettingsTokens->distanceCullMargin, 50.0f));
+  _renderParam->SetCulling(culling);
+}
+
+bool HdCyclesDelegate::UpdateDenoiser()
+{
+  Integrator *const target = _renderParam->session->scene->integrator;
+  std::vector<const SocketType *> sockets;
+  for (const char *name : kDenoiserSockets) {
+    sockets.push_back(target->type->find_input(ustring(name)));
+  }
+  /* Computed on a scratch integrator, copied with the scene locked when they change. */
+  const std::unique_ptr<Node> scratch = target->type->create(target->type);
+  SetDenoiserSockets(static_cast<Integrator *>(scratch.get()));
+  return CopyChangedSockets(_renderParam.get(), target, *scratch, sockets);
+}
+
+void HdCyclesDelegate::SetDenoiserSockets(Integrator *integrator)
+{
+  /* The sockets set for DLSS, from their settings when it is not used. Like Blender, the
+   * viewport has a prefilter and quality of its own, by default Fast and Balanced (Blender's
+   * preview_denoising_prefilter and preview_denoising_quality), final renders Accurate and
+   * High. */
+  const bool viewport = _renderParam->IsViewport();
+  for (const char *name : kDenoiserSockets) {
     const SocketType *socket = integrator->type->find_input(ustring(name));
-    const auto setting = _settingsMap.find(TfToken(std::string("cycles:integrator:") + name));
+    const std::string socketName = name;
+    const bool prefilter = socketName == "denoiser_prefilter";
+    const bool previewSetting = viewport && (prefilter || socketName == "denoiser_quality");
+    const TfToken key = !previewSetting ? TfToken("cycles:integrator:" + socketName) :
+                        prefilter       ? HdCyclesRenderSettingsTokens->previewDenoisingPrefilter :
+                                          HdCyclesRenderSettingsTokens->previewDenoisingQuality;
+    const auto setting = _settingsMap.find(key);
+    /* Blender's viewport default also when the authored value cannot be converted. */
+    if (previewSetting) {
+      SetNodeValue(integrator, *socket, VtValue(std::string(prefilter ? "fast" : "balanced")));
+    }
     if (setting != _settingsMap.end()) {
       SetNodeValue(integrator, *socket, setting->second);
     }
-    else {
+    else if (!previewSetting) {
       integrator->set_default_value(*socket);
     }
+  }
+  /* Blender's denoising input passes menu, Albedo in the viewport and Albedo and Normal for
+   * final renders by default, unless the passes socket is authored. */
+  if (!_settingsMap.count(TfToken("cycles:integrator:denoiser_passes"))) {
+    const auto it = _settingsMap.find(
+        viewport ? HdCyclesRenderSettingsTokens->previewDenoisingInputPasses :
+                   HdCyclesRenderSettingsTokens->denoisingInputPasses);
+    const std::string passes = it != _settingsMap.end() ? GetStringSetting(it->second, "") :
+                               viewport                 ? "albedo" :
+                                                          "albedo_normal";
+    integrator->set_denoiser_passes(passes == "none"   ? DENOISER_PASS_NONE :
+                                    passes == "albedo" ? DENOISER_PASS_ALBEDO :
+                                                         DENOISER_PASS_ALBEDO |
+                                                             DENOISER_PASS_NORMAL);
   }
   if (integrator->get_denoiser_type() != DENOISER_DLSS) {
     return;
@@ -937,7 +2250,23 @@ void HdCyclesDelegate::UpdateDenoiser()
   /* Like Blender, DLSS only denoises interactive renders. It needs an NVIDIA RTX GPU and a
    * driver with the DLSS Ray Reconstruction runtime (620 or newer). */
   const DeviceInfo &device = _renderParam->session->params.denoise_device;
-  if (!_renderParam->IsViewport() || !(device.denoisers & DENOISER_DLSS)) {
+  /* The device list's DLSS bit is only a candidate (device/cuda/device.cpp): ask the driver,
+   * once per GPU (cached), when DLSS is picked. Not under the scene lock (a scratch integrator,
+   * UpdateDenoiser). With several GPUs every one must pass, since any of them may denoise. */
+  const auto dlssSupported = [](const DeviceInfo &info) {
+    if (!(info.denoisers & DENOISER_DLSS)) {
+      return false;
+    }
+    if (info.multi_devices.empty()) {
+      return Denoiser::is_device_supported(DENOISER_DLSS, info);
+    }
+    return std::all_of(
+        info.multi_devices.begin(), info.multi_devices.end(), [](const DeviceInfo &sub) {
+          return (sub.denoisers & DENOISER_DLSS) &&
+                 Denoiser::is_device_supported(DENOISER_DLSS, sub);
+        });
+  };
+  if (!_renderParam->IsViewport() || !dlssSupported(device)) {
     const DenoiserType fallback = _renderParam->IsViewport() ?
                                       Denoiser::automatic_viewport_denoiser_type(device) :
                                       DENOISER_OPENIMAGEDENOISE;
@@ -953,18 +2282,161 @@ void HdCyclesDelegate::UpdateDenoiser()
     return;
   }
 
-  /* What Blender's viewport sets for DLSS. Every sample is denoised, at full resolution: the
-   * output driver only writes full resolution passes, which the other AOVs need.
-   * shortcut: no upscale modes, add them when the output driver can write upscaled AOVs. */
+  /* What Blender's viewport sets for DLSS, plus the specular hit distance guide. Every sample is
+   * denoised. */
   integrator->set_denoiser_passes(DENOISER_PASS_ALBEDO | DENOISER_PASS_SPECULAR_ALBEDO |
                                   DENOISER_PASS_NORMAL | DENOISER_PASS_ROUGHNESS |
                                   DENOISER_PASS_DEPTH | DENOISER_PASS_BACKWARD_MOTION |
-                                  DENOISER_PASS_SPECULAR_MOTION);
+                                  DENOISER_PASS_SPECULAR_MOTION |
+                                  DENOISER_PASS_SPECULAR_HIT_DISTANCE);
   integrator->set_denoise_start_sample(0);
-  integrator->set_denoiser_quality(DENOISER_QUALITY_HIGH);
-  integrator->set_denoiser_upscale_factor(1.0f);
-  /* DLSS accumulates 1 sample renders, which scrambling makes too different. */
-  integrator->set_scrambling_distance(1.0f);
+  /* Blender's viewport Upscale Mode (sync.cpp), None by default: path trace at 1 / factor of the
+   * resolution, DLSS upscales the color, the output driver upsamples the other AOVs (nearest). */
+  const auto upscale = _settingsMap.find(
+      HdCyclesRenderSettingsTokens->previewDenoisingUpscaleQuality);
+  const std::string mode = upscale != _settingsMap.end() ? GetStringSetting(upscale->second, "") :
+                                                           "none";
+  float factor = 1.0f;
+  DenoiserQuality quality = DENOISER_QUALITY_HIGH;
+  if (mode == "quality") {
+    factor = 1.5f;
+  }
+  else if (mode == "balanced") {
+    factor = 1.0f / 0.58f;
+    quality = DENOISER_QUALITY_BALANCED;
+  }
+  else if (mode == "performance") {
+    factor = 2.0f;
+    quality = DENOISER_QUALITY_FAST;
+  }
+  else if (mode == "ultra_performance") {
+    factor = 3.0f;
+    quality = DENOISER_QUALITY_FAST;
+  }
+  integrator->set_denoiser_quality(quality);
+  integrator->set_denoiser_upscale_factor(factor);
+}
+
+bool HdCyclesDelegate::UpdateSampling()
+{
+  Session *const session = _renderParam->session;
+  Integrator *const integrator = session->scene->integrator;
+  const bool viewport = _renderParam->IsViewport();
+  const auto find = [&](const TfToken &key) {
+    const auto it = _settingsMap.find(key);
+    return it == _settingsMap.end() ? VtValue() : it->second;
+  };
+  const auto enabled = [&](const TfToken &key) {
+    return VtValue::Cast<bool>(find(key)).GetWithDefault(false);
+  };
+
+  /* Like Blender's sync_integrator, the viewport has its own adaptive sampling toggle, threshold
+   * and min samples, final renders the integrator's sockets. Unauthored, the toggle and min
+   * samples are the socket defaults (the UI's too, rendersettings2ds.py load_sockets). */
+  const char *const adaptiveNames[] = {
+      "use_adaptive_sampling", "adaptive_threshold", "adaptive_min_samples"};
+  const TfToken previewAdaptive[] = {HdCyclesRenderSettingsTokens->usePreviewAdaptiveSampling,
+                                     HdCyclesRenderSettingsTokens->previewAdaptiveThreshold,
+                                     HdCyclesRenderSettingsTokens->previewAdaptiveMinSamples};
+  const TfToken finalAdaptive[] = {HdCyclesRenderSettingsTokens->useAdaptiveSampling,
+                                   HdCyclesRenderSettingsTokens->adaptiveThreshold,
+                                   HdCyclesRenderSettingsTokens->adaptiveMinSamples};
+  const std::unique_ptr<Node> adaptive = integrator->type->create(integrator->type);
+  /* Blender's viewport default, no socket: keep it equal to cycles:preview_adaptive_threshold in
+   * SESSION_SETTINGS (rendersettings2ds.py), the UI default. */
+  constexpr float previewAdaptiveThreshold = 0.1f;
+  if (viewport) {
+    static_cast<Integrator *>(adaptive.get())->set_adaptive_threshold(previewAdaptiveThreshold);
+  }
+  std::vector<const SocketType *> adaptiveSockets;
+  for (int i = 0; i < 3; i++) {
+    const SocketType *socket = integrator->type->find_input(ustring(adaptiveNames[i]));
+    adaptiveSockets.push_back(socket);
+    const VtValue value = find(viewport ? previewAdaptive[i] : finalAdaptive[i]);
+    if (!value.IsEmpty()) {
+      SetNodeValue(adaptive.get(), *socket, value);
+    }
+  }
+  const bool adaptiveChanged = CopyChangedSockets(
+      _renderParam.get(), integrator, *adaptive, adaptiveSockets);
+
+  /* Blender's Automatic pattern, the default (sync.cpp sync_integrator). */
+  SamplingPattern pattern = viewport ? SAMPLING_PATTERN_BLUE_NOISE_FIRST :
+                                       SAMPLING_PATTERN_BLUE_NOISE_PURE;
+  const std::string patternName = GetStringSetting(
+      find(HdCyclesRenderSettingsTokens->samplingPattern), "automatic");
+  const NodeEnum *patterns =
+      integrator->type->find_input(ustring("sampling_pattern"))->enum_values;
+  if (patternName != "automatic" && patterns->exists(ustring(patternName))) {
+    pattern = SamplingPattern((*patterns)[ustring(patternName)]);
+  }
+
+  /* Scrambling distance, automatic from the sample count, only for the Classic (Tabulated Sobol)
+   * pattern and in the viewport only with its Viewport toggle. DLSS accumulates 1 sample renders,
+   * which scrambling makes too different. */
+  float scrambling = 1.0f;
+  bool aaSamplesChanged = false;
+  if (!((viewport && !enabled(HdCyclesRenderSettingsTokens->previewScramblingDistance)) ||
+        pattern != SAMPLING_PATTERN_TABULATED_SOBOL ||
+        (integrator->get_use_denoise() && integrator->get_denoiser_type() == DENOISER_DLSS)))
+  {
+    scrambling = std::max(
+        0.0f,
+        VtValue::Cast<float>(find(HdCyclesRenderSettingsTokens->scramblingDistance))
+            .GetWithDefault(1.0f));
+    if (enabled(HdCyclesRenderSettingsTokens->autoScramblingDistance)) {
+      int samples = session->params.samples;
+      if (samples == 0) {
+        samples = 4096;
+      }
+      if (integrator->get_use_adaptive_sampling()) {
+        /* The automatic min samples depend on the sample count, which the session sets on
+         * reset: set it here (and restart) so they are known now. Read unlocked, like
+         * CopyChangedSockets: the session thread writes the same count. */
+        aaSamplesChanged = integrator->get_aa_samples() != session->params.samples;
+        if (aaSamplesChanged) {
+          /* Locked only to write: the lock stalls during scene updates and makes them redo. */
+          const SceneLock lock(_renderParam.get());
+          integrator->set_aa_samples(session->params.samples);
+        }
+        /* 0 when adaptive sampling is off for the denoiser upscale. */
+        samples = std::max(1, std::min(samples, integrator->get_adaptive_sampling().min_samples));
+      }
+      scrambling *= 4.0f / sqrtf(float(samples));
+    }
+  }
+
+  /* Animated seed: a seed per frame, and per subframe. */
+  int seed = VtValue::Cast<int>(find(HdCyclesRenderSettingsTokens->seed)).GetWithDefault(0);
+  if (enabled(HdCyclesRenderSettingsTokens->useAnimatedSeed)) {
+    double frame = VtValue::Cast<double>(find(HdCyclesRenderSettingsTokens->houdiniFrame))
+                       .GetWithDefault(0.0);
+    /* A whole frame from time * fps rounding (2.9999999) is that frame, not a subframe. */
+    if (std::abs(frame - std::round(frame)) < 1e-4) {
+      frame = std::round(frame);
+    }
+    const int cfra = int(std::floor(frame));
+    const float subframe = float(frame - cfra);
+    uint animatedSeed = hash_uint2(uint(cfra), uint(seed));
+    if (subframe != 0.0f) {
+      animatedSeed += hash_uint2(uint(int(subframe * float(INT_MAX))), uint(seed));
+    }
+    seed = int(animatedSeed);
+  }
+
+  const bool changed = integrator->get_sampling_pattern() != pattern ||
+                       integrator->get_scrambling_distance() != scrambling ||
+                       integrator->get_seed() != seed || aaSamplesChanged;
+  if (changed) {
+    /* The session thread reads the integrator with the scene locked. */
+    const SceneLock lock(_renderParam.get());
+    integrator->set_sampling_pattern(pattern);
+    integrator->set_scrambling_distance(scrambling);
+    integrator->set_seed(seed);
+    LOG_INFO << "Sampling pattern " << (*patterns)[int(pattern)] << ", scrambling distance "
+             << scrambling << ", seed " << seed;
+  }
+  return changed || adaptiveChanged;
 }
 
 void HdCyclesDelegate::UpdateWorld()
@@ -1049,6 +2521,9 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
   if (key == HdCyclesRenderSettingsTokens->stageMetersPerUnit) {
     return VtValue(_renderParam->GetStageMetersPerUnit());
   }
+  if (key == HdCyclesRenderSettingsTokens->stageUpAxis) {
+    return VtValue(_renderParam->GetStageUpAxis());
+  }
   if (key == HdCyclesRenderSettingsTokens->device) {
     return VtValue(TfToken(Device::string_from_type(session->params.device.type)));
   }
@@ -1063,6 +2538,21 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
   }
   if (key == HdCyclesRenderSettingsTokens->curveShape) {
     return VtValue(TfToken(scene->params.hair_shape == CURVE_THICK ? "thick" : "ribbon"));
+  }
+  if (key == HdCyclesRenderSettingsTokens->tileSize) {
+    return VtValue(session->params.tile_size);
+  }
+  if (key == HdCyclesRenderSettingsTokens->pixelSize) {
+    return VtValue(TfToken(std::to_string(session->params.pixel_size)));
+  }
+  if (key == HdCyclesRenderSettingsTokens->useSpatialSplits) {
+    return VtValue(scene->params.use_bvh_spatial_split);
+  }
+  if (key == HdCyclesRenderSettingsTokens->useCompactBvh) {
+    return VtValue(scene->params.use_bvh_compact_structure);
+  }
+  if (key == HdCyclesRenderSettingsTokens->curveSubdivisions) {
+    return VtValue(scene->params.hair_subdivisions);
   }
   if (key == HdCyclesRenderSettingsTokens->timeLimit) {
     return VtValue(session->params.time_limit);
@@ -1113,6 +2603,9 @@ bool HdCyclesDelegate::InvokeCommand(const TfToken &command, const HdCommandArgs
   /* Shaders add their images again when compiled without an image handle, and the image manager
    * loads the files that changed on disk since they were loaded (OIIOImageLoader::equals). OSL
    * holds handles of its own. */
+#ifdef WITH_HOUDINI_IMAGES
+  HdCycles::ForgetHoudiniOpImages();
+#endif
   const SceneLock lock(_renderParam.get());
   lock.scene->osl_manager->free_textures(lock.scene);
   for (Shader *shader : lock.scene->shaders) {
@@ -1124,6 +2617,7 @@ bool HdCyclesDelegate::InvokeCommand(const TfToken &command, const HdCommandArgs
       }
     }
     shader->tag_update(lock.scene);
+    RequestDisplacementResync(_renderParam.get(), shader);
   }
   /* Restart the render, see Update(). */
   ++_settingsVersion;

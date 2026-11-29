@@ -23,7 +23,10 @@
 #  include "util/path.h"
 #  include "util/progress.h"
 #  include "util/task.h"
+#  include "util/tbb.h"
 #  include "util/time.h"
+
+#  include <cstdlib>
 
 #  define __KERNEL_OPTIX__
 #  include "kernel/device/optix/globals.h"
@@ -109,6 +112,7 @@ OptiXDevice::~OptiXDevice()
   /* Make CUDA context current. */
   const CUDAContextScope scope(this);
 
+  bvh_build_temp_mem.reset();
   free_bvh_memory_delayed();
 
   sbt_data.free();
@@ -1342,12 +1346,15 @@ bool OptiXDevice::build_optix_bvh(BVHOptiX *bvh,
                                   const OptixBuildInput &build_input,
                                   const uint16_t num_motion_steps)
 {
-  /* Allocate and build acceleration structures only one at a time, to prevent parallel builds
-   * from running out of memory (since both original and compacted acceleration structure memory
-   * may be allocated at the same time for the duration of this function). The builds would
-   * otherwise happen on the same CUDA stream anyway. */
-  static thread_mutex mutex;
-  thread_scoped_lock lock(mutex);
+  /* Allocate and build acceleration structures only one at a time per device, to prevent
+   * parallel builds from running out of memory (since both original and compacted acceleration
+   * structure memory may be allocated at the same time for the duration of this function). The
+   * builds would otherwise happen on the same CUDA stream anyway. Each device has its own memory
+   * and stream, so devices build at the same time. CYCLES_OPTIX_GLOBAL_BVH_LOCK restores one
+   * lock shared by all devices, as a reference. */
+  static thread_mutex global_mutex;
+  static const bool global_lock = getenv("CYCLES_OPTIX_GLOBAL_BVH_LOCK") != nullptr;
+  thread_scoped_lock lock(global_lock ? global_mutex : bvh_build_mutex);
 
   const CUDAContextScope scope(this);
 
@@ -1380,11 +1387,36 @@ bool OptiXDevice::build_optix_bvh(BVHOptiX *bvh,
 
   optix_assert(optixAccelComputeMemoryUsage(context, &options, &build_input, 1, &sizes));
 
-  /* Allocate required output buffers. */
-  device_only_memory<char> temp_mem(this, "optix temp as build mem", true);
-  temp_mem.alloc_to_device(align_up(sizes.tempSizeInBytes, 8) + 8);
+  /* Allocate required output buffers. The temporary memory is reused by the following builds
+   * of this update unless CYCLES_OPTIX_BVH_TEMP_PER_BUILD asks for one allocation per build as
+   * a reference. Every build below synchronizes before returning, so a later build never
+   * overwrites temporary memory that a previous build still uses. */
+  static const bool temp_per_build = getenv("CYCLES_OPTIX_BVH_TEMP_PER_BUILD") != nullptr;
+  const size_t temp_size = align_up(sizes.tempSizeInBytes, 8) + 8;
+  /* Only small temporary buffers are kept for reuse: reuse pays off for many small builds, and a
+   * large buffer kept until the end of the stage would raise the device memory peak. */
+  constexpr size_t max_reused_temp_size = size_t(64) << 20;
+  const bool reuse_temp = !temp_per_build && temp_size <= max_reused_temp_size;
+  device_only_memory<char> local_temp_mem(this, "optix temp as build mem", true);
+  device_only_memory<char> *temp_mem_ptr = &local_temp_mem;
+  if (!reuse_temp) {
+    local_temp_mem.alloc_to_device(temp_size);
+  }
+  else {
+    if (!bvh_build_temp_mem) {
+      bvh_build_temp_mem = make_unique<device_only_memory<char>>(
+          this, "optix temp as build mem", true);
+    }
+    /* Grow only. */
+    bvh_build_temp_mem->alloc_to_device(temp_size, false);
+    temp_mem_ptr = bvh_build_temp_mem.get();
+  }
+  device_only_memory<char> &temp_mem = *temp_mem_ptr;
   if (!temp_mem.device_pointer) {
     /* Make sure temporary memory allocation succeeded. */
+    if (reuse_temp) {
+      bvh_build_temp_mem.reset();
+    }
     return false;
   }
 
@@ -1434,6 +1466,9 @@ bool OptiXDevice::build_optix_bvh(BVHOptiX *bvh,
 
     /* Temporary memory is no longer needed, so free it now to make space. */
     temp_mem.free();
+    if (reuse_temp) {
+      bvh_build_temp_mem.reset();
+    }
 
     /* There is no point compacting if the size does not change. */
     if (compacted_size < sizes.outputSizeInBytes) {
@@ -1528,73 +1563,100 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
         aabb_data.alloc(num_segments * num_motion_steps);
       }
 
+      /* Position of the first segment of each curve in the serial order. The vertices of a curve
+       * follow the vertices of all previous curves: one more than its segments for linear curves
+       * and three more for Catmull-Rom curves (the duplicated end points). Knowing these, every
+       * curve is written at the same positions as in a serial loop over the curves, so curves
+       * can be filled in parallel and the build input is unchanged. */
+      const size_t num_curves = hair->num_curves();
+      vector<size_t> curve_segment_start(num_curves);
+      {
+        size_t segment_index = 0;
+        for (size_t curve_index = 0; curve_index < num_curves; ++curve_index) {
+          curve_segment_start[curve_index] = segment_index;
+          segment_index += max(hair->get_curve(curve_index).num_segments(), 0);
+        }
+        assert(segment_index == num_segments);
+      }
+      const size_t extra_vertices_per_curve = (hair->curve_shape == CURVE_THICK_LINEAR) ? 1 : 3;
+
       /* Get AABBs for each motion step. */
       for (size_t step = 0; step < num_motion_steps; ++step) {
         const packed_float3 *keys = attr_P->data_at_time_step<packed_float3>(step,
                                                                              num_motion_steps);
         const float *curve_radius_step = attr_R->data_at_time_step<float>(step, num_motion_steps);
 
-        if (hair->curve_shape == CURVE_THICK || hair->curve_shape == CURVE_THICK_LINEAR) {
-          for (size_t curve_index = 0, segment_index = 0, vertex_index = step * num_vertices;
-               curve_index < hair->num_curves();
-               ++curve_index)
-          {
-            const Hair::Curve curve = hair->get_curve(curve_index);
+        /* Each curve writes only its own segments and vertices; isolate the loop so a worker
+         * waiting for it does not pick up another geometry's build task. */
+        isolate_task([&]() {
+          parallel_for(
+              blocked_range<size_t>(0, num_curves, 1024), [&](const blocked_range<size_t> &r) {
+                if (hair->curve_shape == CURVE_THICK || hair->curve_shape == CURVE_THICK_LINEAR) {
+                  for (size_t curve_index = r.begin(); curve_index != r.end(); ++curve_index) {
+                    const Hair::Curve curve = hair->get_curve(curve_index);
+                    size_t segment_index = curve_segment_start[curve_index];
+                    size_t vertex_index = step * num_vertices + segment_index +
+                                          curve_index * extra_vertices_per_curve;
 
-            if (hair->curve_shape == CURVE_THICK_LINEAR) {
-              const int first_key_index = curve.first_key;
+                    if (hair->curve_shape == CURVE_THICK_LINEAR) {
+                      const int first_key_index = curve.first_key;
 
-              for (int k = 0; k < curve.num_segments(); ++k) {
-                if (step == 0) {
-                  index_data[segment_index++] = vertex_index;
+                      for (int k = 0; k < curve.num_segments(); ++k) {
+                        if (step == 0) {
+                          index_data[segment_index++] = vertex_index;
+                        }
+                        vertex_data[vertex_index++] = make_float4(
+                            float3(keys[first_key_index + k]),
+                            curve_radius_step[first_key_index + k]);
+                      }
+
+                      const int last_key_index = first_key_index + curve.num_keys - 1;
+                      vertex_data[vertex_index++] = make_float4(float3(keys[last_key_index]),
+                                                                curve_radius_step[last_key_index]);
+                    }
+                    else {
+                      const int first_key_index = curve.first_key;
+                      vertex_data[vertex_index++] = make_float4(
+                          float3(keys[first_key_index]), curve_radius_step[first_key_index]);
+
+                      for (int k = 0; k < curve.num_segments(); ++k) {
+                        if (step == 0) {
+                          index_data[segment_index++] = vertex_index - 1;
+                        }
+                        vertex_data[vertex_index++] = make_float4(
+                            float3(keys[first_key_index + k]),
+                            curve_radius_step[first_key_index + k]);
+                      }
+
+                      const int last_key_index = first_key_index + curve.num_keys - 1;
+                      vertex_data[vertex_index++] = make_float4(float3(keys[last_key_index]),
+                                                                curve_radius_step[last_key_index]);
+                      vertex_data[vertex_index++] = make_float4(float3(keys[last_key_index]),
+                                                                curve_radius_step[last_key_index]);
+                    }
+                  }
                 }
-                vertex_data[vertex_index++] = make_float4(float3(keys[first_key_index + k]),
-                                                          curve_radius_step[first_key_index + k]);
-              }
+                else {
+                  for (size_t curve_index = r.begin(); curve_index != r.end(); ++curve_index) {
+                    const Hair::Curve curve = hair->get_curve(curve_index);
+                    size_t i = curve_segment_start[curve_index];
 
-              const int last_key_index = first_key_index + curve.num_keys - 1;
-              vertex_data[vertex_index++] = make_float4(float3(keys[last_key_index]),
-                                                        curve_radius_step[last_key_index]);
-            }
-            else {
-              const int first_key_index = curve.first_key;
-              vertex_data[vertex_index++] = make_float4(float3(keys[first_key_index]),
-                                                        curve_radius_step[first_key_index]);
+                    for (int segment = 0; segment < curve.num_segments(); ++segment, ++i) {
+                      BoundBox bounds = BoundBox::empty;
+                      curve.bounds_grow(segment, keys, curve_radius_step, bounds);
 
-              for (int k = 0; k < curve.num_segments(); ++k) {
-                if (step == 0) {
-                  index_data[segment_index++] = vertex_index - 1;
+                      const size_t index = step * num_segments + i;
+                      aabb_data[index].minX = bounds.min.x;
+                      aabb_data[index].minY = bounds.min.y;
+                      aabb_data[index].minZ = bounds.min.z;
+                      aabb_data[index].maxX = bounds.max.x;
+                      aabb_data[index].maxY = bounds.max.y;
+                      aabb_data[index].maxZ = bounds.max.z;
+                    }
+                  }
                 }
-                vertex_data[vertex_index++] = make_float4(float3(keys[first_key_index + k]),
-                                                          curve_radius_step[first_key_index + k]);
-              }
-
-              const int last_key_index = first_key_index + curve.num_keys - 1;
-              vertex_data[vertex_index++] = make_float4(float3(keys[last_key_index]),
-                                                        curve_radius_step[last_key_index]);
-              vertex_data[vertex_index++] = make_float4(float3(keys[last_key_index]),
-                                                        curve_radius_step[last_key_index]);
-            }
-          }
-        }
-        else {
-          for (size_t curve_index = 0, i = 0; curve_index < hair->num_curves(); ++curve_index) {
-            const Hair::Curve curve = hair->get_curve(curve_index);
-
-            for (int segment = 0; segment < curve.num_segments(); ++segment, ++i) {
-              BoundBox bounds = BoundBox::empty;
-              curve.bounds_grow(segment, keys, curve_radius_step, bounds);
-
-              const size_t index = step * num_segments + i;
-              aabb_data[index].minX = bounds.min.x;
-              aabb_data[index].minY = bounds.min.y;
-              aabb_data[index].minZ = bounds.min.z;
-              aabb_data[index].maxX = bounds.max.x;
-              aabb_data[index].maxY = bounds.max.y;
-              aabb_data[index].maxZ = bounds.max.z;
-            }
-          }
-        }
+              });
+        });
       }
 
       /* Upload AABB data to GPU. */
@@ -1814,6 +1876,7 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
 
     /* Calculate total motion transform size and allocate memory for them. */
     size_t motion_transform_offset = 0;
+    array<uint8_t> motion_transform_host;
     if (pipeline_options.usesMotionBlur) {
       size_t total_motion_transform_size = 0;
       for (Object *const ob : bvh->objects) {
@@ -1829,8 +1892,20 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
 
       assert(bvh_optix->motion_transform_data->device == this);
       bvh_optix->motion_transform_data->alloc_to_device(total_motion_transform_size);
+      /* Fill all motion transforms on the host and upload them with a single copy, instead of
+       * one small synchronous copy per object. */
+      motion_transform_host.resize(total_motion_transform_size);
     }
 
+    /* Assign instance slots and motion transform offsets in object order, then fill them in
+     * parallel: each object only writes its own instance and motion transform. */
+    struct InstanceSlot {
+      Object *ob;
+      OptixTraversableHandle handle;
+      size_t motion_transform_offset;
+    };
+    vector<InstanceSlot> slots;
+    slots.reserve(bvh->objects.size());
     for (Object *ob : bvh->objects) {
       /* Skip non-traceable objects. */
       if (!ob->is_traceable()) {
@@ -1838,152 +1913,170 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
       }
 
       BVHOptiX *const blas = static_cast<BVHOptiX *>(ob->get_geometry()->bvh.get());
-      OptixTraversableHandle handle = blas->traversable_handle;
+      const OptixTraversableHandle handle = blas->traversable_handle;
       if (handle == 0) {
         continue;
       }
 
-      OptixInstance &instance = instances[num_instances++];
-      memset(&instance, 0, sizeof(instance));
-
-      /* Clear transform to identity matrix. */
-      instance.transform[0] = 1.0f;
-      instance.transform[5] = 1.0f;
-      instance.transform[10] = 1.0f;
-
-      /* Set user instance ID to object index. */
-      instance.instanceId = ob->get_device_index();
-
-      /* Add some of the object visibility bits to the mask.
-       * __prim_visibility contains the combined visibility bits of all instances, so is not
-       * reliable if they differ between instances. But the OptiX visibility mask can only contain
-       * 8 bits, so have to trade-off here and select just a few important ones.
-       */
-      instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
-
-      /* Have to have at least one bit in the mask, or else instance would always be culled. */
-      if (0 == instance.visibilityMask) {
-        instance.visibilityMask = 0xFF;
+      size_t offset = SIZE_MAX;
+      if (pipeline_options.usesMotionBlur && ob->use_motion()) {
+        const size_t motion_keys = max(ob->get_motion().size(), (size_t)2) - 2;
+        const size_t motion_transform_size = sizeof(OptixSRTMotionTransform) +
+                                             motion_keys * sizeof(OptixSRTData);
+        offset = align_up(motion_transform_offset, OPTIX_TRANSFORM_BYTE_ALIGNMENT);
+        motion_transform_offset = offset + motion_transform_size;
+        assert(motion_transform_offset <= motion_transform_host.size());
       }
+      slots.push_back({ob, handle, offset});
+    }
+    num_instances = (unsigned int)slots.size();
 
-      if (ob->get_geometry()->is_hair()) {
-        const Hair *hair = static_cast<const Hair *>(ob->get_geometry());
-        if (hair->curve_shape == CURVE_RIBBON) {
-          instance.sbtOffset = PG_HITD_CURVE_RIBBON - PG_HITD;
+    parallel_for(blocked_range<size_t>(0, slots.size(), 64), [&](const blocked_range<size_t> &r) {
+      for (size_t slot_index = r.begin(); slot_index != r.end(); slot_index++) {
+        const InstanceSlot &slot = slots[slot_index];
+        Object *ob = slot.ob;
+        const OptixTraversableHandle handle = slot.handle;
+        OptixInstance &instance = instances[slot_index];
+        memset(&instance, 0, sizeof(instance));
 
-          /* Also skip curve ribbons in local trace calls. */
+        /* Clear transform to identity matrix. */
+        instance.transform[0] = 1.0f;
+        instance.transform[5] = 1.0f;
+        instance.transform[10] = 1.0f;
+
+        /* Set user instance ID to object index. */
+        instance.instanceId = ob->get_device_index();
+
+        /* Add some of the object visibility bits to the mask.
+         * __prim_visibility contains the combined visibility bits of all instances, so is not
+         * reliable if they differ between instances. But the OptiX visibility mask can only
+         * contain 8 bits, so have to trade-off here and select just a few important ones.
+         */
+        instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
+
+        /* Have to have at least one bit in the mask, or else instance would always be culled. */
+        if (0 == instance.visibilityMask) {
+          instance.visibilityMask = 0xFF;
+        }
+
+        if (ob->get_geometry()->is_hair()) {
+          const Hair *hair = static_cast<const Hair *>(ob->get_geometry());
+          if (hair->curve_shape == CURVE_RIBBON) {
+            instance.sbtOffset = PG_HITD_CURVE_RIBBON - PG_HITD;
+
+            /* Also skip curve ribbons in local trace calls. */
+            instance.visibilityMask |= 4;
+          }
+          else if (hair->curve_shape == CURVE_THICK_LINEAR) {
+            instance.sbtOffset = PG_HITD_CURVE_LINEAR - PG_HITD;
+            if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
+              instance.sbtOffset = PG_HITD_CURVE_LINEAR_MOTION - PG_HITD;
+            }
+          }
+          else {
+            if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
+              /* Select between motion blur and non-motion blur built-in intersection module. */
+              instance.sbtOffset = PG_HITD_MOTION - PG_HITD;
+            }
+          }
+        }
+        else if (ob->get_geometry()->is_pointcloud()) {
+          /* Use the hit group that has an intersection program for point clouds. */
+          instance.sbtOffset = PG_HITD_POINTCLOUD - PG_HITD;
+
+          /* Also skip point clouds in local trace calls. */
           instance.visibilityMask |= 4;
         }
-        else if (hair->curve_shape == CURVE_THICK_LINEAR) {
-          instance.sbtOffset = PG_HITD_CURVE_LINEAR - PG_HITD;
-          if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
-            instance.sbtOffset = PG_HITD_CURVE_LINEAR_MOTION - PG_HITD;
+        {
+          /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick
+           * curves, since it needs to filter out end-caps there).
+           *
+           * It is enabled where necessary (visibility mask exceeds 8 bits or the other any-hit
+           * programs like __anyhit__kernel_optix_shadow_all_hit) via
+           * OPTIX_RAY_FLAG_ENFORCE_ANYHIT.
+           */
+          instance.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
+        }
+
+        /* Insert motion traversable if object has motion. */
+        if (slot.motion_transform_offset != SIZE_MAX) {
+          /* Fill host side memory for motion transform with transform data. */
+          OptixSRTMotionTransform *motion_transform = reinterpret_cast<OptixSRTMotionTransform *>(
+              motion_transform_host.data() + slot.motion_transform_offset);
+          motion_transform->child = handle;
+          motion_transform->motionOptions.numKeys = ob->get_motion().size();
+          motion_transform->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
+          motion_transform->motionOptions.timeBegin = 0.0f;
+          motion_transform->motionOptions.timeEnd = 1.0f;
+
+          OptixSRTData *const srt_data = motion_transform->srtData;
+          array<DecomposedTransform> decomp(ob->get_motion().size());
+          transform_motion_decompose(
+              decomp.data(), ob->get_motion().data(), ob->get_motion().size());
+
+          for (size_t i = 0; i < ob->get_motion().size(); ++i) {
+            /* Scale. */
+            srt_data[i].sx = decomp[i].y.w; /* scale.x.x */
+            srt_data[i].sy = decomp[i].z.w; /* scale.y.y */
+            srt_data[i].sz = decomp[i].w.w; /* scale.z.z */
+
+            /* Shear. */
+            srt_data[i].a = decomp[i].z.x; /* scale.x.y */
+            srt_data[i].b = decomp[i].z.y; /* scale.x.z */
+            srt_data[i].c = decomp[i].w.x; /* scale.y.z */
+            assert(decomp[i].z.z == 0.0f); /* scale.y.x */
+            assert(decomp[i].w.y == 0.0f); /* scale.z.x */
+            assert(decomp[i].w.z == 0.0f); /* scale.z.y */
+
+            /* Pivot point. */
+            srt_data[i].pvx = 0.0f;
+            srt_data[i].pvy = 0.0f;
+            srt_data[i].pvz = 0.0f;
+
+            /* Rotation. */
+            srt_data[i].qx = decomp[i].x.x;
+            srt_data[i].qy = decomp[i].x.y;
+            srt_data[i].qz = decomp[i].x.z;
+            srt_data[i].qw = decomp[i].x.w;
+
+            /* Translation. */
+            srt_data[i].tx = decomp[i].y.x;
+            srt_data[i].ty = decomp[i].y.y;
+            srt_data[i].tz = decomp[i].y.z;
           }
         }
         else {
-          if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
-            /* Select between motion blur and non-motion blur built-in intersection module. */
-            instance.sbtOffset = PG_HITD_MOTION - PG_HITD;
+          instance.traversableHandle = handle;
+
+          if (ob->get_geometry()->is_instanced()) {
+            /* Set transform matrix. */
+            memcpy(instance.transform, &ob->get_tfm(), sizeof(instance.transform));
           }
         }
       }
-      else if (ob->get_geometry()->is_pointcloud()) {
-        /* Use the hit group that has an intersection program for point clouds. */
-        instance.sbtOffset = PG_HITD_POINTCLOUD - PG_HITD;
+    });
 
-        /* Also skip point clouds in local trace calls. */
-        instance.visibilityMask |= 4;
-      }
-      {
-        /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick curves,
-         * since it needs to filter out end-caps there).
-         *
-         * It is enabled where necessary (visibility mask exceeds 8 bits or the other any-hit
-         * programs like __anyhit__kernel_optix_shadow_all_hit) via OPTIX_RAY_FLAG_ENFORCE_ANYHIT.
-         */
-        instance.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
-      }
+    const CUDAContextScope scope(this);
 
-      /* Insert motion traversable if object has motion. */
-      if (pipeline_options.usesMotionBlur && ob->use_motion()) {
-        size_t motion_keys = max(ob->get_motion().size(), (size_t)2) - 2;
-        size_t motion_transform_size = sizeof(OptixSRTMotionTransform) +
-                                       motion_keys * sizeof(OptixSRTData);
-
-        const CUDAContextScope scope(this);
-
-        motion_transform_offset = align_up(motion_transform_offset,
-                                           OPTIX_TRANSFORM_BYTE_ALIGNMENT);
-        CUdeviceptr motion_transform_gpu = bvh_optix->motion_transform_data->device_pointer +
-                                           motion_transform_offset;
-        motion_transform_offset += motion_transform_size;
-
-        /* Allocate host side memory for motion transform and fill it with transform data. */
-        array<uint8_t> motion_transform_storage(motion_transform_size);
-        OptixSRTMotionTransform *motion_transform = reinterpret_cast<OptixSRTMotionTransform *>(
-            motion_transform_storage.data());
-        motion_transform->child = handle;
-        motion_transform->motionOptions.numKeys = ob->get_motion().size();
-        motion_transform->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
-        motion_transform->motionOptions.timeBegin = 0.0f;
-        motion_transform->motionOptions.timeEnd = 1.0f;
-
-        OptixSRTData *const srt_data = motion_transform->srtData;
-        array<DecomposedTransform> decomp(ob->get_motion().size());
-        transform_motion_decompose(
-            decomp.data(), ob->get_motion().data(), ob->get_motion().size());
-
-        for (size_t i = 0; i < ob->get_motion().size(); ++i) {
-          /* Scale. */
-          srt_data[i].sx = decomp[i].y.w; /* scale.x.x */
-          srt_data[i].sy = decomp[i].z.w; /* scale.y.y */
-          srt_data[i].sz = decomp[i].w.w; /* scale.z.z */
-
-          /* Shear. */
-          srt_data[i].a = decomp[i].z.x; /* scale.x.y */
-          srt_data[i].b = decomp[i].z.y; /* scale.x.z */
-          srt_data[i].c = decomp[i].w.x; /* scale.y.z */
-          assert(decomp[i].z.z == 0.0f); /* scale.y.x */
-          assert(decomp[i].w.y == 0.0f); /* scale.z.x */
-          assert(decomp[i].w.z == 0.0f); /* scale.z.y */
-
-          /* Pivot point. */
-          srt_data[i].pvx = 0.0f;
-          srt_data[i].pvy = 0.0f;
-          srt_data[i].pvz = 0.0f;
-
-          /* Rotation. */
-          srt_data[i].qx = decomp[i].x.x;
-          srt_data[i].qy = decomp[i].x.y;
-          srt_data[i].qz = decomp[i].x.z;
-          srt_data[i].qw = decomp[i].x.w;
-
-          /* Translation. */
-          srt_data[i].tx = decomp[i].y.x;
-          srt_data[i].ty = decomp[i].y.y;
-          srt_data[i].tz = decomp[i].y.z;
-        }
-
-        /* Upload motion transform to GPU. */
-        cuMemcpyHtoD(motion_transform_gpu, motion_transform, motion_transform_size);
-        motion_transform = nullptr;
-        motion_transform_storage.clear();
-
-        /* Get traversable handle to motion transform. */
+    /* Get traversable handles to motion transforms. The data is uploaded below, before the
+     * acceleration structure build reads it. */
+    for (size_t slot_index = 0; slot_index < slots.size(); slot_index++) {
+      if (slots[slot_index].motion_transform_offset != SIZE_MAX) {
         optixConvertPointerToTraversableHandle(context,
-                                               motion_transform_gpu,
+                                               bvh_optix->motion_transform_data->device_pointer +
+                                                   slots[slot_index].motion_transform_offset,
                                                OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM,
-                                               &instance.traversableHandle);
-      }
-      else {
-        instance.traversableHandle = handle;
-
-        if (ob->get_geometry()->is_instanced()) {
-          /* Set transform matrix. */
-          memcpy(instance.transform, &ob->get_tfm(), sizeof(instance.transform));
-        }
+                                               &instances[slot_index].traversableHandle);
       }
     }
+
+    /* Upload motion transforms. */
+    if (motion_transform_offset > 0) {
+      cuda_assert(cuMemcpyHtoD(bvh_optix->motion_transform_data->device_pointer,
+                               motion_transform_host.data(),
+                               motion_transform_offset));
+    }
+    motion_transform_host.clear();
 
     /* Upload instance descriptions. */
     instances.resize(num_instances);
@@ -2012,6 +2105,12 @@ void OptiXDevice::release_bvh(BVH *bvh)
   delayed_free_bvh_memory.emplace_back(std::move(bvh_optix->as_data));
   delayed_free_bvh_memory.emplace_back(std::move(bvh_optix->motion_transform_data));
   bvh_optix->traversable_handle = 0;
+}
+
+void OptiXDevice::release_bvh_build_memory()
+{
+  thread_scoped_lock lock(bvh_build_mutex);
+  bvh_build_temp_mem.reset();
 }
 
 void OptiXDevice::free_bvh_memory_delayed()

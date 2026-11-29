@@ -58,7 +58,9 @@ ccl_device_inline ShaderEvalResult integrate_light_forward(
   if (eval_result == SHADER_EVAL_CACHE_MISS) {
     return SHADER_EVAL_CACHE_MISS;
   }
-  const float3 eval = shader_eval * light_eval.eval_fac;
+  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, isect.prim);
+  const Spectrum eval = shader_eval * light_eval.eval_fac *
+                        light_path_multiplier(kg, state, klight);
   if (is_zero(eval)) {
     return SHADER_EVAL_EMPTY;
   }
@@ -69,9 +71,14 @@ ccl_device_inline ShaderEvalResult integrate_light_forward(
 
   /* Write to render buffer. */
   guiding_record_surface_emission(kg, state, eval, mis_weight);
-  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, isect.prim);
-  film_write_surface_emission(
-      kg, state, eval, mis_weight, render_buffer, object_lightgroup(kg, klight->object_id));
+  film_write_surface_emission(kg,
+                              state,
+                              eval,
+                              mis_weight,
+                              render_buffer,
+                              object_lightgroup(kg, klight->object_id),
+                              true,
+                              klight);
   return SHADER_EVAL_OK;
 }
 
@@ -218,6 +225,14 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
   surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
       kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
 
+#if defined(__KERNEL_CUDA__) && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ <= 5
+  /* Work around compiler bug causing missing reconvergence before a uniform register containing
+   * the SVM stack pointer is reused. */
+  if (__popc(threadIdx.x) <= threadIdx.x) {
+    __syncwarp();
+  }
+#endif
+
   if (emission_sd->runtime_flag & SR_CACHE_MISS) {
     return SHADER_EVAL_CACHE_MISS;
   }
@@ -243,6 +258,9 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
 
   /* Update throughput. */
   INTEGRATOR_STATE(state, shadow_path, throughput) *= eval;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_COLOR) {
+    INTEGRATOR_STATE(state, shadow_path, shadow_color_throughput) *= eval;
+  }
 
   return SHADER_EVAL_OK;
 }

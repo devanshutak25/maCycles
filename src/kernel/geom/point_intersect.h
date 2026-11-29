@@ -10,6 +10,7 @@
 #include "kernel/geom/gsplat.h"
 #include "kernel/geom/motion_point.h"
 #include "kernel/geom/object.h"
+#include "kernel/geom/point_lifetime.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -75,6 +76,9 @@ ccl_device_forceinline bool point_intersect(KernelGlobals kg,
                                             const float time,
                                             const int type)
 {
+  if (!point_is_alive(kg, object, prim, time)) {
+    return false;
+  }
   const int position_offset = kernel_data_fetch(objects, object).position_offset;
   const float4 point = (type & PRIMITIVE_MOTION) ?
                            motion_point(kg, object, prim, time) :
@@ -111,16 +115,19 @@ ccl_device_inline void point_shader_setup(KernelGlobals kg,
   float3 center = make_float3((isect->type & PRIMITIVE_MOTION) ?
                                   motion_point(kg, sd->object, sd->prim, sd->time) :
                                   kernel_data_fetch(points, position_offset + sd->prim));
-  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
-    object_position_transform(kg, sd, &center);
-  }
-
-  /* Normal */
 #  if defined(__GSPLATS__)
   if (isect->type & PRIMITIVE_POINT)
 #  endif
   {
-    sd->Ng = normalize(sd->P - center);
+    /* The ellipsoid normal is the inverse transpose of the object-space sphere normal. */
+    float3 P = sd->P;
+    if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+      object_inverse_position_transform(kg, sd, &P);
+    }
+    sd->Ng = normalize(P - center);
+    if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+      object_normal_transform(kg, sd, &sd->Ng);
+    }
   }
 #  if defined(__GSPLATS__)
   else {

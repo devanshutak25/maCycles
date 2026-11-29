@@ -16,6 +16,7 @@ CCL_NAMESPACE_BEGIN
 
 class Device;
 class DeviceScene;
+class Integrator;
 class Scene;
 
 enum FilterType {
@@ -74,6 +75,11 @@ class Film : public Node {
   int get_aov_offset(Scene *scene, string name, bool &is_color);
 
   bool update_lightgroups(Scene *scene);
+
+  /* hdCycles: whether light group and light passes with the denoised mode are denoised
+   * (Pass::is_denoised_on_request). DLSS and the denoiser upscale only denoise the combined
+   * pass: these stay noisy with them. */
+  static bool use_lightgroup_denoise(const Integrator *integrator);
 
   /* Update passes so that they contain all passes required for the configured functionality. */
   void update_passes(Scene *scene);

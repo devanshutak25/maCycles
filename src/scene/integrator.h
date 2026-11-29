@@ -60,6 +60,9 @@ class Integrator : public Node {
 
   NODE_SOCKET_API(bool, volume_ray_marching)
   NODE_SOCKET_API(int, volume_max_steps)
+
+  /* Nested dielectric priority of dielectrics without one on their object or shader. */
+  NODE_SOCKET_API(int, dielectric_default_priority)
   NODE_SOCKET_API(float, volume_step_rate)
 
   NODE_SOCKET_API(bool, use_guiding);
@@ -153,6 +156,10 @@ class Integrator : public Node {
   AdaptiveSampling get_adaptive_sampling() const;
   DenoiseParams get_denoise_params() const;
   GuidingParams get_guiding_params(const Device *device) const;
+
+  /* hdCycles: DenoiseParams::history_id, the host bumps it at a camera cut. Not a socket: the cut
+   * resets the render already, a modified integrator would also update the device. */
+  int denoise_history_id = 0;
 
   bool is_modified() const;
   void clear_modified();

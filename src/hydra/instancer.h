@@ -12,6 +12,7 @@
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/array.h>
+#include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/instancer.h>
 
 #include <vector>
@@ -20,12 +21,20 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 class HdCyclesInstancer final : public PXR_NS::HdInstancer {
  public:
-  /* Per-instance primvar, `width` (1 to 4) floats per instance. */
+  /* Per-instance primvar, `width` (1 to 4) floats per instance (0 when not numeric). Object
+   * settings ("cycles:object:*") also keep their value of each instance, of any type, in
+   * `elements` (empty where an instance has none). */
   struct Primvar {
     PXR_NS::TfToken name;
     size_t width;
     std::vector<float> values;
+    std::vector<PXR_NS::VtValue> elements;
   };
+
+  /* Pseudo primvar with the light linking categories (HdsiLightLinkingSceneIndex) of each
+   * instance, as VtArray<TfToken> elements: those of the native instance, or those of the point
+   * instancer for all of its instances. */
+  static const PXR_NS::TfToken &CategoriesPrimvar();
 
   HdCyclesInstancer(PXR_NS::HdSceneDelegate *delegate, const PXR_NS::SdfPath &instancerId);
   ~HdCyclesInstancer() override;
@@ -63,6 +72,8 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
   double _sampleFps = 0.0;
   std::vector<Sample> _samples;
   std::vector<Primvar> _primvars;
+  /* Light linking categories of all instances (point instancers). */
+  PXR_NS::VtArray<PXR_NS::TfToken> _categories;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

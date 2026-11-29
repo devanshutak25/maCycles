@@ -78,15 +78,19 @@ void SVMShaderManager::device_update_specific(Device *device,
   /* test if we need to update */
   device_free(device, dscene, scene);
 
-  /* Build all shaders. */
+  /* Build all shaders. Compiling can decode tiles of UDIM sets that shaders compiled before
+   * (ImageManager::conform_udim_tiles), then build them again with the final compression. */
   TaskPool task_pool;
   vector<array<int>> shader_svm_nodes(num_shaders);
-  for (int i = 0; i < num_shaders; i++) {
-    task_pool.push([this, scene, &progress, &shader_svm_nodes, i] {
-      device_update_shader(scene, scene->shaders[i], progress, &shader_svm_nodes[i]);
-    });
-  }
-  task_pool.wait_work();
+  do {
+    for (int i = 0; i < num_shaders; i++) {
+      shader_svm_nodes[i].clear();
+      task_pool.push([this, scene, &progress, &shader_svm_nodes, i] {
+        device_update_shader(scene, scene->shaders[i], progress, &shader_svm_nodes[i]);
+      });
+    }
+    task_pool.wait_work();
+  } while (scene->image_manager->take_udim_compression_changed());
 
   if (progress.get_cancel()) {
     return;
@@ -103,14 +107,13 @@ void SVMShaderManager::device_update_specific(Device *device,
 
   int *svm_nodes = dscene->svm_nodes.alloc(svm_nodes_size);
 
+  tag_lights_for_compiled_shaders(scene);
+
   int node_offset = num_shaders * jump_node_size;
   for (int i = 0; i < num_shaders; i++) {
     Shader *shader = scene->shaders[i];
 
     shader->clear_modified();
-    if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
-      scene->light_manager->tag_update(scene, LightManager::SHADER_COMPILED);
-    }
 
     /* Update the global jump table.
      * Each compiled shader starts with a jump node that has offsets local
@@ -1093,7 +1096,9 @@ void SVMCompiler::compile_type(Shader *shader, ShaderGraph *graph, ShaderType ty
     }
   }
 
-  mark_nodes_requiring_derivatives(*this, graph, type);
+  if (shader->reference_count()) {
+    mark_nodes_requiring_derivatives(*this, graph, type);
+  }
 
   /* for the bump shader we need add a node to store the shader state */
   const bool need_bump_state = (type == SHADER_TYPE_BUMP) &&

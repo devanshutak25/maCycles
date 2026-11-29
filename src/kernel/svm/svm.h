@@ -62,6 +62,7 @@
 #include "kernel/svm/mapping.h"
 #include "kernel/svm/math.h"
 #include "kernel/svm/mix.h"
+#include "kernel/svm/mx_pattern.h"
 #include "kernel/svm/noisetex.h"
 #include "kernel/svm/normal.h"
 #include "kernel/svm/radial_tiling.h"
@@ -333,6 +334,11 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
         IF_KERNEL_NODES_FEATURE (BUMP) {
           svm_node_set_normal(sd, stack, node);
         }
+        else {
+          /* Light and volume shaders skip bump, but later nodes may still read the output. */
+          stack_store_float3(
+              stack, node.normal_offset, stack_load_float3(stack, node.direction_offset));
+        }
       }
       break;
       SVM_CASE(NODE_ENTER_BUMP_EVAL)
@@ -514,6 +520,23 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
       break;
       SVM_CASE(NODE_TEX_WHITE_NOISE)
       svm_node_tex_white_noise(stack, svm_node_get<SVMNodeTexWhiteNoise>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_NOISE)
+      svm_node_mx_noise(stack, svm_node_get<SVMNodeMxNoise>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_FLAKE)
+      svm_node_mx_flake(stack, svm_node_get<SVMNodeMxFlake>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_HEXTILE)
+      svm_node_mx_hextile<float3>(stack, svm_node_get<SVMNodeMxHextile>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_HEXTILE_DERIVATIVE)
+      {
+        const ccl_global auto &node = svm_node_get<SVMNodeMxHextile>(kg, &offset);
+        IF_NOT_KERNEL_NODES_FEATURE (VOLUME) {
+          svm_node_mx_hextile<dual3>(stack, node);
+        }
+      }
       break;
       SVM_CASE(NODE_NORMAL)
       svm_node_normal(stack, svm_node_get<SVMNodeNormal>(kg, &offset));

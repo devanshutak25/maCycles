@@ -66,15 +66,27 @@ KERNEL_STRUCT_MEMBER(path, PackedSpectrum, throughput, KERNEL_FEATURE_PATH_TRACI
 /* Factor to multiple with throughput to get remove any guiding PDFS.
  * Such throughput without guiding PDFS is used for Russian roulette termination. */
 KERNEL_STRUCT_MEMBER(path, float, unguided_throughput, KERNEL_FEATURE_PATH_GUIDING)
-/* Ratio of throughput to distinguish diffuse / glossy / transmission render passes. */
+/* Ratio of throughput to distinguish diffuse / glossy / transmission render passes.
+ * Preserve float precision: independent half rounding leaks reflection energy into the
+ * implicit transmission remainder, which cannot reconstruct a zero-transmission material. */
 KERNEL_STRUCT_MEMBER(path,
-                     SpectrumCompressedOnGPU,
+                     PackedSpectrum,
                      pass_diffuse_weight,
                      KERNEL_FEATURE_LIGHT_PASSES)
 KERNEL_STRUCT_MEMBER(path,
-                     SpectrumCompressedOnGPU,
+                     PackedSpectrum,
                      pass_glossy_weight,
                      KERNEL_FEATURE_LIGHT_PASSES)
+/* Ratio of the last bounce's BSDF evaluation that is diffuse / glossy, to scale a light hit by
+ * its diffuse and glossy multipliers as next event estimation does. */
+KERNEL_STRUCT_MEMBER(path,
+                     PackedSpectrum,
+                     light_mult_diffuse_weight,
+                     KERNEL_FEATURE_LIGHT_MULTIPLIERS)
+KERNEL_STRUCT_MEMBER(path,
+                     PackedSpectrum,
+                     light_mult_glossy_weight,
+                     KERNEL_FEATURE_LIGHT_MULTIPLIERS)
 /* Denoising. */
 KERNEL_STRUCT_MEMBER(path,
                      SpectrumCompressedOnGPU,
@@ -130,6 +142,14 @@ KERNEL_STRUCT_ARRAY_MEMBER(volume_stack, int, shader, KERNEL_FEATURE_VOLUME)
 KERNEL_STRUCT_END_ARRAY(volume_stack,
                         KERNEL_STRUCT_VOLUME_STACK_SIZE,
                         KERNEL_STRUCT_VOLUME_STACK_SIZE)
+
+/***************************** Dielectric Priority Stack **********************/
+
+KERNEL_STRUCT_BEGIN(dielectric_stack)
+KERNEL_STRUCT_ARRAY_MEMBER(dielectric_stack, int, object, KERNEL_FEATURE_DIELECTRIC_PRIORITY)
+KERNEL_STRUCT_ARRAY_MEMBER(dielectric_stack, int, shader, KERNEL_FEATURE_DIELECTRIC_PRIORITY)
+KERNEL_STRUCT_ARRAY_MEMBER(dielectric_stack, float, ior, KERNEL_FEATURE_DIELECTRIC_PRIORITY)
+KERNEL_STRUCT_END_ARRAY(dielectric_stack, MAX_DIELECTRIC_STACK_SIZE, MAX_DIELECTRIC_STACK_SIZE)
 
 /************************************ Path Guiding *****************************/
 KERNEL_STRUCT_BEGIN(guiding)

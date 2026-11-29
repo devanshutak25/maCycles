@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/output_driver.h"
+#include "hydra/bake.h"
 #include "hydra/render_buffer.h"
 #include "hydra/session.h"
+#include "integrator/path_trace_tile.h"
 
+#include "scene/pass.h"
+#include "scene/scene.h"
 #include "session/session.h"
 #include "util/time.h"
 
@@ -16,24 +20,103 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 namespace {
 
-// Cycles writes the distance along the camera axis in meters (1e10 for background), Hydra expects
-// window depth in 0..1 like an OpenGL depth buffer. Houdini uses it for the tumble pivot.
-void convert_depth(float *depth,
-                   const size_t num_pixels,
-                   const GfMatrix4d &projection,
-                   const double metersPerUnit)
+/* Cycles writes the distance along the camera axis (1e10 for background), which is the viewport's
+ * "linear" depth style (UsdRenderers.json), Karma's: Houdini projects it with its own (also
+ * reverse-Z) projection for the composite, tumble pivot and picking. Background is 0 there. */
+void convert_depth(float *depth, const size_t num_pixels, const GfMatrix4d &projection)
 {
+#ifdef WITH_HYDRA_MAYA
+  /* mayaHydra composites with window depth (0..1, like an OpenGL depth buffer): linear depth
+   * drew Maya's grid and wireframes over the render. */
   for (size_t i = 0; i < num_pixels; ++i) {
     if (depth[i] >= 1e9f) {
       depth[i] = 1.0f;
       continue;
     }
-    // Point on the view axis at that distance (camera looks down -Z), in stage units
-    const double z = -depth[i] / metersPerUnit;
+    // Point on the view axis at that distance (camera looks down -Z)
+    const double z = -depth[i];
     const double clip_z = z * projection[2][2] + projection[3][2];
     const double clip_w = z * projection[2][3] + projection[3][3];
     const double ndc_z = clip_w != 0.0 ? clip_z / clip_w : 1.0;
     depth[i] = float(std::clamp(ndc_z * 0.5 + 0.5, 0.0, 1.0));
+  }
+#else
+  (void)projection;
+  for (size_t i = 0; i < num_pixels; ++i) {
+    if (depth[i] >= 1e9f) {
+      depth[i] = 0.0f;
+    }
+  }
+#endif
+}
+
+// Karma's sample count render var
+const TfToken kPixelSamples("ray:pixelsamples");
+// Karma's motion vectors, from the Cycles motion pass
+const TfToken kMotionVector("ray:motionvector");
+// Karma's camera distance to the hit, from the Light Path node's Ray Length
+const TfToken kHitDist("ray:hitdist");
+// Karma's ID render vars: the ID AOVs hold the ID + 1, 0 for the background
+const TfToken kKarmaPrimId("ray:primid");
+const TfToken kKarmaObjectId("ray:objectid");
+// Karma's element: the polygon index like ray:primid (its AOV), but 0 for curves and background
+const TfToken kKarmaElement("ray:element");
+
+/* Cycles starts camera rays on the near clip plane (kernel/camera/camera.h), so its Ray Length
+ * is from there, Karma's ray:hitdist from the camera: add the distance to the near plane along
+ * the pixel's ray. near / cos for perspective cameras (the ray through the pixel centre, from
+ * the projection), near for orthographic and panoramic ones. Pixels without
+ * a hit (0) stay 0. shortcut: the lens offset of depth of field and a crop (data window) inside
+ * the display window are ignored; take them from the Cycles camera if a render needs them. */
+void add_near_clip(float *data,
+                   const OutputDriver::Tile &tile,
+                   const size_t channels,
+                   const HdCyclesSession::RenderCamera &camera,
+                   const GfMatrix4d &projection)
+{
+  const GfMatrix4d inverse = projection.GetInverse();
+  for (int y = 0; y < tile.size.y; ++y) {
+    for (int x = 0; x < tile.size.x; ++x) {
+      float offset = camera.nearclip;
+      if (camera.perspective) {
+        const double ndcX = (tile.offset.x + x + 0.5) / tile.full_size.x * 2.0 - 1.0;
+        const double ndcY = (tile.offset.y + y + 0.5) / tile.full_size.y * 2.0 - 1.0;
+        /* Point on the near plane in view space, which looks down -Z. */
+        const GfVec3d p = inverse.Transform(GfVec3d(ndcX, ndcY, -1.0));
+        const double length = p.GetLength();
+        const double cosine = length > 0.0 ? -p[2] / length : 1.0;
+        offset = cosine > 0.0 ? float(camera.nearclip / cosine) : camera.nearclip;
+      }
+      float *pixel = data + (size_t(y) * tile.size.x + x) * channels;
+      for (size_t c = 0; c < std::min<size_t>(channels, 3); ++c) {
+        if (pixel[c] > 0.0f) {
+          pixel[c] += offset;
+        }
+      }
+    }
+  }
+}
+
+/* Cycles' motion pass (motion blur off) holds xy = raster(t - 1) - raster(t) and
+ * zw = raster(t) - raster(t + 1) in pixels, y up. Karma's motion vector is the raster
+ * displacement from shutter open to close (frames), z 0: with g(s) = raster(t + s) - raster(t)
+ * from the linear motion between the frames, g(close) - g(open). In place, 4 to `channels`. */
+void convert_motion_vector(float *data,
+                           const size_t num_pixels,
+                           const size_t channels,
+                           const float open,
+                           const float close)
+{
+  for (size_t i = 0; i < num_pixels; ++i) {
+    const float *in = data + i * 4;
+    const auto g = [in](const float s, const int c) {
+      return s >= 0.0f ? -s * in[c + 2] : -s * in[c];
+    };
+    const float mv[2] = {g(close, 0) - g(open, 0), g(close, 1) - g(open, 1)};
+    float *out = data + i * channels;
+    for (size_t c = 0; c < channels; ++c) {
+      out[c] = c < 2 ? mv[c] : 0.0f;
+    }
   }
 }
 
@@ -46,14 +129,94 @@ HdCyclesOutputDriver::HdCyclesOutputDriver(HdCyclesSession *renderParam)
 
 void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
 {
+  const auto bindingsLock = _renderParam->LockAovBindings();
+  const unsigned int resets = _renderParam->GetConvergedResets();
   update_render_buffers(tile, true);
 
-  // Update convergence state of all render buffers
-  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
-    if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
-      renderBuffer->SetConverged(true);
+  // Update convergence state of all render buffers, unless the render pass reset meanwhile
+  _renderParam->MarkConverged(resets);
+}
+
+void HdCyclesOutputDriver::convert_units(const HdRenderPassAovBinding &aovBinding,
+                                         const Tile &tile,
+                                         float *data,
+                                         const size_t num_pixels,
+                                         const size_t channels) const
+{
+  if (aovBinding.aovName == HdAovTokens->depth && channels == 1 && _renderParam->IsViewport()) {
+    convert_depth(data, num_pixels, _renderParam->GetProjectionMatrix());
+  }
+  else if ((HdCyclesSession::GetAovSourceName(aovBinding) == kKarmaPrimId ||
+            HdCyclesSession::GetAovSourceName(aovBinding) == kKarmaObjectId) &&
+           aovBinding.renderBuffer && aovBinding.renderBuffer->GetFormat() != HdFormatInt32)
+  {
+    /* The Karma LOP writes them to float images (dataType int, format float): the ID itself and
+     * -1 for the background, as integer buffers get it (IdConversion). */
+    for (size_t i = 0; i < num_pixels * channels; ++i) {
+      data[i] = std::round(data[i]) - 1.0f;
     }
   }
+  else if (HdCyclesSession::GetAovSourceName(aovBinding) == kKarmaElement) {
+    for (size_t i = 0; i < num_pixels * channels; ++i) {
+      data[i] = std::max(std::round(data[i]) - 1.0f, 0.0f);
+    }
+  }
+  else if (HdCyclesSession::GetAovSourceName(aovBinding) == kHitDist) {
+    add_near_clip(data,
+                  tile,
+                  channels,
+                  _renderParam->GetRenderCamera(),
+                  _renderParam->GetProjectionMatrix());
+  }
+  else if (HdCyclesSession::IsHoldoutShadow(aovBinding)) {
+    /* Karma's holdout shadow is the occluded fraction of the light, Cycles' shadow catcher pass
+     * the unoccluded one (1 off catchers, above 1 with light from CG objects). */
+    for (size_t i = 0; i < num_pixels; ++i) {
+      for (size_t c = 0; c < std::min<size_t>(channels, 3); ++c) {
+        data[i * channels + c] = std::max(0.0f, 1.0f - data[i * channels + c]);
+      }
+    }
+  }
+  else if (HdCyclesSession::GetAovSourceName(aovBinding) == kPixelSamples) {
+    /* Cycles' sample count pass is the fraction of the samples rendered, Karma's the count:
+     * times the samples the tile's passes are divided by. (The session progress lags one work
+     * behind the tile written: husk's final tile read 1 sample.) */
+    const PathTraceTile *const pathTraceTile = dynamic_cast<const PathTraceTile *>(&tile);
+    const float samples = float(pathTraceTile ?
+                                    pathTraceTile->get_num_samples() :
+                                    _renderParam->session->progress.get_current_sample());
+    for (size_t i = 0; i < num_pixels * channels; ++i) {
+      data[i] = std::round(data[i] * samples);
+    }
+  }
+}
+
+bool HdCyclesOutputDriver::read_render_tile(const Tile &tile)
+{
+  /* Cycles renders without the scene lock, which Hydra holds while it resets the session (and
+   * so waits for this render to stop): copy the bake target when the lock is free, otherwise
+   * use the last copy of it. */
+  Scene *const scene = _renderParam->session->scene.get();
+  const BakeSettings bake = _renderParam->GetBake();
+  std::unique_lock<thread_mutex> sceneLock(scene->mutex, std::try_to_lock);
+  if (sceneLock.owns_lock()) {
+    std::shared_ptr<const BakeSources> previousSources;
+    {
+      const std::lock_guard<std::mutex> lock(_bakeMeshMutex);
+      previousSources = _bakeMesh.sources;
+    }
+    unsigned int sourcesVersion = 0;
+    const std::vector<std::string> sourcePrims = _renderParam->GetBakeSourcePrims(sourcesVersion);
+    BakeMesh mesh = SnapshotBakeMesh(scene, bake, sourcePrims, sourcesVersion, previousSources);
+    sceneLock.unlock();
+    const std::lock_guard<std::mutex> lock(_bakeMeshMutex);
+    _bakeMesh = std::move(mesh);
+    _bakeMeshSettings = bake;
+  }
+  const std::lock_guard<std::mutex> lock(_bakeMeshMutex);
+  static const BakeMesh noMesh;
+  return FillBakeTile(
+      _bakeMeshSettings == bake && BakeMeshCurrent(_bakeMesh, scene) ? _bakeMesh : noMesh, tile);
 }
 
 bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
@@ -64,14 +227,25 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
 
 void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool final)
 {
+  // The bound render buffers stay alive and bound while this writes them
+  const auto bindingsLock = _renderParam->LockAovBindings();
   std::vector<float> pixels;
 
-  // The Cycles display driver updates the display AOV texture while rendering. The final
-  // image also goes to the buffer, which Houdini reads for slap comps and snapshots.
+  // The Cycles display driver updates the display AOV texture while rendering. Until its texture
+  // holds an image (no GL context yet, render done before the first upload) the buffer gets the
+  // updates. The final image also goes to the buffer, which Houdini reads for slap comps and
+  // snapshots.
   const HdRenderPassAovBinding displayAovBinding = _renderParam->GetDisplayAovBinding();
   const auto *const displayBuffer = static_cast<HdCyclesRenderBuffer *>(
       displayAovBinding.renderBuffer);
-  const bool skipDisplayAov = !final && displayBuffer && displayBuffer->IsResourceUsed();
+  const bool skipDisplayAov = !final && displayBuffer && displayBuffer->HasResource();
+  /* With a dome light the shown color AOV comes here instead of the display driver
+   * (HdCyclesRenderPass::_Execute): it is written on every update, and depth too, which Houdini
+   * may draw a buffer render with (its dome, handles and grid). The others as below. */
+  const HdRenderPassAovBindingVector &aovBindings = _renderParam->GetAovBindings();
+  const bool domeColor = !displayBuffer && !aovBindings.empty() &&
+                         aovBindings.front().aovName == HdAovTokens->color &&
+                         aovBindings.front().renderBuffer;
 
   /* The Houdini viewport reads the AOVs it does not display only on demand: depth for the tumble
    * pivot, IDs for picking, slap comp inputs. Reading them back takes 30-50 ms per update of a 2K
@@ -80,7 +254,7 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
    * changes of a tumble come faster, so tumbling does not wait for them), then at most once a
    * second. The final update writes all of them. */
   bool skipOtherAovs = false;
-  if (skipDisplayAov && _renderParam->IsViewport()) {
+  if (!final && (skipDisplayAov || domeColor) && _renderParam->IsViewport()) {
     double totalTime, renderTime;
     _renderParam->session->progress.get_time(totalTime, renderTime);
     const double time = time_dt();
@@ -93,64 +267,183 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
     }
   }
 
-  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
+  /* Texture baking: the margin around the UV islands, in every AOV but the IDs.
+   * shortcut: margin x pixels work per update, so only final images and husk's progressive
+   * updates get it; visit only the pixels next to the islands if it gets slow. */
+  const bool useBakeMargin = final || !_renderParam->IsViewport();
+  const std::vector<unsigned char> bakeCoverage = (!useBakeMargin ||
+                                                   _renderParam->GetBakeObject().empty()) ?
+                                                      std::vector<unsigned char>() :
+                                                      BakeCoverage(tile);
+  /* Baked normals in the Normal Space setting, before the margin. */
+  const BakeSettings bake = _renderParam->GetBake();
+  const auto bakeNormals = [&](const HdRenderPassAovBinding &aovBinding,
+                               float *data,
+                               const size_t channels) {
+    if (bake.object.empty()) {
+      return;
+    }
+    /* Karma Texture Baker's N is in world space and Nt in tangent space (-1..1), in one render. */
+    const std::string source = HdCyclesSession::GetAovSourceName(aovBinding).GetString();
+    const BakeNormalSpace setting = BakeNormalSpace(int(_renderParam->bakeNormalSpace));
+    const BakeNormalSpace space = source == "N"  ? BakeNormalSpace::World :
+                                  source == "Nt" ? BakeNormalSpace::TangentSigned :
+                                                   setting;
+    Scene *const scene = _renderParam->session->scene.get();
+    const string passName = _renderParam->GetPassName(aovBinding.aovName);
+    for (const Pass *pass : scene->passes) {
+      if (pass->get_type() == PASS_NORMAL && pass->get_name() == passName) {
+        const std::lock_guard<std::mutex> lock(_bakeMeshMutex);
+        if (_bakeMeshSettings == bake) {
+          ConvertBakeNormals(_bakeMesh,
+                             tile,
+                             data,
+                             int(channels),
+                             space);
+        }
+        /* Blender's Swizzle (R, G, B = +X ... -Z, bake.cc normal_compress), as a shift of the
+         * converted normals: a negative axis of 0..1 tangent normals is 1 - value. Pixels the
+         * mesh does not cover stay 0 (skipped). Karma's N and Nt have their own shift filters. */
+        if (source != "N" && source != "Nt") {
+          BakeShift shift;
+          shift.skip = true;
+          bool identity = true;
+          for (int c = 0; c < 3; ++c) {
+            const int axis = _renderParam->bakeNormalSwizzle[c];
+            shift.swizzle[c] = axis % 3;
+            shift.scale[c] = axis < 3 ? 1.0f : -1.0f;
+            shift.offset[c] = (axis >= 3 && space == BakeNormalSpace::Tangent) ? 1.0f : 0.0f;
+            identity &= axis == c;
+          }
+          if (!identity) {
+            ApplyBakeShifts({shift},
+                            aovBinding.aovName.GetString(),
+                            false,
+                            data,
+                            size_t(tile.size.x) * tile.size.y,
+                            int(channels));
+          }
+        }
+        return;
+      }
+    }
+  };
+  /* Then the margin, then Karma Texture Baker's shift filters (Karma runs them last). They name
+   * the AOVs by their render var's aov:name. */
+  const std::vector<BakeShift> bakeShifts = _renderParam->GetBakeShifts();
+  const auto bakeMargin = [&](const HdRenderPassAovBinding &aovBinding,
+                              float *data,
+                              const size_t channels) {
+    if (!bakeCoverage.empty()) {
+      ExtendBakeMargin(
+          data, tile.size.x, tile.size.y, int(channels), bakeCoverage, _renderParam->bakeMargin);
+    }
+    if (!bakeShifts.empty()) {
+      /* A string, or a token in other writers' USD. */
+      const auto name = aovBinding.aovSettings.find(TfToken("driver:parameters:aov:name"));
+      const std::string aov = name != aovBinding.aovSettings.end() ?
+                                  VtValue::Cast<std::string>(name->second)
+                                      .GetWithDefault(aovBinding.aovName.GetString()) :
+                                  aovBinding.aovName.GetString();
+      const string passName = _renderParam->GetPassName(aovBinding.aovName);
+      const auto &passes = _renderParam->session->scene->passes;
+      const bool isCryptomatte = std::any_of(passes.begin(), passes.end(), [&](const Pass *pass) {
+        return pass->get_type() == PASS_CRYPTOMATTE && pass->get_name() == passName;
+      });
+      ApplyBakeShifts(bakeShifts,
+                      aov,
+                      isCryptomatte,
+                      data,
+                      size_t(tile.size.x) * tile.size.y,
+                      int(channels));
+    }
+  };
+
+  for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
-      if (aovBinding == displayAovBinding ? skipDisplayAov : skipOtherAovs) {
+      const bool drawnWith = domeColor && (&aovBinding == &aovBindings.front() ||
+                                           aovBinding.aovName == HdAovTokens->depth);
+      if (aovBinding == displayAovBinding ? skipDisplayAov : (skipOtherAovs && !drawnWith)) {
         continue;
       }
 
+      /* Hydra must not resize the buffer between the size check and the write. LockData() is a
+       * recursive mutex: Map() locks it again on this thread. */
+      const auto lock = renderBuffer->LockData();
       const HdFormat format = renderBuffer->GetFormat();
       if (format == HdFormatInvalid) {
         continue;  // Skip invalid AOV bindings
       }
 
-      const size_t channels = HdGetComponentCount(format);
-      // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
-      if (tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
-          tile.size.y == renderBuffer->GetHeight() &&
-          (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4))
+      /* A tile of the render from before a viewport resize: the reset that follows the resize
+       * renders the new size. Writing it would overrun the buffer. */
+      if (tile.offset.x + tile.size.x > int(renderBuffer->GetWidth()) ||
+          tile.offset.y + tile.size.y > int(renderBuffer->GetHeight()))
       {
-        float *const data = static_cast<float *>(renderBuffer->Map());
-        TF_VERIFY(
-            tile.get_pass_pixels(_renderParam->GetPassName(aovBinding.aovName), channels, data));
-        if (aovBinding.aovName == HdAovTokens->depth && channels == 1 &&
-            _renderParam->IsViewport()) {
-          convert_depth(data,
-                        tile.size.x * tile.size.y,
-                        _renderParam->GetProjectionMatrix(),
-                        _renderParam->GetStageMetersPerUnit());
-        }
-        renderBuffer->Unmap();
+        continue;
+      }
+
+      const size_t channels = HdGetComponentCount(format);
+      /* Karma's motion vectors read all 4 floats of the motion pass: with 3, the pass accessor
+       * writes x, y and the next frame's x, not the vector the conversion needs. */
+      const TfToken source = HdCyclesSession::GetAovSourceName(aovBinding);
+      const bool motionVector = source == kMotionVector;
+      const size_t readChannels = motionVector ? 4 : channels;
+      // Integer buffers hold IDs (Hydra's primId/instanceId/elementId, Karma's primid)
+      const bool isId = format == HdFormatInt32 && source != kPixelSamples &&
+                        source != kKarmaElement;
+      /* The bake margin and shifts would average or offset IDs, also in float images (husk's
+       * Hydra IDs are Float32, HdCyclesRenderBuffer::Allocate). */
+      const bool holdsIds = isId || source == kKarmaElement || source == kKarmaPrimId ||
+                            source == kKarmaObjectId || source == HdAovTokens->primId ||
+                            source == HdAovTokens->instanceId ||
+                            source == HdAovTokens->elementId;
+      // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
+      const bool direct = !motionVector && tile.offset.x == 0 && tile.offset.y == 0 &&
+                          tile.size.x == renderBuffer->GetWidth() &&
+                          tile.size.y == renderBuffer->GetHeight() &&
+                          (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4);
+      float *data;
+      if (direct) {
+        data = static_cast<float *>(renderBuffer->Map());
       }
       else {
-        pixels.resize(channels * tile.size.x * tile.size.y);
-        if (tile.get_pass_pixels(
-                _renderParam->GetPassName(aovBinding.aovName), channels, pixels.data()))
-        {
-          if (aovBinding.aovName == HdAovTokens->depth && channels == 1 &&
-            _renderParam->IsViewport()) {
-            convert_depth(pixels.data(),
-                          tile.size.x * tile.size.y,
-                          _renderParam->GetProjectionMatrix(),
-                          _renderParam->GetStageMetersPerUnit());
-          }
-          // Integer buffers hold IDs (Hydra's primId/instanceId/elementId, Karma's primid)
-          const bool isId = format == HdFormatInt32;
-          renderBuffer->Map();
-          renderBuffer->WritePixels(pixels.data(),
-                                    GfVec2i(tile.offset.x, tile.offset.y),
-                                    GfVec2i(tile.size.x, tile.size.y),
-                                    channels,
-                                    isId);
+        pixels.resize(readChannels * tile.size.x * tile.size.y);
+        data = pixels.data();
+      }
+      if (!tile.get_pass_pixels(_renderParam->GetPassName(aovBinding.aovName), readChannels, data))
+      {
+        if (direct) {
           renderBuffer->Unmap();
         }
-        else {
-          // Do not warn on missing elementId, which is a standard AOV but is not implemented
-          if (aovBinding.aovName != HdAovTokens->elementId) {
-            TF_RUNTIME_ERROR("Could not find pass for AOV '%s'", aovBinding.aovName.GetText());
-          }
+        // Do not warn on missing elementId, which is a standard AOV but is not implemented
+        if (aovBinding.aovName != HdAovTokens->elementId) {
+          TF_RUNTIME_ERROR("Could not find pass for AOV '%s'", aovBinding.aovName.GetText());
         }
+        continue;
       }
+      if (motionVector) {
+        const HdCyclesSession::RenderCamera camera = _renderParam->GetRenderCamera();
+        convert_motion_vector(data,
+                              size_t(tile.size.x) * tile.size.y,
+                              channels,
+                              camera.shutterOpen,
+                              camera.shutterClose);
+      }
+      convert_units(aovBinding, tile, data, tile.size.x * tile.size.y, channels);
+      if (!holdsIds) {
+        bakeNormals(aovBinding, data, channels);
+        bakeMargin(aovBinding, data, channels);
+      }
+      if (!direct) {
+        renderBuffer->Map();
+        renderBuffer->WritePixels(data,
+                                  GfVec2i(tile.offset.x, tile.offset.y),
+                                  GfVec2i(tile.size.x, tile.size.y),
+                                  channels,
+                                  isId);
+      }
+      renderBuffer->Unmap();
     }
   }
 }

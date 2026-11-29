@@ -19,6 +19,9 @@ extern ustring u_colorspace_scene_linear;
 extern ustring u_colorspace_scene_linear_srgb;
 /* sRGB. */
 extern ustring u_colorspace_srgb;
+/* sRGB for float images, automatic detection for byte images (USD's "sRGB" source color space,
+ * which automatic detection already reads as sRGB for byte images). */
+extern ustring u_colorspace_srgb_float;
 
 class ColorSpaceProcessor;
 struct Transform;
@@ -35,6 +38,8 @@ class ColorSpaceManager {
 
   /* Test if colorspace is for non-color data. */
   static bool colorspace_is_data(ustring colorspace);
+  /* Test if the OpenColorIO configuration has a color space of this name, role or alias. */
+  static bool colorspace_exists(const char *colorspace);
   /* Return color interop forum interop ID. */
   static const char *colorspace_interop_id(ustring colorspace);
 

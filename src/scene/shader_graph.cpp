@@ -13,7 +13,9 @@
 
 #include "util/log.h"
 #include "util/md5.h"
+#include "util/path.h"
 #include "util/queue.h"
+#include "util/string.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -156,7 +158,7 @@ void ShaderNode::attributes(Shader *shader, AttributeRequestSet *attributes)
         if (shader->has_surface_link()) {
           attributes->add(ATTR_STD_GENERATED);
         }
-        if (shader->has_volume) {
+        if (shader->has_volume_connected) {
           attributes->add(ATTR_STD_GENERATED_TRANSFORM);
         }
       }
@@ -221,6 +223,7 @@ ShaderGraph::ShaderGraph()
 {
   finalized = false;
   simplified = false;
+  interior_medium_connected = false;
   num_node_ids = 0;
   create_node<OutputNode>();
 }
@@ -736,7 +739,7 @@ void ShaderGraph::optimize_volume_output()
   if (!has_valid_volume) {
     /* We can remove the entire volume shader. */
     LOG_TRACE << "Disconnect meaningless volume output.";
-    disconnect(volume_in->link);
+    disconnect(volume_in);
   }
 }
 
@@ -775,14 +778,31 @@ void ShaderGraph::compute_displacement_hash()
     return;
   }
 
-  ShaderNodeSet nodes_displace;
-  find_dependencies(nodes_displace, displacement_in);
+  /* Number only displacement dependencies, in input socket order. Global node
+   * IDs depend on unrelated surface nodes and on graph construction order. A
+   * surface-only edit must not invalidate otherwise identical displacement. */
+  vector<ShaderNode *> nodes_displace = {displacement_in->link->parent};
+  map<ShaderNode *, int> displacement_ids = {{nodes_displace[0], 1}};
+  for (size_t index = 0; index < nodes_displace.size(); ++index) {
+    for (ShaderInput *input : nodes_displace[index]->inputs) {
+      if (input->link) {
+        ShaderNode *dependency = input->link->parent;
+        if (!displacement_ids.contains(dependency)) {
+          const int id = int(displacement_ids.size()) + 1;
+          displacement_ids.emplace(dependency, id);
+          nodes_displace.push_back(dependency);
+        }
+      }
+    }
+  }
 
   MD5Hash md5;
+  /* The same node can expose several outputs with different meanings. */
+  md5.append(displacement_in->link->name().c_str());
   for (ShaderNode *node : nodes_displace) {
     node->hash(md5);
     for (ShaderInput *input : node->inputs) {
-      int link_id = (input->link) ? input->link->parent->id : 0;
+      const int link_id = (input->link) ? displacement_ids.at(input->link->parent) : 0;
       md5.append((uint8_t *)&link_id, sizeof(link_id));
       md5.append((input->link) ? input->link->name().c_str() : "");
     }
@@ -792,6 +812,39 @@ void ShaderGraph::compute_displacement_hash()
        * in the code of the node we need an exception. */
       OSLNode *oslnode = static_cast<OSLNode *>(node);
       md5.append(oslnode->bytecode_hash);
+    }
+
+    /* An image file changed on disk at the same path displaces again, like the image manager
+     * loads it again (OIIOImageLoader::equals). UDIM paths stamp every tile file. */
+    ustring filename;
+    const array<int> *tiles = nullptr;
+    if (node->type == ImageTextureNode::get_node_type()) {
+      ImageTextureNode *image_node = static_cast<ImageTextureNode *>(node);
+      filename = image_node->get_filename();
+      tiles = &image_node->get_tiles();
+    }
+    else if (node->type == EnvironmentTextureNode::get_node_type()) {
+      filename = static_cast<EnvironmentTextureNode *>(node)->get_filename();
+    }
+    if (!filename.empty()) {
+      auto stamp_file = [&md5](const string &path) {
+        const uint64_t stamp[2] = {path_modified_time(path), uint64_t(path_file_size(path))};
+        md5.append((const uint8_t *)stamp, sizeof(stamp));
+      };
+      if (tiles && tiles->size() != 0) {
+        /* Same tile name patterns as ImageManager::add_image. */
+        for (const int tile : *tiles) {
+          string tile_filename = filename.string();
+          string_replace(tile_filename, "<UDIM>", string_printf("%04d", tile));
+          const int u = ((tile - 1001) % 10);
+          const int v = ((tile - 1001) / 10);
+          string_replace(tile_filename, "<UVTILE>", string_printf("u%d_v%d", u + 1, v + 1));
+          stamp_file(tile_filename);
+        }
+      }
+      else {
+        stamp_file(filename.string());
+      }
     }
   }
 
@@ -1188,9 +1241,17 @@ void ShaderGraph::transform_multi_closure(ShaderNode *node, ShaderOutput *weight
   }
 }
 
+bool ShaderGraph::has_volume_connected()
+{
+  return output()->input("Volume")->link;
+}
+
 int ShaderGraph::get_num_closures()
 {
+  assert(finalized);
+
   int num_closures = 0;
+  int num_volume_closures = 0;
   for (ShaderNode *node : nodes) {
     const ClosureType closure_type = node->get_closure_type();
     if (closure_type == CLOSURE_NONE_ID) {
@@ -1202,13 +1263,24 @@ int ShaderGraph::get_num_closures()
     else if (CLOSURE_IS_BSDF_MULTISCATTER(closure_type)) {
       num_closures += 2;
     }
-    else if (CLOSURE_IS_PRINCIPLED(closure_type)) {
+    else if (closure_type == CLOSURE_BSDF_PRINCIPLED_ID) {
+      num_closures += 12;
+    }
+    else if (closure_type == CLOSURE_BSDF_OPEN_PBR_ID) {
+      /* Transparent: 1 (for Opacity)
+       * Fuzz: 1
+       * Coat: 1
+       * Metal: 2
+       * Transmission: 2
+       * Specular: 2
+       * Subsurface: 2
+       * Diffuse: 1. */
       num_closures += 12;
     }
     else if (CLOSURE_IS_VOLUME(closure_type)) {
-      /* TODO(sergey): Verify this is still needed, since we have special minimized volume
-       * storage for the volume steps. */
-      num_closures += MAX_VOLUME_STACK_SIZE;
+      /* Volume closures are allocated separate to surface closures, and the max size is affected
+       * by the max volume stack size within the current object. */
+      num_volume_closures += MAX_VOLUME_STACK_SIZE;
     }
     else if (closure_type == CLOSURE_BSDF_PHYSICAL_CONDUCTOR ||
              closure_type == CLOSURE_BSDF_F82_CONDUCTOR ||
@@ -1223,10 +1295,15 @@ int ShaderGraph::get_num_closures()
       ++num_closures;
     }
   }
+
+  if (has_volume_connected()) {
+    num_closures = max(num_closures, min(num_volume_closures, MAX_CLOSURE));
+  }
+
   return num_closures;
 }
 
-void ShaderGraph::dump_graph(const char *filename)
+void ShaderGraph::dump_graph(const char *filename, const bool verbose)
 {
   FILE *fd = fopen(filename, "w");
 
@@ -1246,6 +1323,9 @@ void ShaderGraph::dump_graph(const char *filename)
     if (!node->inputs.empty()) {
       fprintf(fd, "{");
       for (ShaderInput *socket : node->inputs) {
+        if (!verbose && !socket->link) {
+          continue;
+        }
         if (socket != node->inputs[0]) {
           fprintf(fd, "|");
         }
@@ -1254,18 +1334,29 @@ void ShaderGraph::dump_graph(const char *filename)
       fprintf(fd, "}|");
     }
     fprintf(fd, "%s", node->name.c_str());
+    if (const auto *math = dynamic_cast<VectorMathNode *>(node)) {
+      const NodeEnum *node_enum = math->get_math_type_socket()->enum_values;
+      fprintf(fd, "\\n(%s)", (*node_enum)[math->get_math_type()].c_str());
+    }
+    else if (const auto *math = dynamic_cast<MathNode *>(node)) {
+      const NodeEnum *node_enum = math->get_math_type_socket()->enum_values;
+      fprintf(fd, "\\n(%s)", (*node_enum)[math->get_math_type()].c_str());
+    }
     if (node->bump == SHADER_BUMP_CENTER) {
-      fprintf(fd, " (bump:center)");
+      fprintf(fd, "\\n(bump:center)");
     }
     else if (node->bump == SHADER_BUMP_DX) {
-      fprintf(fd, " (bump:dx)");
+      fprintf(fd, "\\n(bump:dx)");
     }
     else if (node->bump == SHADER_BUMP_DY) {
-      fprintf(fd, " (bump:dy)");
+      fprintf(fd, "\\n(bump:dy)");
     }
     if (!node->outputs.empty()) {
       fprintf(fd, "|{");
       for (ShaderOutput *socket : node->outputs) {
+        if (!verbose && socket->links.empty()) {
+          continue;
+        }
         if (socket != node->outputs[0]) {
           fprintf(fd, "|");
         }

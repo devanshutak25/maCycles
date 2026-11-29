@@ -23,6 +23,7 @@
 #include "util/log.h"
 #include "util/path.h"
 #include "util/progress.h"
+#include "util/time.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -102,6 +103,11 @@ NODE_ABSTRACT_DEFINE(Light)
   SOCKET_BOOLEAN(use_caustics, "Shadow Caustics", false);
 
   SOCKET_INT(max_bounces, "Max Bounces", 1024);
+
+  SOCKET_FLOAT(diffuse_factor, "Diffuse Factor", 1.0f);
+  SOCKET_FLOAT(specular_factor, "Specular Factor", 1.0f);
+
+  SOCKET_FLOAT(shadow_distance, "Shadow Distance", FLT_MAX);
 
   SOCKET_BOOLEAN(is_enabled, "Is Enabled", true);
 
@@ -362,6 +368,9 @@ void BackgroundLight::copy_to_kernel(KernelLight *klight,
     shader_flags |= SHADER_EXCLUDE_SCATTER;
   }
   Light::copy_to_kernel(klight, scene, object, shader_flags);
+  /* The world's forward hits have no diffuse and glossy factors: keep light sampling equal. */
+  klight->diffuse_fac = 1.0f;
+  klight->glossy_fac = 1.0f;
 }
 
 void Light::tag_update(Scene *scene)
@@ -481,16 +490,98 @@ void Light::copy_to_kernel(KernelLight *klight,
   klight->max_bounces = max_bounces;
   copy_v3_v3(klight->strength, strength);
   klight->use_caustics = use_caustics;
+  klight->diffuse_fac = max(diffuse_factor, 0.0f);
+  klight->glossy_fac = max(specular_factor, 0.0f);
+  klight->shadow_distance = max(shadow_distance, 0.0f);
 }
 
 /* Light Manager */
 
-LightManager::LightManager()
+/* What the light tree build used besides the emitter energies. */
+struct LightTreeRefitLight {
+  int object_id;
+  bool is_distant;
+  float3 centroid;
+  BoundBox bbox;
+  OrientationBounds bcone;
+  uint64_t light_set_membership;
+
+  bool operator==(const LightTreeRefitLight &other) const
+  {
+    return object_id == other.object_id && is_distant == other.is_distant &&
+           centroid == other.centroid && bbox.min == other.bbox.min &&
+           bbox.max == other.bbox.max && bcone.axis == other.bcone.axis &&
+           bcone.theta_o == other.bcone.theta_o && bcone.theta_e == other.bcone.theta_e &&
+           light_set_membership == other.light_set_membership;
+  }
+};
+
+struct LightTreeState {
+  /* Frees old light trees off the update path. */
+  TaskPool free_pool;
+
+  /* The device arrays hold a tree built from the inputs below. */
+  bool valid = false;
+  uint64_t light_link_receiver_used = 1;
+  vector<std::pair<const Shader *, EmissionSampling>> shaders;
+  vector<LightTreeRefitLight> lights;
+};
+
+/* The enabled lights in device order, as the light tree constructor adds them. */
+static vector<LightTreeRefitLight> light_tree_refit_lights(Scene *scene)
+{
+  vector<LightTreeRefitLight> lights;
+  int device_light_index = 0;
+  for (Object *object : scene->objects) {
+    if (!object->get_geometry()->is_light()) {
+      continue;
+    }
+    const Light *light = static_cast<const Light *>(object->get_geometry());
+    if (!light->get_is_enabled()) {
+      continue;
+    }
+    const LightTreeEmitter emitter(scene, ~device_light_index++, object->index);
+    lights.push_back({object->index,
+                      light->is_distant_light(),
+                      emitter.centroid,
+                      emitter.measure.bbox,
+                      emitter.measure.bcone,
+                      emitter.light_set_membership});
+  }
+  return lights;
+}
+
+static vector<std::pair<const Shader *, EmissionSampling>> light_tree_refit_shaders(
+    const Scene *scene)
+{
+  vector<std::pair<const Shader *, EmissionSampling>> shaders;
+  shaders.reserve(scene->shaders.size());
+  for (const Shader *shader : scene->shaders) {
+    shaders.emplace_back(shader, shader->emission_sampling);
+  }
+  return shaders;
+}
+
+/* Add the time since `start` to the light update statistics. */
+static void light_update_time(Scene *scene, const char *name, const double start)
+{
+  if (scene->update_stats) {
+    scene->update_stats->light.times.add_entry({name, time_dt() - start});
+  }
+}
+
+LightManager::LightManager() : light_tree_state(make_unique<LightTreeState>())
 {
   update_flags = UPDATE_ALL;
   need_update_background = true;
   last_background_enabled = false;
   last_background_resolution = 0;
+}
+
+LightManager::~LightManager()
+{
+  /* The pool would cancel the pending frees. */
+  light_tree_state->free_pool.wait_work();
 }
 
 bool LightManager::has_background_light(Scene *scene)
@@ -514,7 +605,7 @@ void LightManager::test_enabled_lights(Scene *scene)
    * needed for finer-tuning of settings (for example, check whether we've
    * got portals or not).
    */
-  vector<BackgroundLight *> background_lights;
+  vector<std::pair<BackgroundLight *, const Object *>> background_lights;
   size_t num_lights = 0;
   bool has_portal = false;
   for (Object *object : scene->objects) {
@@ -527,7 +618,7 @@ void LightManager::test_enabled_lights(Scene *scene)
     has_portal |= light->is_portal_light();
 
     if (light->is_background_light()) {
-      background_lights.push_back(static_cast<BackgroundLight *>(light));
+      background_lights.emplace_back(static_cast<BackgroundLight *>(light), object);
     }
 
     num_lights += light->is_enabled;
@@ -544,8 +635,12 @@ void LightManager::test_enabled_lights(Scene *scene)
      * - If we don't need it (no HDRs etc.)
      */
     Shader *shader = scene->background->get_shader(scene);
-    for (BackgroundLight *light : background_lights) {
-      light->is_enabled = has_portal || (light->use_mis && shader->has_surface_spatial_varying);
+    for (const auto &[light, object] : background_lights) {
+      /* Shadow Color only tints light sampling, so a shadow-colored world needs it even when
+       * the world is uniform. */
+      const bool has_shadow_color = reduce_max(object->get_shadow_color()) > 0.0f;
+      light->is_enabled = has_portal || (light->use_mis && (shader->has_surface_spatial_varying ||
+                                                            has_shadow_color));
       if (light->is_enabled) {
         background_enabled = true;
         background_resolution = light->get_map_resolution();
@@ -1067,13 +1162,17 @@ void LightManager::device_update_tree(Device * /*unused*/,
 
   /* TODO: For now, we'll start with a smaller number of max lights in a node.
    * More benchmarking is needed to determine what number works best. */
-  LightTree light_tree(scene, dscene, progress, 8);
+  double start = time_dt();
+  unique_ptr<LightTree> light_tree_ptr = make_unique<LightTree>(scene, dscene, progress, 8);
+  LightTree &light_tree = *light_tree_ptr;
   LightTreeNode *root = light_tree.build(scene, dscene);
+  light_update_time(scene, "device_update_tree (build)", start);
   if (progress.get_cancel()) {
     return;
   }
 
   /* Create arguments for recursive tree flatten. */
+  start = time_dt();
   LightTreeFlatten flatten;
   flatten.scene = scene;
   flatten.emitters = light_tree.get_emitters();
@@ -1081,6 +1180,8 @@ void LightManager::device_update_tree(Device * /*unused*/,
   /* We want to create separate arrays corresponding to triangles and lights,
    * which will be used to index back into the light tree for PDF calculations. */
   flatten.light_array = dscene->light_to_tree.alloc(scene->objects.size());
+  /* Lights not in the tree have no entry: keep their lookups deterministic. */
+  std::fill_n(flatten.light_array, scene->objects.size(), 0u);
   flatten.triangle_array = dscene->triangle_to_tree.alloc(light_tree.num_triangles);
 
   /* Allocate emitters */
@@ -1144,13 +1245,365 @@ void LightManager::device_update_tree(Device * /*unused*/,
     LOG_INFO << "Specialized light tree for light linking, with "
              << light_link_nodes.size() - light_tree.num_nodes << " additional nodes.";
   }
+  light_update_time(scene, "device_update_tree (flatten)", start);
 
   /* Copy arrays to device. */
+  start = time_dt();
   dscene->light_tree_nodes.copy_to_device();
   dscene->light_tree_emitters.copy_to_device();
   dscene->light_to_tree.copy_to_device();
   dscene->object_lookup_offset.copy_to_device();
   dscene->triangle_to_tree.copy_to_device();
+  light_update_time(scene, "device_update_tree (copy to device)", start);
+
+  /* What the refit needs to tell an energy-only update. */
+  LightTreeState &state = *light_tree_state;
+  state.light_link_receiver_used = use_light_linking ? light_tree.light_link_receiver_used : 1;
+  state.shaders = light_tree_refit_shaders(scene);
+  state.lights = light_tree_refit_lights(scene);
+  state.valid = true;
+
+  /* Freeing the millions of nodes of a large tree takes about 0.1 s: do it off the update path,
+   * the device arrays above no longer refer to the tree. Inline when there is no other thread. */
+  LightTree *old_tree = light_tree_ptr.release();
+  auto free_tree = [old_tree] {
+    const double free_start = time_dt();
+    delete old_tree;
+    LOG_DEBUG << "Light tree freed in " << time_dt() - free_start << " s.";
+  };
+  if (TaskScheduler::max_concurrency() <= 1) {
+    free_tree();
+  }
+  else {
+    light_tree_state->free_pool.push(free_tree);
+  }
+}
+
+const char *LightManager::light_tree_refit_blocker(Scene *scene) const
+{
+  /* Unset: interactive renders only, so final renders stay as before. 0: never, 1: always. */
+  static const int refit_env = [] {
+    const char *str = getenv("CYCLES_LIGHT_TREE_REFIT");
+    return str ? atoi(str) : -1;
+  }();
+  const LightTreeState &state = *light_tree_state;
+
+  if (refit_env == 0) {
+    return "disabled by CYCLES_LIGHT_TREE_REFIT=0";
+  }
+  if (refit_env == -1 && scene->params.background) {
+    return "final render";
+  }
+  if (!state.valid || !scene->integrator->get_use_light_tree()) {
+    return "no light tree";
+  }
+  /* Geometry, objects, transforms, visibility, light linking, IES and the emitter set. */
+  if (update_flags & ~(SHADER_MODIFIED | SHADER_COMPILED | LIGHT_MODIFIED)) {
+    return "not only emission changed";
+  }
+  /* The emission sampling decides which triangles are emitters and their bounding cones. */
+  if (state.shaders != light_tree_refit_shaders(scene)) {
+    return "emission sampling changed";
+  }
+  /* Enabled lights (whose device index the tree stores), their bounds, cones and light sets. */
+  if (state.lights != light_tree_refit_lights(scene)) {
+    return "lights changed";
+  }
+  return nullptr;
+}
+
+static float light_tree_refit_node(KernelLightTreeNode *knodes,
+                                   const KernelLightTreeEmitter *kemitters,
+                                   const int index,
+                                   vector<bool> &done);
+
+/* The energy below a node: the sum of its emitters for a leaf, of its children otherwise. */
+static float light_tree_refit_children(KernelLightTreeNode *knodes,
+                                       const KernelLightTreeEmitter *kemitters,
+                                       const int index,
+                                       vector<bool> &done)
+{
+  const KernelLightTreeNode &knode = knodes[index];
+  if (knode.type >= LIGHT_TREE_LEAF) {
+    float energy = 0.0f;
+    for (int i = 0; i < knode.num_emitters; i++) {
+      energy += kemitters[knode.leaf.first_emitter + i].energy;
+    }
+    return energy;
+  }
+  assert(knode.type == LIGHT_TREE_INNER);
+  return light_tree_refit_node(knodes, kemitters, knode.inner.left_child, done) +
+         light_tree_refit_node(knodes, kemitters, knode.inner.right_child, done);
+}
+
+/* Set the energy of a node to the one below it. Nodes shared by light linking trees once. */
+static float light_tree_refit_node(KernelLightTreeNode *knodes,
+                                   const KernelLightTreeEmitter *kemitters,
+                                   const int index,
+                                   vector<bool> &done)
+{
+  if (!done[index]) {
+    knodes[index].energy = light_tree_refit_children(knodes, kemitters, index, done);
+    done[index] = true;
+  }
+  return knodes[index].energy;
+}
+
+/* The topology, bounds and cones of the light tree depend on geometry, the emission sampling and
+ * the lights, not on energies, so an energy-only edit (emission strength or colour, light
+ * strength) keeps them: recompute the energies of the emitters as the build does, sum them up the
+ * flattened nodes and upload. The tree stays valid, the build's split heuristic would only have
+ * chosen other splits for strongly non-uniform energy changes, which costs noise, not bias. */
+bool LightManager::device_update_tree_refit(DeviceScene *dscene, Scene *scene)
+{
+  const double start = time_dt();
+  KernelLightTreeEmitter *kemitters = dscene->light_tree_emitters.data();
+  KernelLightTreeNode *knodes = dscene->light_tree_nodes.data();
+  const int num_emitters = int(dscene->light_tree_emitters.size());
+  const int num_nodes = int(dscene->light_tree_nodes.size());
+
+  /* Lights and triangles. The kernel tells them apart like this (kernel/light/tree.h). */
+  std::atomic<bool> valid = true;
+  parallel_for(0, num_emitters, [&](const int i) {
+    KernelLightTreeEmitter &kemitter = kemitters[i];
+    int prim_id = kemitter.light.id;
+    if (prim_id >= 0) {
+      if (kemitter.object_id == OBJECT_NONE) {
+        return; /* Mesh instance, below. */
+      }
+      const Object *object = scene->objects[kemitter.object_id];
+      prim_id -= int(static_cast<const Mesh *>(object->get_geometry())->prim_offset);
+    }
+    const float energy = LightTreeEmitter(scene, prim_id, kemitter.object_id).measure.energy;
+    /* The build leaves emitters without energy out of the bounds and cones of their nodes. */
+    if (!isfinite_safe(energy) || (kemitter.energy == 0.0f && energy != 0.0f)) {
+      valid = false;
+    }
+    kemitter.energy = energy;
+  });
+  if (!valid) {
+    LOG_DEBUG << "Light tree refit not possible: an emitter gained energy or has no finite one.";
+    return false;
+  }
+
+  /* Mesh instances: the energy of the mesh subtree (in object space unless the transform is
+   * applied), transformed like the build does. */
+  vector<bool> done(num_nodes, false);
+  vector<std::pair<int, int>> mesh_emitters; /* Emitter, node holding the mesh subtree. */
+  std::unordered_map<int, float> subtree_energy;
+  for (int i = 0; i < num_emitters; i++) {
+    const KernelLightTreeEmitter &kemitter = kemitters[i];
+    if (kemitter.light.id < 0 || kemitter.object_id != OBJECT_NONE) {
+      continue;
+    }
+    const KernelLightTreeNode &knode = knodes[kemitter.mesh.node_id];
+    const int reference = (knode.type == LIGHT_TREE_INSTANCE) ? knode.instance.reference :
+                                                                kemitter.mesh.node_id;
+    mesh_emitters.emplace_back(i, reference);
+    if (subtree_energy.find(reference) == subtree_energy.end()) {
+      /* Not the reference node itself: its energy is the one of its own object. */
+      subtree_energy[reference] = light_tree_refit_children(knodes, kemitters, reference, done);
+    }
+  }
+  parallel_for(0, int(mesh_emitters.size()), [&](const int j) {
+    KernelLightTreeEmitter &kemitter = kemitters[mesh_emitters[j].first];
+    float energy = subtree_energy.find(mesh_emitters[j].second)->second;
+    Object *object = scene->objects[kemitter.mesh.object_id];
+    Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
+    float scale_squared;
+    if (!mesh->transform_applied) {
+      if (transform_uniform_scale(object->get_tfm(), scale_squared)) {
+        energy *= scale_squared;
+      }
+      else {
+        /* Non-uniform scale: the build counts the transformed triangles again. */
+        energy = 0.0f;
+        const size_t mesh_num_triangles = mesh->num_triangles();
+        for (size_t i = 0; i < mesh_num_triangles; i++) {
+          if (LightTree::triangle_usable_as_light(mesh, i)) {
+            energy += LightTreeEmitter(scene, i, object->index, true).measure.energy;
+          }
+        }
+      }
+    }
+    knodes[kemitter.mesh.node_id].energy = energy;
+    kemitter.energy = energy;
+  });
+
+  /* The top level trees: one, or one per receiver light set with light linking. */
+  if (num_nodes) {
+    for (int tree_index = 0; tree_index < LIGHT_LINK_SET_MAX; tree_index++) {
+      if (light_tree_state->light_link_receiver_used & (uint64_t(1) << tree_index)) {
+        light_tree_refit_node(
+            knodes, kemitters, dscene->data.light_link_sets[tree_index].light_tree_root, done);
+      }
+    }
+  }
+  light_update_time(scene, "device_update_tree (refit)", start);
+
+  const double copy_start = time_dt();
+  dscene->light_tree_nodes.copy_to_device();
+  dscene->light_tree_emitters.copy_to_device();
+  light_update_time(scene, "device_update_tree (copy to device)", copy_start);
+
+  LOG_INFO << "Light tree refit: updated the energies of " << num_emitters << " emitters and "
+           << num_nodes << " nodes in " << time_dt() - start << " s, without a rebuild.";
+  return true;
+}
+
+template<typename T> static vector<T> light_tree_array_copy(const device_vector<T> &array)
+{
+  return vector<T>(array.data(), array.data() + array.size());
+}
+
+template<typename T>
+static void light_tree_array_restore(device_vector<T> &array, const vector<T> &copy)
+{
+  T *data = array.alloc(copy.size());
+  std::copy(copy.begin(), copy.end(), data);
+  array.copy_to_device();
+}
+
+/* CYCLES_LIGHT_TREE_VERIFY=1 (tests): after a refit, build the tree again and compare the energies
+ * of the emitters and of the nodes (only the roots when the rebuild has another topology). A wrong
+ * refit energy only adds noise, so renders cannot show it. The refit tree is put back afterwards. */
+void LightManager::device_update_tree_refit_verify(Device *device,
+                                                   DeviceScene *dscene,
+                                                   Scene *scene,
+                                                   Progress &progress)
+{
+  static const bool verify = [] {
+    const char *str = getenv("CYCLES_LIGHT_TREE_VERIFY");
+    return str && atoi(str) != 0;
+  }();
+  if (!verify) {
+    return;
+  }
+
+  const vector<KernelLightTreeNode> nodes = light_tree_array_copy(dscene->light_tree_nodes);
+  const vector<KernelLightTreeEmitter> emitters = light_tree_array_copy(
+      dscene->light_tree_emitters);
+  const vector<uint> light_to_tree = light_tree_array_copy(dscene->light_to_tree);
+  const vector<uint> object_lookup_offset = light_tree_array_copy(dscene->object_lookup_offset);
+  const vector<uint> triangle_to_tree = light_tree_array_copy(dscene->triangle_to_tree);
+  KernelLightLinkSet light_link_sets[LIGHT_LINK_SET_MAX];
+  memcpy(light_link_sets, dscene->data.light_link_sets, sizeof(light_link_sets));
+
+  device_update_tree(device, dscene, scene, progress);
+  if (progress.get_cancel()) {
+    return;
+  }
+
+  const KernelLightTreeNode *knodes = dscene->light_tree_nodes.data();
+  const KernelLightTreeEmitter *kemitters = dscene->light_tree_emitters.data();
+  const size_t num_nodes = dscene->light_tree_nodes.size();
+  const size_t num_emitters = dscene->light_tree_emitters.size();
+
+  /* Emitter energies are equal, node sums only up to the float summation order. */
+  const float tolerance = 1e-4f;
+  auto differs = [tolerance](const float a, const float b) {
+    return !(fabsf(a - b) <= tolerance * max(fabsf(a), fabsf(b)));
+  };
+  /* An emitter is a light (~device index), a triangle or a mesh instance (OBJECT_NONE). */
+  auto key = [](const KernelLightTreeEmitter &kemitter) {
+    return (uint64_t(uint(kemitter.object_id)) << 32) | uint(kemitter.light.id);
+  };
+
+  /* The rebuild may order the emitters differently. */
+  std::unordered_map<uint64_t, float> rebuild_energy;
+  for (size_t i = 0; i < num_emitters; i++) {
+    rebuild_energy[key(kemitters[i])] = kemitters[i].energy;
+  }
+  bool same_topology = nodes.size() == num_nodes && emitters.size() == num_emitters &&
+                       memcmp(light_link_sets,
+                              dscene->data.light_link_sets,
+                              sizeof(light_link_sets)) == 0;
+  /* Emitters of the refit missing in the rebuild count as mismatches, extra ones of the rebuild
+   * by the difference in count. */
+  size_t emitter_mismatches = (num_emitters > emitters.size()) ? num_emitters - emitters.size() :
+                                                                 0;
+  size_t first_emitter = emitters.size();
+  float first_emitter_refit = 0.0f;
+  float first_emitter_rebuild = 0.0f;
+  for (size_t i = 0; i < emitters.size(); i++) {
+    const auto it = rebuild_energy.find(key(emitters[i]));
+    /* -1: the rebuild has no such emitter. */
+    const float rebuild = (it == rebuild_energy.end()) ? -1.0f : it->second;
+    if (differs(emitters[i].energy, rebuild)) {
+      if (first_emitter == emitters.size()) {
+        first_emitter = i;
+        first_emitter_refit = emitters[i].energy;
+        first_emitter_rebuild = rebuild;
+      }
+      emitter_mismatches++;
+    }
+    if (same_topology &&
+        (key(emitters[i]) != key(kemitters[i]) || emitters[i].bit_trail != kemitters[i].bit_trail))
+    {
+      same_topology = false;
+    }
+  }
+
+  for (size_t i = 0; same_topology && i < num_nodes; i++) {
+    const KernelLightTreeNode &a = nodes[i];
+    const KernelLightTreeNode &b = knodes[i];
+    same_topology = a.type == b.type && a.num_emitters == b.num_emitters &&
+                    a.inner.left_child == b.inner.left_child &&
+                    (a.type != LIGHT_TREE_INNER || a.inner.right_child == b.inner.right_child) &&
+                    a.bit_trail == b.bit_trail && a.bit_skip == b.bit_skip;
+  }
+  /* Every node with the same topology, else the root of every light linking tree: its energy is
+   * the sum of the whole tree whatever the splits. */
+  vector<std::pair<uint, uint>> compare_nodes; /* Refit node, rebuild node. */
+  if (same_topology) {
+    for (size_t i = 0; i < num_nodes; i++) {
+      compare_nodes.emplace_back(uint(i), uint(i));
+    }
+  }
+  else if (!nodes.empty() && num_nodes) {
+    for (int tree_index = 0; tree_index < LIGHT_LINK_SET_MAX; tree_index++) {
+      if (light_tree_state->light_link_receiver_used & (uint64_t(1) << tree_index)) {
+        compare_nodes.emplace_back(light_link_sets[tree_index].light_tree_root,
+                                   dscene->data.light_link_sets[tree_index].light_tree_root);
+      }
+    }
+  }
+  size_t node_mismatches = 0;
+  std::pair<uint, uint> first_node(0, 0);
+  for (const std::pair<uint, uint> &node : compare_nodes) {
+    if (differs(nodes[node.first].energy, knodes[node.second].energy)) {
+      if (node_mismatches++ == 0) {
+        first_node = node;
+      }
+    }
+  }
+
+  const char *compared = same_topology ? " nodes (same topology)" :
+                                         " tree roots (the rebuild has another topology)";
+  if (emitter_mismatches == 0 && node_mismatches == 0) {
+    LOG_INFO << "light tree refit verify: OK, " << emitters.size() << " emitters and "
+             << compare_nodes.size() << compared << " agree within " << tolerance
+             << " relative.";
+  }
+  else {
+    LOG_WARNING << "light tree refit verify: FAILED, " << emitter_mismatches << " of "
+                << emitters.size() << " emitters (rebuild " << num_emitters << ") and "
+                << node_mismatches << " of " << compare_nodes.size() << compared
+                << " differ by more than " << tolerance << " relative. First emitter "
+                << first_emitter << ": refit " << first_emitter_refit << ", rebuild "
+                << first_emitter_rebuild << " (-1: missing); first node " << first_node.first
+                << ": refit " << (node_mismatches ? nodes[first_node.first].energy : 0.0f)
+                << ", rebuild " << (node_mismatches ? knodes[first_node.second].energy : 0.0f)
+                << ".";
+  }
+
+  /* Render with the refit tree, as without the verify. */
+  light_tree_array_restore(dscene->light_tree_nodes, nodes);
+  light_tree_array_restore(dscene->light_tree_emitters, emitters);
+  light_tree_array_restore(dscene->light_to_tree, light_to_tree);
+  light_tree_array_restore(dscene->object_lookup_offset, object_lookup_offset);
+  light_tree_array_restore(dscene->triangle_to_tree, triangle_to_tree);
+  memcpy(dscene->data.light_link_sets, light_link_sets, sizeof(light_link_sets));
 }
 
 static void background_cdf(int start,
@@ -1230,7 +1683,9 @@ void LightManager::device_update_background(Device *device,
     kbackground->map_res_x = 0;
     kbackground->map_res_y = 0;
     kbackground->map_dD = FLT_MAX;
-    kbackground->use_mis = (kbackground->portal_weight > 0.0f);
+    /* Portals only guide the sampling of a background light: without one, MIS would look up
+     * the light tree with an invalid background object index. */
+    kbackground->use_mis = false;
     return;
   }
 
@@ -1293,8 +1748,10 @@ void LightManager::device_update_background(Device *device,
   kbackground->use_sun_guiding = (num_suns == 1);
   if (!kbackground->use_sun_guiding) {
     kbackground->sun_weight = 0.0f;
-    environment_res.x = max(environment_res.x, 4096);
-    environment_res.y = max(environment_res.y, 2048);
+    if (num_suns > 1) {
+      environment_res.x = max(environment_res.x, 4096);
+      environment_res.y = max(environment_res.y, 2048);
+    }
   }
 
   /* Enable MIS for background sampling if any strategy is active. */
@@ -1442,6 +1899,11 @@ void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
     else if (light->is_enabled) {
       light->copy_to_kernel(klights + light_index, scene, object);
       light_index++;
+      /* The object manager picks the last background light, which may be disabled and so have
+       * no light tree entry for the forward MIS lookup: use the enabled one. */
+      if (light->is_background_light()) {
+        dscene->data.background.object_index = object->index;
+      }
     }
   }
 
@@ -1455,6 +1917,10 @@ void LightManager::device_update(Device *device,
                                  Scene *scene,
                                  Progress &progress)
 {
+  /* An old tree is freed by the next update at the latest, also when the workers were busy
+   * rendering: waiting runs a pending free on this thread. So at most one old tree is alive. */
+  light_tree_state->free_pool.wait_work();
+
   if (!need_update()) {
     return;
   }
@@ -1468,7 +1934,14 @@ void LightManager::device_update(Device *device,
   /* Detect which lights are enabled, also determines if we need to update the background. */
   test_enabled_lights(scene);
 
-  device_free(device, dscene, need_update_background);
+  /* Only emitter energies changed: keep the light tree and update its energies. */
+  const char *refit_blocker = light_tree_refit_blocker(scene);
+  if (refit_blocker) {
+    LOG_DEBUG << "Light tree refit not possible: " << refit_blocker << ".";
+  }
+  bool refit = refit_blocker == nullptr;
+
+  device_free(device, dscene, need_update_background, !refit);
 
   device_update_lights(dscene, scene);
   if (progress.get_cancel()) {
@@ -1487,7 +1960,16 @@ void LightManager::device_update(Device *device,
     return;
   }
 
-  device_update_tree(device, dscene, scene, progress);
+  if (refit && !device_update_tree_refit(dscene, scene)) {
+    device_free_light_tree(dscene);
+    refit = false;
+  }
+  if (refit) {
+    device_update_tree_refit_verify(device, dscene, scene, progress);
+  }
+  else {
+    device_update_tree(device, dscene, scene, progress);
+  }
   if (progress.get_cancel()) {
     return;
   }
@@ -1501,15 +1983,24 @@ void LightManager::device_update(Device *device,
   need_update_background = false;
 }
 
-void LightManager::device_free(Device * /*unused*/,
-                               DeviceScene *dscene,
-                               const bool free_background)
+void LightManager::device_free_light_tree(DeviceScene *dscene)
 {
   dscene->light_tree_nodes.free();
   dscene->light_tree_emitters.free();
   dscene->light_to_tree.free();
   dscene->object_lookup_offset.free();
   dscene->triangle_to_tree.free();
+  light_tree_state->valid = false;
+}
+
+void LightManager::device_free(Device * /*unused*/,
+                               DeviceScene *dscene,
+                               const bool free_background,
+                               const bool free_light_tree)
+{
+  if (free_light_tree) {
+    device_free_light_tree(dscene);
+  }
 
   dscene->light_distribution.free();
   dscene->lights.free();

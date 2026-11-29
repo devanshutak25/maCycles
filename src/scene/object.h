@@ -61,6 +61,9 @@ class Object : public Node {
 
   NODE_SOCKET_API(bool, is_bake_target)
 
+  /* The emission is a light's: the visible lights pass gets it instead of the emission pass. */
+  NODE_SOCKET_API(bool, is_geometry_light)
+
   NODE_SOCKET_API(float3, dupli_generated)
   NODE_SOCKET_API(float2, dupli_uv)
 
@@ -68,6 +71,14 @@ class Object : public Node {
   NODE_SOCKET_API(int, particle_index);
 
   NODE_SOCKET_API(float, ao_distance)
+
+  /* Nested dielectric priority, overriding the one of the shaders when 0 or more. */
+  NODE_SOCKET_API(int, dielectric_priority)
+
+  /* Shadow color of a light or of a geometry light's emissive mesh: what an occluded light still
+   * contributes, L * (T + (1 - T) * color) with T the shadow transmission. Black (default) is a
+   * regular shadow, white none. */
+  NODE_SOCKET_API(float3, shadow_color)
 
   NODE_SOCKET_API(ustring, lightgroup)
   NODE_SOCKET_API(uint, receiver_light_set)
@@ -182,7 +193,9 @@ class ObjectManager {
 
   void device_free(Device *device, DeviceScene *dscene, bool force_free);
 
-  void tag_update(Scene *scene, const uint32_t flag);
+  /* notify_geometry false: the change concerns light objects only, which are not in any
+   * acceleration structure, so the geometry manager is not tagged. */
+  void tag_update(Scene *scene, const uint32_t flag, const bool notify_geometry = true);
 
   bool need_update() const;
 

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "kernel/svm/mx_node_types.h"
 #include "kernel/svm/types.h"
 
 CCL_NAMESPACE_BEGIN
@@ -1086,6 +1087,7 @@ struct SVMNodeGlossyBsdfData {
   SVMInputFloat roughness;
   SVMInputFloat anisotropy;
   SVMInputFloat rotation;
+  SVMInputFloat retroreflectivity;
   SVMStackOffset normal_offset;
   SVMStackOffset tangent_offset;
   uint8_t _pad[2];
@@ -1110,6 +1112,9 @@ struct SVMNodeGlassBsdfData {
   SVMInputFloat anisotropy;
   SVMInputFloat rotation;
   SVMInputFloat ior;
+  SVMInputFloat dispersion_scale;
+  SVMInputFloat dispersion_abbe_number;
+  SVMInputFloat retroreflectivity;
   SVMInputFloat thin_film_thickness;
   SVMInputFloat thin_film_ior;
   SVMStackOffset normal_offset;
@@ -1127,6 +1132,7 @@ struct SVMNodeMetallicBsdfData {
   SVMInputFloat roughness;
   SVMInputFloat anisotropy;
   SVMInputFloat rotation;
+  SVMInputFloat retroreflectivity;
   SVMInputFloat thin_film_thickness;
   SVMInputFloat thin_film_ior;
   SVMStackOffset normal_offset;
@@ -1185,6 +1191,7 @@ struct SVMNodePrincipledBsdfData {
   SVMInputFloat specular_ior_level;
   SVMInputFloat anisotropic;
   SVMInputFloat anisotropic_rotation;
+  SVMInputFloat retroreflectivity;
   /* Transmission. */
   SVMInputFloat transmission_dispersion_scale;
   SVMInputFloat transmission_dispersion_abbe_number;
@@ -1212,6 +1219,59 @@ struct SVMNodePrincipledBsdfData {
 };
 static_assert(alignof(SVMNodePrincipledBsdfData) <= alignof(uint));
 static_assert(sizeof(SVMNodePrincipledBsdfData) % sizeof(uint) == 0);
+
+/* OpenPBR BSDF. */
+struct SVMNodeOpenPBRBsdfData {
+  /* Base */
+  SVMInputFloat base_weight;
+  SVMInputFloat3 base_color;
+  SVMInputFloat base_metalness;
+  SVMInputFloat base_diffuse_roughness;
+  /* Specular */
+  SVMInputFloat specular_weight;
+  SVMInputFloat3 specular_color;
+  SVMInputFloat specular_roughness;
+  SVMInputFloat specular_roughness_anisotropy;
+  SVMInputFloat specular_ior;
+  /* Transmission */
+  SVMInputFloat transmission_weight;
+  SVMInputFloat3 transmission_color;
+  SVMInputFloat transmission_dispersion_scale;
+  SVMInputFloat transmission_dispersion_abbe_number;
+  /* Subsurface Scattering */
+  SVMInputFloat subsurface_weight;
+  SVMInputFloat3 subsurface_color;
+  SVMInputFloat subsurface_radius;
+  SVMInputFloat3 subsurface_radius_scale;
+  SVMInputFloat subsurface_scatter_anisotropy;
+  /* Coat */
+  SVMInputFloat coat_weight;
+  SVMInputFloat3 coat_color;
+  SVMInputFloat coat_roughness;
+  SVMInputFloat coat_roughness_anisotropy;
+  SVMInputFloat coat_ior;
+  SVMInputFloat coat_darkening;
+  /* Fuzz */
+  SVMInputFloat fuzz_weight;
+  SVMInputFloat3 fuzz_color;
+  SVMInputFloat fuzz_roughness;
+  /* Thin-Film*/
+  SVMInputFloat thin_film_weight;
+  SVMInputFloat thin_film_thickness;
+  SVMInputFloat thin_film_ior;
+  /* Emission */
+  SVMInputFloat emission_luminance;
+  SVMInputFloat3 emission_color;
+  /* Geometry */
+  SVMInputFloat geometry_opacity;
+  SVMInputInt geometry_thin_walled;
+  SVMStackOffset geometry_normal_offset;
+  SVMStackOffset geometry_tangent_offset;
+  SVMStackOffset geometry_coat_normal_offset;
+  SVMStackOffset geometry_coat_tangent_offset;
+};
+static_assert(alignof(SVMNodeOpenPBRBsdfData) <= alignof(uint));
+static_assert(sizeof(SVMNodeOpenPBRBsdfData) % sizeof(uint) == 0);
 
 /* Principled Hair BSDF. */
 struct SVMNodePrincipledHairBsdfData {

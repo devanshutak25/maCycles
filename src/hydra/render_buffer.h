@@ -67,6 +67,12 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
 
   bool IsResourceUsed() const;
 
+  // Whether a resource (the display driver's texture) is set; Houdini reads the pixels otherwise
+  bool HasResource() const
+  {
+    return _hasResource;
+  }
+
   PXR_NS::VtValue GetResource(bool multiSampled = false) const override;
 
   void SetResource(const PXR_NS::VtValue &resource);
@@ -76,6 +82,13 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
                    const PXR_NS::GfVec2i &dims,
                    const int channels,
                    bool isId = false);
+
+  /* The Cycles session thread writes the pixels while Hydra allocates and maps the buffer on
+   * its own threads: hold this while reading the size and writing the data. */
+  std::unique_lock<std::recursive_mutex> LockData()
+  {
+    return std::unique_lock(_dataMutex);
+  }
 
  private:
   void _Deallocate() override;
@@ -87,14 +100,13 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
   bool _floatIds = false;
 
   std::vector<uint8_t> _data;
+  std::recursive_mutex _dataMutex;
   PXR_NS::VtValue _resource;
   mutable std::atomic_bool _resourceUsed = false;
+  std::atomic_bool _hasResource = false;
 
   std::atomic_int _mapped = 0;
   std::atomic_bool _converged = false;
-  /* Held from Map to Unmap: the Cycles thread writes the data while the host reads it (and
-   * Map resizes it after Allocate), which corrupted the heap when the two overlapped. */
-  std::recursive_mutex _dataMutex;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

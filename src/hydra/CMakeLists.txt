@@ -31,15 +31,22 @@ set(SRC_HD_CYCLES_HEADERS
   geometry.inl
   implicit_mesh.h
   instancer.h
+  bake.h
+  cylinder_light.h
+  dome_texture.h
   light.h
   material.h
   mesh.h
+  mesh_attributes.h
+  mesh_light.h
   node_util.h
   output_driver.h
+  parallax_occlusion.h
   pointcloud.h
   render_buffer.h
   render_delegate.h
   render_pass.h
+  render_pass_scene_index.h
   render_settings.h
   resync_scene_index.h
   session.h
@@ -55,15 +62,21 @@ set(SRC_HD_CYCLES
   geometry.cpp
   implicit_mesh.cpp
   instancer.cpp
+  bake.cpp
+  cylinder_light.cpp
+  dome_texture.cpp
   light.cpp
   material.cpp
   mesh.cpp
+  mesh_light.cpp
   node_util.cpp
   output_driver.cpp
+  parallax_occlusion.cpp
   pointcloud.cpp
   render_buffer.cpp
   render_delegate.cpp
   render_pass.cpp
+  render_pass_scene_index.cpp
   render_settings.cpp
   resync_scene_index.cpp
   session.cpp
@@ -85,11 +98,24 @@ if(TARGET hdMtlx)
   list(APPEND SRC_HD_CYCLES_HEADERS materialx.h)
 endif()
 
-# Volumes from SOPs in a Houdini LOP stage, read through Houdini's libraries.
-if(HOUDINI_FOUND AND WITH_OPENVDB)
-  list(APPEND SRC_HD_CYCLES houdini_volume.cpp)
-  list(APPEND SRC_HD_CYCLES_HEADERS houdini_volume.h)
-  add_definitions(-DWITH_HOUDINI_VOLUMES)
+# Workarounds for what mayaHydra gives the render delegate (see HdCyclesLightMultiplier).
+if(WITH_CYCLES_HYDRA_MAYA_MODULE)
+  add_definitions(-DWITH_HYDRA_MAYA)
+endif()
+
+# Volumes from SOPs in a Houdini LOP stage and Houdini image formats (.rat), read through
+# Houdini's libraries.
+if(HOUDINI_FOUND)
+  set(_hdk_sources houdini_image.cpp)
+  list(APPEND SRC_HD_CYCLES houdini_image.cpp)
+  list(APPEND SRC_HD_CYCLES_HEADERS houdini_image.h)
+  add_definitions(-DWITH_HOUDINI_IMAGES)
+  if(WITH_OPENVDB)
+    list(APPEND _hdk_sources houdini_volume.cpp)
+    list(APPEND SRC_HD_CYCLES houdini_volume.cpp)
+    list(APPEND SRC_HD_CYCLES_HEADERS houdini_volume.h)
+    add_definitions(-DWITH_HOUDINI_VOLUMES)
+  endif()
   # Houdini Development Kit definitions, see toolkit/cmake/HoudiniConfig.cmake.
   set(_hdk_definitions
     SIZEOF_VOID_P=8 SESI_LITTLE_ENDIAN UT_ASSERT_LEVEL=0 MAKING_DSO
@@ -104,10 +130,12 @@ if(HOUDINI_FOUND AND WITH_OPENVDB)
   else()
     list(APPEND _hdk_definitions LINUX AMD64 _GNU_SOURCE)
   endif()
-  set_source_files_properties(houdini_volume.cpp PROPERTIES COMPILE_DEFINITIONS "${_hdk_definitions}")
+  set_source_files_properties(${_hdk_sources} PROPERTIES COMPILE_DEFINITIONS "${_hdk_definitions}")
   unset(_hdk_definitions)
-  # Houdini libraries used by the VDB and volume primitives and their headers.
-  foreach(_hdk_lib GT GU GEO UT CE)
+  unset(_hdk_sources)
+  # Houdini libraries used by the VDB and volume primitives, image files, op: images (TIL, PXL) and
+  # their headers.
+  foreach(_hdk_lib GT GU GEO UT CE IMG TIL PXL)
     find_library(_hdk_library NAMES lib${_hdk_lib} HOUDINI_${_hdk_lib}
       PATHS ${HOUDINI_ROOT}/custom/houdini/dsolib ${HOUDINI_ROOT}/dsolib
       ${HOUDINI_ROOT}/Frameworks/Houdini.framework/Libraries NO_DEFAULT_PATH)
@@ -180,6 +208,27 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
     cycles_hydra
   )
 
+  # UsdImaging adapters in their own library that only links USD: UsdImaging loads keyless
+  # adapters in every session, so in hdCycles they would load Cycles for any renderer.
+  set(HdCyclesImagingName hdCyclesImaging)
+  add_library(${HdCyclesImagingName} SHARED imaging_plugin.cpp)
+  set_target_properties(${HdCyclesImagingName}
+    PROPERTIES PREFIX ""
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+  target_compile_definitions(${HdCyclesImagingName}
+    PRIVATE
+    MFB_PACKAGE_NAME=${HdCyclesImagingName}
+    MFB_ALT_PACKAGE_NAME=${HdCyclesImagingName}
+    $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX=1>
+  )
+  target_include_directories(${HdCyclesImagingName} SYSTEM PRIVATE ${USD_INCLUDE_DIR})
+  target_link_libraries(${HdCyclesImagingName}
+    bf::dependencies::optional::tbb
+    bf::dependencies::optional::usd
+  )
+
   if(APPLE)
     set_property(
       TARGET
@@ -210,10 +259,12 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
   if(HOUDINI_FOUND)
     delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "plugInfo.json" ${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins)
     delayed_install("" $<TARGET_FILE:${HdCyclesPluginName}> ${CYCLES_HYDRA_INSTALL_PATH}/usd)
+    delayed_install("" $<TARGET_FILE:${HdCyclesImagingName}> ${CYCLES_HYDRA_INSTALL_PATH}/usd)
   else()
     # Put the root `plugInfo.json` one level up.
     delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "plugInfo.json" ${CYCLES_HYDRA_INSTALL_PATH})
     delayed_install("" $<TARGET_FILE:${HdCyclesPluginName}> ${CYCLES_HYDRA_INSTALL_PATH})
+    delayed_install("" $<TARGET_FILE:${HdCyclesImagingName}> ${CYCLES_HYDRA_INSTALL_PATH})
   endif()
 
   set_target_properties(${HdCyclesPluginName}
@@ -254,16 +305,34 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
     @ONLY
   )
 
+  # The imaging plugin folder is a sibling of the delegate's, its library next to hdCycles.
+  string(REPLACE "${HdCyclesPluginName}${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    "${HdCyclesImagingName}${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    PLUG_INFO_IMAGING_LIBRARY_PATH "${PLUG_INFO_LIBRARY_PATH}")
+  configure_file(resources/imaging/plugInfo.json
+    ${CMAKE_CURRENT_BINARY_DIR}/imaging/resources/plugInfo.json
+    @ONLY
+  )
+
   if(HOUDINI_FOUND)
     delayed_install("${CMAKE_CURRENT_BINARY_DIR}/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins/${HdCyclesPluginName}/resources")
+    delayed_install("${CMAKE_CURRENT_BINARY_DIR}/imaging/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins/${HdCyclesImagingName}/resources")
     # Houdini package, renderer registration and shader nodes.
     add_subdirectory(houdini)
   else()
     delayed_install("${CMAKE_CURRENT_BINARY_DIR}/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesPluginName}/resources")
+    delayed_install("${CMAKE_CURRENT_BINARY_DIR}/imaging/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesImagingName}/resources")
     if(WITH_CYCLES_HYDRA_MAYA_MODULE)
       # Maya module: delegate, plug-in and Cycles shader nodes.
       add_subdirectory(maya)
     endif()
+  endif()
+
+  if(WITH_CYCLES_OSL)
+    # OSL cameras for Karma's Physical Lens and Room Lens, compiled when first used (like Blender's
+    # scripts).
+    delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/resources/osl" "hdcycles_physical_lens.osl" ${CYCLES_INSTALL_PATH}/shader)
+    delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/resources/osl" "hdcycles_room_lens.osl" ${CYCLES_INSTALL_PATH}/shader)
   endif()
 
   if(WITH_CYCLES_BLENDER)

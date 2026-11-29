@@ -41,6 +41,10 @@ Session::Session(const SessionParams &params_, const SceneParams &scene_params)
   new_work_added_ = false;
 
   device = Device::create(params.device, stats, profiler, params_.headless);
+  device->use_gpu_concurrent_states_growth = params.use_gpu_concurrent_states_growth;
+  device->foreach_device([&](Device *render_device) {
+    render_device->use_gpu_concurrent_states_growth = params.use_gpu_concurrent_states_growth;
+  });
 
   if (device->have_error()) {
     progress.set_error(device->error_message());
@@ -315,10 +319,23 @@ RenderWork Session::run_update_for_next_iteration()
   thread_scoped_lock scene_lock(scene->mutex);
 
   /* Perform delayed reset if requested. */
-  const bool reset_buffers = delayed_reset_buffer_params();
+  bool reset_buffers = delayed_reset_buffer_params();
 
   /* Update scene */
   const bool reset_scene = update_scene(delayed_reset_.do_reset);
+
+  /* The kernels address the render buffers with the passes of the scene. These can change
+   * without a reset of the buffers: the host changed a setting that adds passes (like denoising)
+   * and resets later, or reset while the scene mutex was unlocked to load kernels, after the
+   * check above. Never render into buffers allocated for other passes. */
+  if (!reset_buffers && buffer_params_.pass_stride != -1) {
+    BufferParams scene_buffer_params = buffer_params_;
+    scene_buffer_params.update_passes(scene->passes);
+    if (scene_buffer_params.passes != buffer_params_.passes) {
+      tile_manager_.reset_scheduling(buffer_params_, get_effective_tile_size());
+      reset_buffers = true;
+    }
+  }
 
   /* Update buffers for new parameters. After scene update which influences the passes used. */
   bool have_tiles = true;
@@ -336,7 +353,11 @@ RenderWork Session::run_update_for_next_iteration()
 
   /* Update denoiser settings. */
   {
-    const DenoiseParams denoise_params = scene->integrator->get_denoise_params();
+    DenoiseParams denoise_params = scene->integrator->get_denoise_params();
+    /* hdCycles: the view for DLSS-RR's specular hit distance guide, the camera is up to date. */
+    const Camera *cam = scene->camera;
+    denoise_params.worldtocamera = ProjectionTransform(cam->worldtocamera);
+    denoise_params.cameratondc = cam->worldtondc * cam->cameratoworld;
     path_trace_->set_denoiser_params(denoise_params);
   }
 

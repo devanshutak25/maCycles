@@ -65,6 +65,11 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
   INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
   INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_MULTIPLIERS) {
+    /* Camera rays see lights unscaled. */
+    INTEGRATOR_STATE_WRITE(state, path, light_mult_diffuse_weight) = zero_spectrum();
+    INTEGRATOR_STATE_WRITE(state, path, light_mult_glossy_weight) = zero_spectrum();
+  }
 #if defined(__PATH_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
     INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = 1.0f;
@@ -93,6 +98,10 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
         state, volume_stack, 0, shader) = kernel_data.background.volume_shader;
     INTEGRATOR_STATE_ARRAY_WRITE(state, volume_stack, 1, object) = OBJECT_NONE;
     INTEGRATOR_STATE_ARRAY_WRITE(state, volume_stack, 1, shader) = SHADER_NONE;
+  }
+
+  if (kernel_data.kernel_features & KERNEL_FEATURE_DIELECTRIC_PRIORITY) {
+    INTEGRATOR_STATE_ARRAY_WRITE(state, dielectric_stack, 0, shader) = SHADER_NONE;
   }
 
 #ifdef __DENOISING_FEATURES__

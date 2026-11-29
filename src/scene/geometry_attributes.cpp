@@ -278,6 +278,12 @@ template<typename T> struct AttributeTableEntry {
   size_t offset;
   size_t size;
 
+  /* alloc() replaces the host buffer when the size changes, which drops retained data. */
+  bool resized() const
+  {
+    return data.size() != size;
+  }
+
   void reserve(const size_t attr_size)
   {
     size += attr_size;
@@ -339,7 +345,8 @@ class AttributeTableBuilder {
            Attribute *mattr,
            AttributePrimitive prim,
            TypeDesc &type,
-           AttributeDescriptor &desc)
+           AttributeDescriptor &desc,
+           const bool force_copy)
   {
     if (mattr == nullptr) {
       /* attribute not found */
@@ -350,7 +357,7 @@ class AttributeTableBuilder {
 
     /* For hair and pointcloud, pack combined position + radius as float4. */
     if (mattr->std == ATTR_STD_POSITION && (geom->is_hair() || geom->is_pointcloud())) {
-      add_position_radius(geom, mattr, type, desc);
+      add_position_radius(geom, mattr, type, desc, force_copy);
       return;
     }
     if (mattr->std == ATTR_STD_RADIUS && (geom->is_hair() || geom->is_pointcloud())) {
@@ -366,6 +373,7 @@ class AttributeTableBuilder {
     /* Store attribute data in arrays, including possible motion steps. */
     const size_t per_step = Attribute::element_size(geom, mattr->element, prim);
     const int num_motion = mattr->motion.size();
+    const bool modified = mattr->modified || force_copy;
 
     const AttributeElement &element = desc.element;
     int &offset = desc.offset;
@@ -376,63 +384,63 @@ class AttributeTableBuilder {
       offset = handle.kernel_id();
     }
     else if (mattr->element & ATTR_ELEMENT_IS_BYTE) {
-      offset = attr_uchar4.add(mattr->data<uchar4>(), per_step, mattr->modified);
+      offset = attr_uchar4.add(mattr->data<uchar4>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
-        attr_uchar4.add(mattr->data<uchar4>(step), per_step, mattr->modified);
+        attr_uchar4.add(mattr->data<uchar4>(step), per_step, modified);
       }
     }
     else if (mattr->element & ATTR_ELEMENT_IS_NORMAL) {
-      offset = attr_normal.add(mattr->data<packed_normal>(), per_step, mattr->modified);
+      offset = attr_normal.add(mattr->data<packed_normal>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
-        attr_normal.add(mattr->data<packed_normal>(step), per_step, mattr->modified);
+        attr_normal.add(mattr->data<packed_normal>(step), per_step, modified);
       }
     }
     else if (mattr->type == TypeFloat) {
-      offset = attr_float.add(mattr->data<float>(), per_step, mattr->modified);
+      offset = attr_float.add(mattr->data<float>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
-        attr_float.add(mattr->data<float>(step), per_step, mattr->modified);
+        attr_float.add(mattr->data<float>(step), per_step, modified);
       }
     }
     else if (mattr->type == TypeFloat2) {
-      offset = attr_float2.add(mattr->data<float2>(), per_step, mattr->modified);
+      offset = attr_float2.add(mattr->data<float2>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
-        attr_float2.add(mattr->data<float2>(step), per_step, mattr->modified);
+        attr_float2.add(mattr->data<float2>(step), per_step, modified);
       }
     }
     else if (mattr->type == TypeMatrix) {
       offset = attr_float4.add(
-          (const float4 *)mattr->data<Transform>(), per_step * 3, mattr->modified);
+          (const float4 *)mattr->data<Transform>(), per_step * 3, modified);
       for (int step = 1; step <= num_motion; step++) {
         attr_float4.add(
-            (const float4 *)mattr->data<Transform>(step), per_step * 3, mattr->modified);
+            (const float4 *)mattr->data<Transform>(step), per_step * 3, modified);
       }
     }
     else if (mattr->type == TypeQuaternion) {
-      offset = attr_quaternion.add(mattr->data<Quaternion>(), per_step, mattr->modified);
+      offset = attr_quaternion.add(mattr->data<Quaternion>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
-        attr_quaternion.add(mattr->data<Quaternion>(step), per_step, mattr->modified);
+        attr_quaternion.add(mattr->data<Quaternion>(step), per_step, modified);
       }
     }
     else if (mattr->type == TypePackedSphericalHarmonicsRest) {
       offset = attr_spherical_harmonics_rest.add(
-          mattr->data<PackedSphericalHarmonicsRest>(), per_step, mattr->modified);
+          mattr->data<PackedSphericalHarmonicsRest>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
         attr_spherical_harmonics_rest.add(
-            mattr->data<PackedSphericalHarmonicsRest>(step), per_step, mattr->modified);
+            mattr->data<PackedSphericalHarmonicsRest>(step), per_step, modified);
       }
     }
     else if (mattr->type == TypeFloat4 || mattr->type == TypeRGBA) {
-      offset = attr_float4.add(mattr->data<float4>(), per_step, mattr->modified);
+      offset = attr_float4.add(mattr->data<float4>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
-        attr_float4.add(mattr->data<float4>(step), per_step, mattr->modified);
+        attr_float4.add(mattr->data<float4>(step), per_step, modified);
       }
     }
     else {
       AttributeTableEntry<packed_float3> &table = (mattr->std == ATTR_STD_POSITION) ? tri_verts :
                                                                                       attr_float3;
-      offset = table.add(mattr->data<packed_float3>(), per_step, mattr->modified);
+      offset = table.add(mattr->data<packed_float3>(), per_step, modified);
       for (int step = 1; step <= num_motion; step++) {
-        table.add(mattr->data<packed_float3>(step), per_step, mattr->modified);
+        table.add(mattr->data<packed_float3>(step), per_step, modified);
       }
     }
 
@@ -509,7 +517,8 @@ class AttributeTableBuilder {
   void add_position_radius(Geometry *geom,
                            Attribute *attr_P,
                            TypeDesc &type,
-                           AttributeDescriptor &desc)
+                           AttributeDescriptor &desc,
+                           const bool force_copy)
   {
     Attribute *attr_R = geom->attributes.find(ATTR_STD_RADIUS);
     const size_t base_size = attr_P->size;
@@ -530,7 +539,7 @@ class AttributeTableBuilder {
     type = TypeFloat4;
 
     int &offset = desc.offset;
-    const bool modified = attr_P->modified || attr_R->modified;
+    const bool modified = attr_P->modified || attr_R->modified || force_copy;
     AttributeTableEntry<float4> &table = geom->is_hair() ? curve_keys : points;
     offset = table.add(combined.data(), total_size, modified);
 
@@ -610,6 +619,9 @@ void GeometryManager::device_update_attributes(Device *device,
         case ATTR_STD_VERTEX_NORMAL:
         case ATTR_STD_CORNER_NORMAL:
         case ATTR_STD_SHADOW_TRANSPARENCY:
+        /* Point existence is a traversal property (shadows and motion-disabled rays too), it cannot
+         * depend on shader requests. Only geometry with it gets the attribute map row. */
+        case ATTR_STD_POINT_LIFETIME:
           geom_attributes[i].add(attr.std);
           break;
         default:
@@ -673,6 +685,34 @@ void GeometryManager::device_update_attributes(Device *device,
    * take 2x of overall attribute memory usage.
    */
   AttributeTableBuilder builder(dscene);
+  vector<AttributeLayoutSpan> next_layout[int(AttrKernelDataType::NUM) + 3];
+  const auto layout_index = [](const Geometry *geom, const Attribute *attr) -> int {
+    if (attr->element & ATTR_ELEMENT_VOXEL) {
+      return -1;
+    }
+    if (attr->std == ATTR_STD_POSITION) {
+      return int(AttrKernelDataType::NUM) + (geom->is_hair() ? 1 : geom->is_pointcloud() ? 2 : 0);
+    }
+    return int(Attribute::kernel_type(*attr));
+  };
+  const auto record_layout = [&](const Node *owner, Geometry *geom, const Attribute *attr) {
+    if (!attr) {
+      return;
+    }
+    const int index = layout_index(geom, attr);
+    if (index < 0) {
+      return;
+    }
+    const bool combined = attr->std == ATTR_STD_POSITION &&
+                          (geom->is_hair() || geom->is_pointcloud());
+    const size_t count = combined ?
+                             attr->size :
+                             Attribute::element_size(geom, attr->element, ATTR_PRIM_GEOMETRY);
+    const int steps = combined ? (attr->has_motion() ? geom->get_motion_steps() : 1) :
+                                attr->num_motion_steps();
+    next_layout[index].push_back(
+        {owner, attr->std, attr->name, attr->type, attr->element, count, steps});
+  };
 
   for (size_t i = 0; i < scene->geometry.size(); i++) {
     Geometry *geom = scene->geometry[i];
@@ -688,6 +728,7 @@ void GeometryManager::device_update_attributes(Device *device,
         /* Special cases for packed position + radius. */
         if (attr->std == ATTR_STD_POSITION) {
           builder.reserve_position_radius(geom, attr);
+          record_layout(geom, geom, attr);
           continue;
         }
         if (attr->std == ATTR_STD_RADIUS) {
@@ -695,6 +736,7 @@ void GeometryManager::device_update_attributes(Device *device,
         }
       }
       builder.reserve(geom, attr, ATTR_PRIM_GEOMETRY);
+      record_layout(geom, geom, attr);
     }
   }
 
@@ -706,6 +748,31 @@ void GeometryManager::device_update_attributes(Device *device,
     }
   }
 
+  /* Object attributes are not recorded as spans, one per instance would cost far more than the
+   * table itself. They follow all geometry spans and are freshly created (modified) every update,
+   * so they are always written; only a table resize, which drops the host buffer, matters. */
+  /* table_resized and attributes_need_realloc list the AttrKernelDataType tables by hand. */
+  static_assert(int(AttrKernelDataType::NUM) == 8, "Update the per-table flag arrays");
+  const bool table_resized[int(AttrKernelDataType::NUM) + 3] = {
+      builder.attr_float.resized(),
+      builder.attr_float2.resized(),
+      builder.attr_float3.resized(),
+      builder.attr_float4.resized(),
+      builder.attr_uchar4.resized(),
+      builder.attr_normal.resized(),
+      builder.attr_quaternion.resized(),
+      builder.attr_spherical_harmonics_rest.resized(),
+      builder.tri_verts.resized(),
+      builder.curve_keys.resized(),
+      builder.points.resized(),
+  };
+  bool layout_changed[int(AttrKernelDataType::NUM) + 3];
+  for (int index = 0; index < int(AttrKernelDataType::NUM) + 3; ++index) {
+    layout_changed[index] = !attribute_layout_valid || table_resized[index] ||
+                            next_layout[index] != attribute_layout[index];
+  }
+  /* A cancelled upload cannot leave a partially rewritten table certified. */
+  attribute_layout_valid = false;
   builder.alloc();
 
   /* The order of those flags needs to match that of AttrKernelDataType. */
@@ -718,6 +785,28 @@ void GeometryManager::device_update_attributes(Device *device,
       dscene->attributes_normal.need_realloc(),
       dscene->attributes_quaternion.need_realloc(),
       dscene->attributes_spherical_harmonics_rest.need_realloc(),
+  };
+
+  /* Position and radius use dedicated primitive buffers, even though their
+   * socket types share an ordinary attribute pool. Reallocating that pool must
+   * not mark unrelated primitive data for copying. */
+  const auto attribute_needs_realloc = [&](const Geometry *geom, const Attribute *attr) {
+    const int index = layout_index(geom, attr);
+    if (index >= 0 && layout_changed[index]) {
+      return true;
+    }
+    if (attr->std == ATTR_STD_POSITION ||
+        (attr->std == ATTR_STD_RADIUS && (geom->is_hair() || geom->is_pointcloud())))
+    {
+      if (geom->is_hair()) {
+        return dscene->curve_keys.need_realloc();
+      }
+      if (geom->is_pointcloud()) {
+        return dscene->points.need_realloc();
+      }
+      return dscene->tri_verts.need_realloc();
+    }
+    return attributes_need_realloc[int(Attribute::kernel_type(*attr))];
   };
 
   /* Fill in attributes. */
@@ -739,12 +828,13 @@ void GeometryManager::device_update_attributes(Device *device,
           continue;
         }
         added[attr] = &req;
-
-        /* force a copy if we need to reallocate all the data */
-        attr->modified |= attributes_need_realloc[int(Attribute::kernel_type(*attr))];
       }
 
-      builder.add(geom, attr, ATTR_PRIM_GEOMETRY, req.type, req.desc);
+      /* A packed device buffer can move even when this mesh's CPU values did
+       * not change. Keep that copy requirement separate from source dirty
+       * flags, which drive displacement, BVHs and retained emitter trees. */
+      const bool force_copy = attr && attribute_needs_realloc(geom, attr);
+      builder.add(geom, attr, ATTR_PRIM_GEOMETRY, req.type, req.desc, force_copy);
 
       if (progress.get_cancel()) {
         return;
@@ -771,11 +861,10 @@ void GeometryManager::device_update_attributes(Device *device,
           continue;
         }
         added[attr] = &req;
-
-        attr->modified |= attributes_need_realloc[int(Attribute::kernel_type(*attr))];
       }
 
-      builder.add(object->geometry, attr, ATTR_PRIM_GEOMETRY, req.type, req.desc);
+      const bool force_copy = attr && attribute_needs_realloc(object->geometry, attr);
+      builder.add(object->geometry, attr, ATTR_PRIM_GEOMETRY, req.type, req.desc, force_copy);
 
       if (progress.get_cancel()) {
         return;
@@ -806,6 +895,13 @@ void GeometryManager::device_update_attributes(Device *device,
   /* After mesh attributes and patch tables have been copied to device memory,
    * we need to update offsets in the objects. */
   scene->object_manager->device_update_geom_offsets(device, dscene, scene);
+  if (progress.get_cancel()) {
+    return;
+  }
+  for (int index = 0; index < int(AttrKernelDataType::NUM) + 3; ++index) {
+    attribute_layout[index] = std::move(next_layout[index]);
+  }
+  attribute_layout_valid = true;
 }
 
 CCL_NAMESPACE_END

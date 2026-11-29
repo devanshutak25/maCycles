@@ -16,7 +16,9 @@
 #include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/timeSampleArray.h>
 #include <pxr/imaging/hd/types.h>
+#include <pxr/usd/sdf/path.h>
 
+#include <algorithm>
 #include <functional>
 #include <vector>
 
@@ -170,5 +172,68 @@ void ApplyPrimvars(CCL_NS::AttributeSet &attributes,
                    CCL_NS::AttributeElement elem,
                    CCL_NS::AttributeStandard std,
                    bool dropExtraValues = false);
+
+/* A light's diffuse or specular multiplier, 1 when not authored. */
+float HdCyclesLightMultiplier(const PXR_NS::HdContainerDataSourceHandle &light,
+                              const PXR_NS::TfToken &name);
+
+/* Ray visibility of a light from USD's diffuse and specular multipliers: a multiplier of 0 turns
+ * off the diffuse or glossy rays. Used by cylinder lights (emissive meshes, no multipliers);
+ * Cycles lights also scale by other values (HdCyclesLight::Sync). */
+unsigned int LightMultiplierVisibility(const PXR_NS::HdContainerDataSourceHandle &light);
+
+/* Shadow color of a light for the kernel (Object Shadow Color) from UsdLux shadow:color, black
+ * being a regular shadow. With shadow:enable off: white, which is exactly no shadow (also with
+ * MIS, unlike Cast Shadow off). Warns once about shadow:falloff, and about shadow:distance
+ * unless `withShadowDistance` (the caller maps it with LightShadowDistance). */
+CCL_NS::float3 LightShadowColor(const PXR_NS::HdContainerDataSourceHandle &light,
+                                const PXR_NS::SdfPath &id,
+                                bool withShadowDistance = false);
+
+/* Cycles Light Shadow Distance of UsdLux shadow:distance: only blockers this close cast shadows.
+ * FLT_MAX (all blockers) unless 0 or more, Karma's -1 default being no limit. */
+float LightShadowDistance(const PXR_NS::HdContainerDataSourceHandle &light);
+
+/* Paths of the light filters of a light ("light:filters", HdTokens->filters), in order. */
+PXR_NS::SdfPathVector LightFilterPaths(const PXR_NS::HdContainerDataSourceHandle &light);
+
+/* Cycles ray visibility of Karma's object Render Visibility ("karma:object:rendervisibility"):
+ * ray types (primary, shadow, diffuse, reflect, refract, volume, sss) or "*" combined with "|"
+ * (or), "&" (and) and a "-" or "!" prefix (not), e.g. "-shadow" or "primary|shadow"; empty is
+ * invisible to all rays. The result has the camera, shadow, diffuse, glossy, transmission and
+ * volume scatter bits. */
+unsigned int KarmaRenderVisibility(const std::string &pattern);
+
+/* Cycles nested dielectric priority of Karma's Dielectric Priority (karma:object:dielectricpriority,
+ * karma:dielectricpriority): Karma's 0 is the highest and larger numbers are lower, Cycles' larger
+ * numbers are higher and 0 is none. Karma 999 and above all become the lowest priority 1. */
+inline int KarmaDielectricPriority(const int priority)
+{
+  return std::max(1, 1000 - priority);
+}
+
+/* Cycles color space of an image from its USD color space (colorSpace metadata, UsdUVTexture's
+ * sourceColorSpace): empty and "auto" are automatic detection, which reads 8-bit images as sRGB,
+ * "sRGB" is also automatic for byte images and Cycles' builtin sRGB for float images, "raw" is
+ * data, other names are OCIO color spaces. */
+CCL_NS::ustring UsdImageColorSpace(const std::string &colorSpace);
+
+/* Karma's Velocity Blur (karma:object:vblur, karma:object:instance_vblur): 0 none, 1 velocity,
+ * 2 acceleration blur, from the menu index (geometry settings) or its label (render settings);
+ * -1 when empty or unknown. */
+int VelocityBlurMode(const PXR_NS::VtValue &value);
+
+/* Diffuse, glossy, transmission and volume scatter ray visibility of a light from Karma's light
+ * Contributions ("inputs:karma:light:contribs", components diffuse, reflect, coat, refract,
+ * volume, sss in a Render Visibility pattern). All of them when it is not authored. */
+unsigned int KarmaLightContributions(const PXR_NS::HdContainerDataSourceHandle &light);
+
+/* A file inside a USDZ package (the resolved path of a packaged texture or IES profile,
+ * "scene.usdz[maps/a.exr]"), which OpenImageIO cannot open: the file read through the asset
+ * resolver and written once to a cache directory, with the same file name (format and color space
+ * rules key on it). A <UDIM> or <UVTILE> name writes every tile found in the package and gives the
+ * pattern of the copies. Other file names, and files that fail to read, are returned as they
+ * are. Thread safe. */
+std::string ResolvePackagedFile(const std::string &filename);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

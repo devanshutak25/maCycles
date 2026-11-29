@@ -4,20 +4,31 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/node_util.h"
+#include "hydra/material.h"
+#include "kernel/types.h"
+#include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
+#include "util/string.h"
 #include "util/transform.h"
 
 #include <pxr/base/gf/matrix3d.h>
 #include <pxr/base/gf/matrix3f.h>
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/math.h>
 #include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/usd/sdf/assetPath.h>
 
+#include <algorithm>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 namespace {
+
+/* Set by a failed conversion, warned about by SetNodeValue with the node and socket. */
+thread_local bool t_conversionFailed = false;
 
 template<typename DstType> DstType convertToCycles(const VtValue &value)
 {
@@ -30,7 +41,7 @@ template<typename DstType> DstType convertToCycles(const VtValue &value)
     return castedValue.UncheckedGet<DstType>();
   }
 
-  TF_WARN("Could not convert VtValue to Cycles type");
+  t_conversionFailed = true;
   return DstType(0);
 }
 
@@ -60,7 +71,7 @@ template<> float3 convertToCycles<float3>(const VtValue &value)
     return make_float3(convertedValue[0], convertedValue[1], convertedValue[2]);
   }
 
-  TF_WARN("Could not convert VtValue to float3");
+  t_conversionFailed = true;
   return zero_float3();
 }
 
@@ -75,7 +86,8 @@ template<> ustring convertToCycles<ustring>(const VtValue &value)
   if (value.IsHolding<SdfAssetPath>()) {
     /* The authored path when it does not resolve (a missing file), like MaterialX. */
     const SdfAssetPath &path = value.UncheckedGet<SdfAssetPath>();
-    return ustring(path.GetResolvedPath().empty() ? path.GetAssetPath() : path.GetResolvedPath());
+    const std::string &resolvedPath = path.GetResolvedPath();
+    return ustring(resolvedPath.empty() ? path.GetAssetPath() : resolvedPath);
   }
 
   if (value.CanCast<TfToken>()) {
@@ -88,7 +100,7 @@ template<> ustring convertToCycles<ustring>(const VtValue &value)
     return convertToCycles<ustring>(VtValue::Cast<SdfAssetPath>(value));
   }
 
-  TF_WARN("Could not convert VtValue to ustring");
+  t_conversionFailed = true;
   return ustring();
 }
 
@@ -158,7 +170,7 @@ template<> Transform convertToCycles<Transform>(const VtValue &value)
     return convertToCycles<Transform>(VtValue::Cast<GfMatrix3d>(value));
   }
 
-  TF_WARN("Could not convert VtValue to Transform");
+  t_conversionFailed = true;
   return transform_identity();
 }
 
@@ -274,7 +286,7 @@ template<> array<ustring> convertToCyclesArray<ustring, void>(const VtValue &val
     return convertToCyclesArray<ustring, void>(VtValue::Cast<SdfPathArray>(value));
   }
 
-  TF_WARN("Could not convert VtValue to array<ustring>");
+  t_conversionFailed = true;
   return array<ustring>();
 }
 
@@ -320,7 +332,7 @@ template<> array<Transform> convertToCyclesArray<Transform, void>(const VtValue 
     return convertToCyclesTransformArray<VtMatrix3dArray>(VtValue::Cast<VtMatrix3dArray>(value));
   }
 
-  TF_WARN("Could not convert VtValue to array<Transform>");
+  t_conversionFailed = true;
   return array<Transform>();
 }
 
@@ -428,6 +440,7 @@ template<> VtValue convertFromCyclesArray<Transform, void>(const array<Transform
 
 void SetNodeValue(Node *node, const SocketType &socket, const VtValue &value)
 {
+  t_conversionFailed = false;
   switch (socket.type) {
     default:
     case SocketType::UNDEFINED:
@@ -522,6 +535,15 @@ void SetNodeValue(Node *node, const SocketType &socket, const VtValue &value)
       break;
     }
   }
+  if (t_conversionFailed) {
+    /* In the render stats of the material or light being synced. */
+    MaterialWarning(string_printf("Could not convert a %s value to the %s socket '%s' of a %s "
+                                  "node",
+                                  value.GetTypeName().c_str(),
+                                  SocketType::type_name(socket.type).c_str(),
+                                  socket.name.c_str(),
+                                  node->type->name.c_str()));
+  }
 }
 
 VtValue GetNodeValue(const Node *node, const SocketType &socket)
@@ -581,6 +603,169 @@ VtValue GetNodeValue(const Node *node, const SocketType &socket)
       return VtValue();
     }
   }
+}
+
+LightProjection BuildLightProjectionNodes(ShaderGraph *graph,
+                                          const float halfAngleDeg,
+                                          const float uscale,
+                                          const float vscale,
+                                          const float uoffset,
+                                          const float voffset)
+{
+  /* The shading point: a light shader is evaluated at the light, from the shading point along
+   * Incoming at the ray length. */
+  GeometryNode *geometry = graph->create_node<GeometryNode>();
+  LightPathNode *lightPath = graph->create_node<LightPathNode>();
+  VectorMathNode *receiver = graph->create_node<VectorMathNode>();
+  receiver->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
+  graph->connect(geometry->output("Incoming"), receiver->input("Vector1"));
+  graph->connect(lightPath->output("Ray Length"), receiver->input("Vector2"));
+  graph->connect(geometry->output("Position"), receiver->input("Vector3"));
+
+  VectorTransformNode *local = graph->create_node<VectorTransformNode>();
+  local->set_transform_type(NODE_VECTOR_TRANSFORM_TYPE_POINT);
+  local->set_convert_from(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_WORLD);
+  local->set_convert_to(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_OBJECT);
+  graph->connect(receiver->output("Vector"), local->input("Vector"));
+
+  SeparateXYZNode *separate = graph->create_node<SeparateXYZNode>();
+  graph->connect(local->output("Vector"), separate->input("Vector"));
+
+  /* The light emits along -Z. */
+  MathNode *depth = graph->create_node<MathNode>();
+  depth->set_math_type(NODE_MATH_MULTIPLY);
+  depth->set_value2(-1.0f);
+  graph->connect(separate->output("Z"), depth->input("Value1"));
+
+  MathNode *valid = graph->create_node<MathNode>();
+  valid->set_math_type(NODE_MATH_GREATER_THAN);
+  valid->set_value2(0.0f);
+  graph->connect(depth->output("Value"), valid->input("Value1"));
+
+  /* The image spans the tangent of the half angle times the scale, around 0.5 moved by minus the
+   * offset over the scale (Karma: uscale 2, uoffset 0.25 centers u 0.375).
+   * shortcut: measured at one scale, the alternative of minus half the offset whatever the scale
+   * gives the same there; verify with another scale. */
+  const float tanHalf = tanf(GfDegreesToRadians(clamp(halfAngleDeg, 0.01f, 89.9f)));
+  CombineXYZNode *uv = graph->create_node<CombineXYZNode>();
+  uv->set_z(0.0f);
+  const auto axis = [&](const char *name, const float scale, const float offset) {
+    MathNode *ratio = graph->create_node<MathNode>();
+    ratio->set_math_type(NODE_MATH_DIVIDE);
+    graph->connect(separate->output(name), ratio->input("Value1"));
+    graph->connect(depth->output("Value"), ratio->input("Value2"));
+
+    MathNode *coordinate = graph->create_node<MathNode>();
+    coordinate->set_math_type(NODE_MATH_MULTIPLY_ADD);
+    coordinate->set_value2(scale != 0.0f ? 0.5f / (tanHalf * scale) : 0.0f);
+    coordinate->set_value3(scale != 0.0f ? 0.5f - offset / scale : 0.5f);
+    graph->connect(ratio->output("Value"), coordinate->input("Value1"));
+    graph->connect(coordinate->output("Value"), uv->input(name));
+  };
+  axis("X", uscale, uoffset);
+  axis("Y", vscale, voffset);
+
+  /* z is the distance from the light, as in Karma. */
+  VectorMathNode *distance = graph->create_node<VectorMathNode>();
+  distance->set_math_type(NODE_VECTOR_MATH_LENGTH);
+  graph->connect(local->output("Vector"), distance->input("Vector1"));
+
+  return {uv->output("Vector"), distance->output("Value"), valid->output("Value"),
+          receiver->output("Vector")};
+}
+
+/* shortcut: bezier and hermite are evaluated as catmull-rom, bspline as a uniform cubic B-spline
+ * of the values at linear positions (through the end keys), monotonecubic with PCHIP tangents;
+ * evaluate each like Houdini if the shapes need to match. */
+std::vector<float> SampleRamp(std::vector<float> positions,
+                              const std::vector<float> &values,
+                              const int channels,
+                              const std::vector<std::string> &bases)
+{
+  const ptrdiff_t count = channels > 0 ? ptrdiff_t(values.size()) / channels : 0;
+  std::vector<float> table(size_t(RAMP_TABLE_SIZE) * size_t(std::max(channels, 0)), 0.0f);
+  if (count == 0) {
+    return table;
+  }
+  if (positions.size() != size_t(count)) {
+    positions.resize(count);
+    for (ptrdiff_t i = 0; i < count; ++i) {
+      positions[i] = count > 1 ? float(i) / float(count - 1) : 0.0f;
+    }
+  }
+  /* Keys sorted by position. */
+  std::vector<size_t> keys(count);
+  for (ptrdiff_t i = 0; i < count; ++i) {
+    keys[i] = size_t(i);
+  }
+  std::stable_sort(keys.begin(), keys.end(), [&](const size_t a, const size_t b) {
+    return positions[a] < positions[b];
+  });
+  const auto key = [&](const ptrdiff_t k) { return keys[std::clamp<ptrdiff_t>(k, 0, count - 1)]; };
+  const auto pos = [&](const ptrdiff_t k) { return positions[key(k)]; };
+  const auto value = [&](const ptrdiff_t k, const int c) { return values[key(k) * channels + c]; };
+  const auto secant = [&](const ptrdiff_t k, const int c) {
+    const float h = pos(k + 1) - pos(k);
+    return h > 0.0f ? (value(k + 1, c) - value(k, c)) / h : 0.0f;
+  };
+  /* Monotone tangent at key k: the weighted harmonic mean of its secants, 0 at extrema. */
+  const auto tangent = [&](const ptrdiff_t k, const int c) {
+    if (k <= 0 || k >= count - 1) {
+      return secant(k <= 0 ? 0 : count - 2, c);
+    }
+    const float d0 = secant(k - 1, c), d1 = secant(k, c);
+    if (d0 * d1 <= 0.0f) {
+      return 0.0f;
+    }
+    const float h0 = pos(k) - pos(k - 1), h1 = pos(k + 1) - pos(k);
+    const float w0 = 2.0f * h1 + h0, w1 = h1 + 2.0f * h0;
+    return (w0 + w1) / (w0 / d0 + w1 / d1);
+  };
+
+  for (int i = 0; i < RAMP_TABLE_SIZE; ++i) {
+    const float x = float(i) / float(RAMP_TABLE_SIZE - 1);
+    /* Last key at or before x. */
+    ptrdiff_t k = 0;
+    while (k + 1 < count && pos(k + 1) <= x) {
+      ++k;
+    }
+    const float x0 = pos(k), x1 = pos(k + 1);
+    const float t = x1 > x0 ? (x - x0) / (x1 - x0) : 0.0f;
+    const std::string &basis = size_t(key(k)) < bases.size() ? bases[key(k)] : "linear";
+    for (int c = 0; c < channels; ++c) {
+      float &out = table[size_t(i) * channels + c];
+      if (x <= pos(0) || k + 1 >= count || basis == "constant") {
+        out = value(x <= pos(0) ? 0 : k, c);
+        continue;
+      }
+      const float p0 = value(k - 1, c), p1 = value(k, c), p2 = value(k + 1, c),
+                  p3 = value(k + 2, c);
+      const float t2 = t * t, t3 = t2 * t;
+      if (basis == "linear") {
+        out = p1 + (p2 - p1) * t;
+      }
+      else if (basis == "monotonecubic") {
+        const float h = x1 - x0;
+        out = (2.0f * t3 - 3.0f * t2 + 1.0f) * p1 + (t3 - 2.0f * t2 + t) * h * tangent(k, c) +
+              (3.0f * t2 - 2.0f * t3) * p2 + (t3 - t2) * h * tangent(k + 1, c);
+      }
+      else if (basis == "bspline") {
+        /* Phantom end keys reflected about the end values, so the curve reaches them as Houdini's
+         * (VEX spline(): end points of multiplicity 3); inner keys are approximated. */
+        const float q0 = k > 0 ? p0 : 2.0f * p1 - p2;
+        const float q3 = k + 2 < count ? p3 : 2.0f * p2 - p1;
+        out = ((1.0f - t) * (1.0f - t) * (1.0f - t) * q0 +
+               (3.0f * t3 - 6.0f * t2 + 4.0f) * p1 + (3.0f * (t2 - t3) + 3.0f * t + 1.0f) * p2 +
+               t3 * q3) /
+              6.0f;
+      }
+      else {
+        out = 0.5f * (2.0f * p1 + (p2 - p0) * t + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                      (3.0f * p1 - p0 - 3.0f * p2 + p3) * t3);
+      }
+    }
+  }
+  return table;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

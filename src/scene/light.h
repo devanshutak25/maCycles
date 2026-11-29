@@ -24,6 +24,7 @@ class Object;
 class Progress;
 class Scene;
 class Shader;
+struct LightTreeState;
 
 class Light : public Geometry {
  public:
@@ -41,6 +42,14 @@ class Light : public Geometry {
   NODE_SOCKET_API(bool, is_enabled)
 
   NODE_SOCKET_API(int, max_bounces)
+
+  /* Multipliers of the light's diffuse and glossy (specular) reflection, 1 is unchanged. */
+  NODE_SOCKET_API(float, diffuse_factor)
+  NODE_SOCKET_API(float, specular_factor)
+
+  /* Only blockers this close to the shaded point cast shadows of the light (next event
+   * estimation), FLT_MAX (default) for all. */
+  NODE_SOCKET_API(float, shadow_distance)
 
   /* Normalize power by the surface area of the light. */
   NODE_SOCKET_API(bool, normalize)
@@ -205,6 +214,7 @@ class LightManager {
   bool need_update_background;
 
   LightManager();
+  ~LightManager();
 
   /* IES texture management */
   int add_ies(const string &content, const bool log_parsing_error);
@@ -212,7 +222,10 @@ class LightManager {
   void remove_ies(const int slot);
 
   void device_update(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
-  void device_free(Device *device, DeviceScene *dscene, const bool free_background = true);
+  void device_free(Device *device,
+                   DeviceScene *dscene,
+                   const bool free_background = true,
+                   const bool free_light_tree = true);
 
   void tag_update(Scene *scene, const uint32_t flag);
 
@@ -236,6 +249,14 @@ class LightManager {
                                   Scene *scene,
                                   Progress &progress);
   void device_update_tree(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
+  /* Update only the energies of the light tree of the last build, when nothing else changed. */
+  const char *light_tree_refit_blocker(Scene *scene) const;
+  bool device_update_tree_refit(DeviceScene *dscene, Scene *scene);
+  void device_update_tree_refit_verify(Device *device,
+                                       DeviceScene *dscene,
+                                       Scene *scene,
+                                       Progress &progress);
+  void device_free_light_tree(DeviceScene *dscene);
   void device_update_background(Device *device,
                                 DeviceScene *dscene,
                                 Scene *scene,
@@ -255,6 +276,9 @@ class LightManager {
   int last_background_resolution;
 
   uint32_t update_flags;
+
+  /* State kept between light tree builds. */
+  unique_ptr<LightTreeState> light_tree_state;
 };
 
 CCL_NAMESPACE_END
