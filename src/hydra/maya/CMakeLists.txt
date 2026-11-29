@@ -16,6 +16,8 @@ delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles"
                 "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
 # Render -r cycles (MAYA_RENDER_DESC_PATH in maCycles.mod).
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "cyclesRenderer.xml" "${CMAKE_INSTALL_PREFIX}/renderDesc")
+delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles" "bake.py"
+                "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
 
 # The Cycles shader node registry, like for the Houdini shader nodes (houdini/src/shaders.cpp).
 set(LIB

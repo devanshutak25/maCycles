@@ -26,39 +26,195 @@ WORLD_TYPES = [('Default', 'default'), ('Color', 'color'), ('Sky', 'sky'), ('Tex
 # Cycles' DenoiserType values
 DENOISERS = [('OpenImageDenoise', 4), ('OptiX', 2), ('DLSS', 8)]
 
+PATTERNS = [('Automatic', 'automatic'), ('Classic (Tabulated Sobol)', 'tabulated_sobol'),
+            ('Sobol-Burley', 'sobol_burley'), ('Blue-Noise (pure)', 'blue_noise_pure'),
+            ('Blue-Noise (round)', 'blue_noise_round'), ('Blue-Noise (first)', 'blue_noise_first')]
+PASSES = [('None', 'none'), ('Albedo', 'albedo'), ('Albedo and Normal', 'albedo_normal')]
+PREFILTERS = [('None', 'none'), ('Fast', 'fast'), ('Accurate', 'accurate')]
+QUALITIES = [('High', 'high'), ('Balanced', 'balanced'), ('Fast', 'fast')]
+UPSCALES = [('None', 'none'), ('Quality', 'quality'), ('Balanced', 'balanced'),
+            ('Performance', 'performance'), ('Ultra Performance', 'ultra_performance')]
+PIXEL_SIZES = [('1x', '1'), ('2x', '2'), ('4x', '4'), ('8x', '8')]
+TEXTURE_LIMITS = [('No Limit', 'off')] + [(s, s) for s in
+                                          ('128', '256', '512', '1024', '2048', '4096', '8192')]
+CURVE_SHAPES = [('Rounded Ribbons', 'ribbon'), ('3D Curves', 'thick')]
+FAST_GI = [('Replace', 'replace'), ('Add', 'add')]
+OVERRIDES = [('None', ''), ('Clay', 'clay')]
+OIDN, DLSS = 4, 8
+
+# The delegate's session settings (IsSessionSetting): they apply to a new render, so the Cycles
+# viewports restart when one changes.
+SESSION = {
+    'cycles:use_cpu_too', 'cycles:gpu_devices', 'cycles:threads', 'cycles:tile_size',
+    'cycles:pixel_size', 'cycles:use_resolution_divider', 'cycles:use_spatial_splits',
+    'cycles:use_compact_bvh', 'cycles:bvh_time_steps', 'cycles:use_curves_bvh',
+    'cycles:curve_shape', 'cycles:curve_subdivisions', 'cycles:use_texture_cache',
+    'cycles:auto_texture_cache', 'cycles:texture_cache_path', 'cycles:texture_limit',
+    'cycles:use_simplify', 'cycles:texture_resolution', 'cycles:texture_resolution_render',
+}
+
+
+def C(key, label, items=None, when=(), help=None):
+    """A control: a setting with a menu of (label, value) items or an attribute control, enabled
+    while each (key, value) of when holds."""
+    return {'key': key, 'label': label, 'items': items, 'when': when, 'help': help}
+
+
+DEVICE_SETTINGS = [
+    C('cycles:gpu_devices', 'GPU Devices',
+      help='GPUs to render with: indices from 0 (0,2) or parts of their names (RTX 4090). '
+           'Empty for all of them.'),
+    C('cycles:use_cpu_too', 'Use CPU Too',
+      help='Final renders also render on the CPU; the viewport uses the GPUs only.'),
+]
+
+
+# Panels like Blender's Cycles render properties: (label, controls and sub-panels).
 SECTIONS = [
     ('Sampling', [
-        ('cycles:samples', 'Samples'),
-        ('cycles:time_limit', 'Time Limit (s)'),
-        ('cycles:integrator:use_adaptive_sampling', 'Adaptive Sampling'),
-        ('cycles:integrator:adaptive_threshold', 'Noise Threshold'),
-        ('cycles:integrator:adaptive_min_samples', 'Min Samples'),
-        ('cycles:integrator:use_denoise', 'Denoise'),
-        ('cycles:integrator:denoiser_type', 'Denoiser', DENOISERS),
-        ('cycles:integrator:denoise_start_sample', 'Denoise Start Sample'),
-        ('cycles:integrator:seed', 'Seed'),
+        C('cycles:samples', 'Samples'),
+        C('cycles:time_limit', 'Time Limit (s)'),
+        C('cycles:integrator:use_adaptive_sampling', 'Adaptive Sampling',
+          help='Final renders: the viewport uses Viewport Noise Threshold.'),
+        C('cycles:integrator:adaptive_threshold', 'Noise Threshold',
+          when=(('cycles:integrator:use_adaptive_sampling', True),)),
+        C('cycles:integrator:adaptive_min_samples', 'Min Samples',
+          when=(('cycles:integrator:use_adaptive_sampling', True),)),
+        ('Viewport', [
+            C('cycles:use_preview_adaptive_sampling', 'Viewport Noise Threshold'),
+            C('cycles:preview_adaptive_threshold', 'Threshold',
+              when=(('cycles:use_preview_adaptive_sampling', True),)),
+            C('cycles:preview_adaptive_min_samples', 'Min Samples',
+              when=(('cycles:use_preview_adaptive_sampling', True),)),
+        ]),
+        ('Denoise', [
+            C('cycles:integrator:use_denoise', 'Denoise'),
+            C('cycles:integrator:denoiser_type', 'Denoiser', DENOISERS,
+              help='DLSS denoises the viewport (RTX GPU, driver 620 or newer); final renders use '
+                   'OpenImageDenoise instead.'),
+            C('cycles:integrator:denoise_start_sample', 'Start Sample'),
+            C('cycles:integrator:denoise_use_gpu', 'Use GPU',
+              when=(('cycles:integrator:denoiser_type', OIDN),)),
+            C('cycles:preview_denoising_input_passes', 'Viewport Passes', PASSES),
+            C('cycles:preview_denoising_prefilter', 'Viewport Prefilter', PREFILTERS,
+              when=(('cycles:integrator:denoiser_type', OIDN),)),
+            C('cycles:preview_denoising_quality', 'Viewport Quality', QUALITIES,
+              when=(('cycles:integrator:denoiser_type', OIDN),)),
+            C('cycles:preview_denoising_upscale_quality', 'Viewport Upscale', UPSCALES,
+              when=(('cycles:integrator:denoiser_type', DLSS),),
+              help='DLSS renders the viewport at a lower resolution and upscales it.'),
+        ]),
+        ('Advanced', [
+            C('cycles:integrator:sampling_pattern', 'Pattern', PATTERNS),
+            C('cycles:integrator:seed', 'Seed'),
+            C('cycles:use_animated_seed', 'Animated Seed',
+              help='A different noise pattern on every frame.'),
+            C('cycles:auto_scrambling_distance', 'Automatic Scrambling Distance',
+              when=(('cycles:integrator:sampling_pattern', 'tabulated_sobol'),)),
+            C('cycles:preview_scrambling_distance', 'Viewport Scrambling',
+              when=(('cycles:integrator:sampling_pattern', 'tabulated_sobol'),)),
+            C('cycles:integrator:scrambling_distance', 'Scrambling Distance',
+              when=(('cycles:integrator:sampling_pattern', 'tabulated_sobol'),)),
+            C('cycles:integrator:min_bounce', 'Min Light Bounces'),
+            C('cycles:integrator:transparent_min_bounce', 'Min Transparent Bounces'),
+        ]),
     ]),
     ('Light Paths', [
-        ('cycles:integrator:max_bounce', 'Total Bounces'),
-        ('cycles:integrator:max_diffuse_bounce', 'Diffuse'),
-        ('cycles:integrator:max_glossy_bounce', 'Glossy'),
-        ('cycles:integrator:max_transmission_bounce', 'Transmission'),
-        ('cycles:integrator:max_volume_bounce', 'Volume'),
-        ('cycles:integrator:transparent_max_bounce', 'Transparent'),
-        ('cycles:integrator:sample_clamp_direct', 'Clamp Direct'),
-        ('cycles:integrator:sample_clamp_indirect', 'Clamp Indirect'),
-        ('cycles:integrator:filter_glossy', 'Filter Glossy'),
-        ('cycles:integrator:caustics_reflective', 'Reflective Caustics'),
-        ('cycles:integrator:caustics_refractive', 'Refractive Caustics'),
+        C('cycles:integrator:max_bounce', 'Total Bounces'),
+        C('cycles:integrator:max_diffuse_bounce', 'Diffuse'),
+        C('cycles:integrator:max_glossy_bounce', 'Glossy'),
+        C('cycles:integrator:max_transmission_bounce', 'Transmission'),
+        C('cycles:integrator:max_volume_bounce', 'Volume'),
+        C('cycles:integrator:transparent_max_bounce', 'Transparent'),
+        C('cycles:integrator:sample_clamp_direct', 'Clamp Direct'),
+        C('cycles:integrator:sample_clamp_indirect', 'Clamp Indirect'),
+        C('cycles:integrator:filter_glossy', 'Filter Glossy'),
+        C('cycles:integrator:caustics_reflective', 'Reflective Caustics'),
+        C('cycles:integrator:caustics_refractive', 'Refractive Caustics'),
+        C('cycles:integrator:dielectric_default_priority', 'Dielectric Priority',
+          help='Nested dielectric priority of all objects (glass in water, ice in a drink).'),
+        ('Fast GI Approximation', [
+            C('cycles:fast_gi', 'Fast GI Approximation'),
+            C('cycles:fast_gi_method', 'Method', FAST_GI, when=(('cycles:fast_gi', True),)),
+            C('cycles:ao_bounces', 'Bounces',
+              when=(('cycles:fast_gi', True), ('cycles:fast_gi_method', 'replace'))),
+            C('cycles:ao_factor', 'AO Factor', when=(('cycles:fast_gi', True),)),
+            C('cycles:integrator:ao_distance', 'AO Distance', when=(('cycles:fast_gi', True),)),
+        ]),
     ]),
     ('Lights', [
-        ('cycles:integrator:use_light_tree', 'Light Tree'),
-        ('cycles:integrator:light_sampling_threshold', 'Light Threshold'),
+        C('cycles:integrator:use_light_tree', 'Light Tree'),
+        C('cycles:integrator:light_sampling_threshold', 'Light Threshold',
+          when=(('cycles:integrator:use_light_tree', False),)),
     ]),
     ('Film', [
-        ('cycles:film:exposure', 'Exposure'),
-        ('cycles:film:filter_width', 'Pixel Filter Width'),
-        ('cycles:background:transparent', 'Transparent Background'),
+        C('cycles:film:exposure', 'Exposure'),
+        C('cycles:film:filter_width', 'Pixel Filter Width'),
+        C('cycles:background:transparent', 'Transparent Background'),
+    ]),
+    ('Simplify', [
+        C('cycles:use_simplify', 'Simplify', help='Restarts the viewport render.'),
+        C('cycles:simplify_subdivision', 'Max Subdivision Viewport',
+          when=(('cycles:use_simplify', True),)),
+        C('cycles:simplify_subdivision_render', 'Max Subdivision Render',
+          when=(('cycles:use_simplify', True),)),
+        C('cycles:texture_resolution', 'Texture Resolution Viewport',
+          when=(('cycles:use_simplify', True),)),
+        C('cycles:texture_resolution_render', 'Texture Resolution Render',
+          when=(('cycles:use_simplify', True),)),
+        C('cycles:volume_resolution', 'Volume Resolution', when=(('cycles:use_simplify', True),)),
+        C('cycles:texture_limit', 'Texture Size Limit', TEXTURE_LIMITS,
+          help='Also without Simplify. Restarts the viewport render.'),
+        ('Culling', [
+            C('cycles:use_camera_cull', 'Camera Culling', when=(('cycles:use_simplify', True),),
+              help='Final renders, for objects with camera culling on.'),
+            C('cycles:camera_cull_margin', 'Camera Cull Margin',
+              when=(('cycles:use_simplify', True), ('cycles:use_camera_cull', True))),
+            C('cycles:use_distance_cull', 'Distance Culling',
+              when=(('cycles:use_simplify', True),)),
+            C('cycles:distance_cull_margin', 'Cull Distance',
+              when=(('cycles:use_simplify', True), ('cycles:use_distance_cull', True))),
+        ]),
+    ]),
+    ('Subdivision', [
+        C('cycles:preview_dicing_rate', 'Dicing Rate Viewport'),
+        C('cycles:dicing_rate', 'Dicing Rate Render'),
+        C('cycles:offscreen_dicing_scale', 'Offscreen Scale'),
+        C('cycles:max_subdivisions', 'Max Subdivisions'),
+    ]),
+    ('Curves', [
+        C('cycles:curve_shape', 'Shape', CURVE_SHAPES),
+        C('cycles:curve_subdivisions', 'Curve Subdivisions',
+          when=(('cycles:curve_shape', 'ribbon'),)),
+    ]),
+    ('Camera', [
+        C('disableDepthOfField', 'Disable Depth of Field',
+          help="Off: the depth of field of the viewport camera (Maya's or Arnold's)."),
+    ]),
+    ('Override', [
+        C('cycles:material_override', 'Material Override', OVERRIDES,
+          help='Clay renders every surface grey diffuse, keeping displacement and volumes.'),
+    ]),
+    ('Performance', [
+        C('cycles:threads', 'Threads', help='CPU threads, 0 for all. Restarts the render.'),
+        C('cycles:use_resolution_divider', 'Start at Low Resolution'),
+        C('cycles:pixel_size', 'Pixel Size', PIXEL_SIZES,
+          help='Larger viewport pixels render faster. Restarts the viewport render.'),
+        C('cycles:tile_size', 'Tile Size', help='Final renders.'),
+        ('Acceleration Structure', [
+            C('cycles:use_spatial_splits', 'Use Spatial Splits', help='CPU (Embree) only.'),
+            C('cycles:use_compact_bvh', 'Use Compact BVH', help='CPU (Embree) only.'),
+            C('cycles:bvh_time_steps', 'BVH Time Steps', help='CUDA only, with motion blur.'),
+            C('cycles:use_curves_bvh', 'Use Curves BVH', help='CUDA only.'),
+        ]),
+        ('Texture Cache', [
+            C('cycles:use_texture_cache', 'Texture Cache',
+              help='Use tiled and mipmapped .tx files.'),
+            C('cycles:auto_texture_cache', 'Auto Generate',
+              when=(('cycles:use_texture_cache', True),)),
+            C('cycles:texture_cache_path', 'Cache Directory',
+              when=(('cycles:use_texture_cache', True),)),
+        ]),
     ]),
 ]
 
@@ -101,7 +257,17 @@ def apply_device():
 def set_device(value):
     cmds.optionVar(stringValue=(DEVICE_VAR, value))
     apply_device()
+    sync_device()
     restart_viewports()
+
+
+def sync_device(*_):
+    """A cycles:device render setting, when the delegate has one, wins over CYCLES_DEVICE: give
+    it the device preference too."""
+    if cmds.about(batch=True) or not ensure_globals() or not _exists('cycles:device'):
+        return
+    if _value('cycles:device') != device():
+        set_setting('cycles:device', device())
 
 
 # Scene
@@ -121,18 +287,33 @@ def _plug(key):
     return '%s.%s' % (GLOBALS, attr_name(key))
 
 
-def _control(key, label, items=None):
+def _exists(key):
+    return cmds.attributeQuery(attr_name(key), node=GLOBALS, exists=True)
+
+
+def _value(key):
+    return cmds.getAttr(_plug(key)) if _exists(key) else None
+
+
+def _control(key, label, items=None, help=None):
     if items:
-        menu = cmds.optionMenuGrp(label=label, changeCommand=partial(_set_item, key, items))
+        value = cmds.getAttr(_plug(key))
+        # A menu of the delegate's values: strings, or integers of Cycles enums
+        if isinstance(items[0][1], str) != isinstance(value, str) and value is not None:
+            return None
+        menu = cmds.optionMenuGrp(label=label, changeCommand=partial(_set_item, key, items),
+                                  annotation=help or '')
         for name, _ in items:
             cmds.menuItem(label=name)
-        value = cmds.getAttr(_plug(key))
         values = [v for _, v in items]
-        if value in values:
-            cmds.optionMenuGrp(menu, edit=True, select=values.index(value) + 1)
+        if (value or '') in values:
+            cmds.optionMenuGrp(menu, edit=True, select=values.index(value or '') + 1)
         return menu
-    return cmds.attrControlGrp(attribute=_plug(key), label=label,
-                               changeCommand=partial(apply_setting, key))
+    control = cmds.attrControlGrp(attribute=_plug(key), label=label,
+                                  changeCommand=partial(_changed, key))
+    if help:
+        cmds.attrControlGrp(control, edit=True, annotation=help)
+    return control
 
 
 def _set_item(key, items, label):
@@ -140,6 +321,64 @@ def _set_item(key, items, label):
     set_setting(key, value)
     if key == 'cycles:world:type':
         _update_world_controls()
+    _after_change(key)
+
+
+def _changed(key, *_):
+    apply_setting(key)
+    _after_change(key)
+
+
+def _after_change(key):
+    if key in SESSION:
+        restart_viewports()
+    if key == 'cycles:use_animated_seed':
+        sync_frame()
+    _update_enabled()
+
+
+_enabled_controls = []
+# Controls of the window by setting (None: no control for the attribute's type)
+_controls = {}
+
+
+def _update_enabled():
+    for control, when in _enabled_controls:
+        if cmds.control(control, exists=True) or cmds.layout(control, exists=True):
+            cmds.control(control, edit=True,
+                         enable=all(_value(k) == v for k, v in when))
+
+
+def _build(entries):
+    """Controls and collapsed sub-panels of a panel, leaving out settings the delegate lacks."""
+    for entry in entries:
+        if isinstance(entry, tuple):
+            label, children = entry
+            cmds.frameLayout(label=label, collapsable=True, collapse=True, marginWidth=6,
+                             marginHeight=4)
+            _build(children)
+            cmds.setParent('..')
+            continue
+        if not _exists(entry['key']):
+            continue
+        control = _control(entry['key'], entry['label'], entry['items'], entry['help'])
+        _controls[entry['key']] = control
+        if control and entry['when']:
+            _enabled_controls.append((control, entry['when']))
+
+
+def sync_frame(*_):
+    """The current frame for the animated seed, not in the undo queue."""
+    key = 'houdini:frame'
+    if not _exists(key) or not _value('cycles:use_animated_seed'):
+        return
+    frame = cmds.currentTime(query=True)
+    if _value(key) != frame:
+        import maya.api.OpenMaya as om
+        selection = om.MSelectionList()
+        selection.add(_plug(key))
+        selection.getPlug(0).setFloat(frame)
+        apply_setting(key)
 
 
 def _browse_texture(*_):
@@ -189,15 +428,18 @@ def show(*_):
     values = [v for _, v in DEVICES]
     if device() in values:
         cmds.optionMenuGrp(menu, edit=True, select=values.index(device()) + 1)
+    del _enabled_controls[:]
+    _controls.clear()
+    _build(DEVICE_SETTINGS)
     cmds.text(label='Viewports restart rendering when the device changes.', align='left')
     cmds.button(label='Restart Viewport Render', command=lambda *_: restart_viewports())
     cmds.setParent('..')
 
     for section, controls in SECTIONS:
         cmds.frameLayout(label=section, collapsable=True, marginWidth=6, marginHeight=4)
-        for control in controls:
-            _control(*control)
+        _build(controls)
         cmds.setParent('..')
+    _update_enabled()
 
     cmds.frameLayout(label='World', collapsable=True, marginWidth=6, marginHeight=4)
     cmds.text(label='Used without a dome light (aiSkyDomeLight or a USD dome light).',
@@ -258,8 +500,13 @@ def startup():
              % ('mayaHydraRenderOverride_' + RENDERER))
     _build_menu()
     sync_scene()
+    sync_device()
     for event in ('SceneOpened', 'NewSceneOpened'):
         _jobs.append(cmds.scriptJob(event=(event, sync_scene)))
+        _jobs.append(cmds.scriptJob(event=(event, sync_device)))
+        from . import bake
+        _jobs.append(cmds.scriptJob(event=(event, bake.reset)))
+    _jobs.append(cmds.scriptJob(event=('timeChanged', sync_frame)))
 
 
 def shutdown():
@@ -267,7 +514,7 @@ def shutdown():
         if cmds.scriptJob(exists=job):
             cmds.scriptJob(kill=job, force=True)
     del _jobs[:]
-    for ui in (MENU, WINDOW):
+    for ui in (MENU, WINDOW, 'maCyclesBake'):
         if cmds.menu(ui, exists=True):
             cmds.deleteUI(ui)
         elif cmds.window(ui, exists=True):
