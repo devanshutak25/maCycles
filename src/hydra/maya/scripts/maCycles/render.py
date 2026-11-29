@@ -28,7 +28,7 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, OVERRIDE, ensure_globals, get_setting, set_setting
+from . import GLOBALS, OVERRIDE, ensure_globals, get_setting, motion, set_setting
 
 NAME = 'cycles'
 SAMPLES = 'maCyclesFinalSamples'
@@ -252,7 +252,7 @@ def batch_render(option=None):
                     _log('Cycles: frame %g %s: sample %d/%d' % (frame, camera, sample, samples))
                 return False
 
-            with final_settings(camera, batch=True):
+            with final_settings(camera, batch=True), motion.blur(camera, width, height, flags):
                 path = render_frame(camera, width, height, report, **flags)
             _log('Cycles: frame %g %s: %s (%.1f s)' % (frame, camera, path, time.time() - start))
 
@@ -380,7 +380,7 @@ def _gui_render(camera, width, height, status):
                              status='%s: sample %d/%d' % (status, sample, samples))
             return cmds.progressBar(bar, query=True, isCancelled=True)
 
-        with final_settings(camera):
+        with final_settings(camera), motion.blur(camera, width, height):
             return render_frame(camera, width, height, report)
 
 
@@ -482,6 +482,7 @@ def final_controls():
     cmds.text(label='Render View, Render Sequence and batch renders (Render -r cycles). The other '
                     'settings apply to them too.', align='left', wordWrap=True)
     cmds.setParent('..')
+    motion.controls()
 
 
 def create_tab():
