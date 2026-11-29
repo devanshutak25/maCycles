@@ -1568,6 +1568,15 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       VtValue(0),
   });
 
+  /* Interactive viewport (progressive display, NDC depth, viewport sampling and denoising, DLSS)
+   * for hosts that apply the descriptor defaults, like mayaHydra. Houdini sets it itself, husk
+   * and usdrecord apply no defaults and render final frames. */
+  descriptors.push_back({
+      "Interactive Viewport",
+      HdCyclesRenderSettingsTokens->houdiniViewport,
+      VtValue(true),
+  });
+
   /* World shader without a dome light. Angles in degrees, like Blender's UI. */
   const std::tuple<const char *, const char *, VtValue> worldSettings[] = {
       {"type", "World Type (default, color, sky, texture)", VtValue(TfToken("default"))},
