@@ -1420,7 +1420,9 @@ class Translator {
     if (impl && impl->hasNodeGraph()) {
       implementation = impl->getDocument()->getNodeGraph(impl->getNodeGraph());
     }
-    if (implementation && implementation->isA<mx::NodeGraph>()) {
+    /* Except extract, translated below: MaterialX 1.39 defines it for colors and vectors as a
+     * graph of a switch over the channels. */
+    if (implementation && implementation->isA<mx::NodeGraph>() && category != "extract") {
       const mx::NodeGraphPtr nodeGraph = implementation->asA<mx::NodeGraph>();
       mx::OutputPtr graphOutput = defOutput ? nodeGraph->getOutput(defOutput->getName()) : nullptr;
       if (!graphOutput && !nodeGraph->getOutputs().empty()) {
@@ -1822,6 +1824,28 @@ class Translator {
         return fac; /* Boolean result. */
       }
       return Mix(kind, fac, input("in2"), input("in1"));
+    }
+    if (category == "switch") {
+      /* in<i + 1> for which in [i, i + 1), clamped to the inputs of the definition (5 in
+       * MaterialX 1.38, 10 in 1.39). */
+      const mx::NodeDefPtr nodeDef = NodeDef(node);
+      int count = 0;
+      while (count < 10 && nodeDef->getActiveInput("in" + std::to_string(count + 1))) {
+        count++;
+      }
+      const auto in = [&](const int i) { return input(("in" + std::to_string(i)).c_str()); };
+      const Val which = input("which");
+      if (count == 0) {
+        return Val();
+      }
+      if (which.isConstant()) {
+        return in(std::clamp(int(std::floor(which.c.x)), 0, count - 1) + 1);
+      }
+      Val result = in(count);
+      for (int i = count - 1; i >= 1; i--) {
+        result = Mix(kind, Math("less_than", which, Const(float(i))), result, in(i));
+      }
+      return result;
     }
     if (category == "and") {
       return Math("multiply", input("in1"), input("in2"));
