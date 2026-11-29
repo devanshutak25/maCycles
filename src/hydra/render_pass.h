@@ -10,6 +10,8 @@
 #include <pxr/imaging/hd/renderPass.h>
 #include <pxr/usd/sdf/path.h>
 
+#include <atomic>
+
 /* Progress callback of final renders, nonzero to stop waiting (HdCyclesSetRenderCallback). */
 extern "C" typedef int (*HdCyclesRenderCallback)(int sample, int samples, float progress);
 
@@ -27,6 +29,11 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   /* Current sample, samples to render and progress (0..1); 1 when converged, else 0. */
   int GetProgress(int *sample, int *samples, float *progress) const;
 
+  /* Final renders (HdCyclesStopRender): pause Cycles until the next execute. */
+  void Stop();
+  /* The color AOV as linear RGBA floats, rows bottom-up (HdCyclesRenderPixels). */
+  bool GetColorPixels(float *pixels, int *width, int *height) const;
+
  private:
   void _Execute(const PXR_NS::HdRenderPassStateSharedPtr &renderPassState,
                 const PXR_NS::TfTokenVector &renderTags) override;
@@ -36,6 +43,8 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   void WaitForRender(HdCyclesRenderCallback callback) const;
 
   HdCyclesSession *_renderParam;
+  // Paused by Stop(), resumed by the next execute
+  std::atomic<bool> _stopped = false;
   unsigned int _lastSettingsVersion = 0;
   bool _errorReported = false;
   // Render tags drawn by the last execute, and the version of the prims' render tags then

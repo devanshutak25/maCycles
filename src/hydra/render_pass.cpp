@@ -35,9 +35,11 @@
 
 #include "session/session.h"
 
+#include "util/image.h"
 #include "util/log.h"
 
 #include <pxr/base/arch/export.h>
+#include <pxr/base/gf/half.h>
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/imaging/hd/collectionExpressionEvaluator.h>
@@ -249,6 +251,11 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
 
   if (session->progress.get_cancel()) {
     return;  // Something went wrong and cannot continue without recreating the session
+  }
+
+  /* A final render stopped by the host: the next draw renders again. */
+  if (_stopped.exchange(false)) {
+    session->set_pause(false);
   }
 
   if (session->progress.get_error() && !_errorReported) {
@@ -604,6 +611,59 @@ void HdCyclesRenderPass::WaitForRender(const HdCyclesRenderCallback callback) co
 
 void HdCyclesRenderPass::_MarkCollectionDirty() {}
 
+/* Interactive final renders (Maya's Render View and batch renders through mayaHydra). */
+
+void HdCyclesRenderPass::Stop()
+{
+  _stopped = true;
+  _renderParam->session->set_pause(true);
+}
+
+bool HdCyclesRenderPass::GetColorPixels(float *pixels, int *width, int *height) const
+{
+  const auto bindingsLock = _renderParam->LockAovBindings();
+  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
+    auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer);
+    if (aovBinding.aovName != HdAovTokens->color || !renderBuffer) {
+      continue;
+    }
+    const auto lock = renderBuffer->LockData();
+    const int bufferWidth = int(renderBuffer->GetWidth());
+    const int bufferHeight = int(renderBuffer->GetHeight());
+    const bool fits = pixels && *width == bufferWidth && *height == bufferHeight;
+    *width = bufferWidth;
+    *height = bufferHeight;
+    const HdFormat format = renderBuffer->GetFormat();
+    const HdFormat component = HdGetComponentFormat(format);
+    if (!fits || (component != HdFormatFloat32 && component != HdFormatFloat16 &&
+                  component != HdFormatUNorm8))
+    {
+      return false;
+    }
+    const size_t channels = HdGetComponentCount(format);
+    const size_t count = size_t(bufferWidth) * bufferHeight;
+    const auto *const data = static_cast<const uint8_t *>(renderBuffer->Map());
+    for (size_t i = 0; i < count; ++i) {
+      for (size_t c = 0; c < 4; ++c) {
+        float value = c == 3 ? 1.0f : 0.0f;
+        if (c < channels) {
+          const size_t index = i * channels + c;
+          value = component == HdFormatFloat32 ?
+                      reinterpret_cast<const float *>(data)[index] :
+                  component == HdFormatFloat16 ?
+                      float(reinterpret_cast<const GfHalf *>(data)[index]) :
+                      data[index] / 255.0f;
+        }
+        pixels[i * 4 + c] = value;
+      }
+    }
+    renderBuffer->Unmap();
+    return true;
+  }
+  *width = *height = 0;
+  return false;
+}
+
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
 
 /* Progress of the newest render pass, for hosts without a Hydra API to ask whether a render has
@@ -620,9 +680,62 @@ extern "C" ARCH_EXPORT int HdCyclesRenderProgress(int *sample, int *samples, flo
 
 /* Final frames: with a callback, render passes render to completion before Execute returns,
  * calling it every 0.1 s on the drawing thread with the sample, samples and progress (0..1). A
- * nonzero return stops waiting (cancel; the render goes on until the next change). nullptr: the
+ * nonzero return stops waiting (the render goes on: HdCyclesStopRender stops it). nullptr: the
  * viewport behavior again, draw what is rendered and return. */
 extern "C" ARCH_EXPORT void HdCyclesSetRenderCallback(HdCyclesRenderCallback callback)
 {
   HD_CYCLES_NS::renderCallback = callback;
+}
+
+/* Stop the newest render (a cancelled final render): Cycles pauses where it is, the next draw
+ * (e.g. the viewport's) renders again. Returns 0 without a render pass. */
+extern "C" ARCH_EXPORT int HdCyclesStopRender()
+{
+  const std::lock_guard<std::mutex> lock(HD_CYCLES_NS::activePassMutex);
+  if (!HD_CYCLES_NS::activePass) {
+    return 0;
+  }
+  HD_CYCLES_NS::activePass->Stop();
+  return 1;
+}
+
+/* The color AOV of the newest render pass as linear RGBA floats, rows bottom-up, for hosts that
+ * write the image themselves (Maya batch renders: mayabatch's OpenGL context cannot composite
+ * it). pixels holds width x height x 4 floats, or is nullptr to ask for the size. Returns 1 when
+ * it was filled, else 0 with width and height set to the buffer's size (0 without one). */
+extern "C" ARCH_EXPORT int HdCyclesRenderPixels(float *pixels, int *width, int *height)
+{
+  const std::lock_guard<std::mutex> lock(HD_CYCLES_NS::activePassMutex);
+  if (!HD_CYCLES_NS::activePass) {
+    *width = *height = 0;
+    return 0;
+  }
+  return HD_CYCLES_NS::activePass->GetColorPixels(pixels, width, height) ? 1 : 0;
+}
+
+/* Write linear RGBA floats (rows bottom-up, as HdCyclesRenderPixels gives them) to an image file
+ * of the format of its extension (OpenEXR as 32-bit floats), for hosts whose own image writers
+ * cannot (Maya's MImage writes no float EXR). Returns 1 on success. */
+extern "C" ARCH_EXPORT int HdCyclesWriteImage(const char *path,
+                                              const float *pixels,
+                                              const int width,
+                                              const int height)
+{
+  if (!path || !pixels || width <= 0 || height <= 0) {
+    return 0;
+  }
+  const std::unique_ptr<OIIO::ImageOutput> out = OIIO::ImageOutput::create(path);
+  if (!out) {
+    return 0;
+  }
+  OIIO::ImageSpec spec(width, height, 4, OIIO::TypeDesc::FLOAT);
+  spec.attribute("compression", "zip");
+  const OIIO::stride_t row = OIIO::stride_t(width) * 4 * sizeof(float);
+  const bool ok = out->open(path, spec) &&
+                  out->write_image(OIIO::TypeDesc::FLOAT,
+                                   pixels + size_t(height - 1) * width * 4,
+                                   OIIO::AutoStride,
+                                   -row) &&
+                  out->close();
+  return ok ? 1 : 0;
 }

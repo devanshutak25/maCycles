@@ -70,9 +70,12 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   scene.mb` or `mayapy -m maCycles.render scene.mb [-proj <dir> -rd <dir> -s 1 -e 10 -cam <camera>]` (with the
   module's `scripts` folder on `PYTHONPATH` and `MULTI_USD_VERSION=0.25.5`). They use the Final Render samples and
   denoising and the render camera's depth of field; frames go through mayaHydra offscreen (`ogsRender` with its
-  Cycles render override), which needs no display. Cycles viewports pause during renders in the GUI. `Render`
-  renders in a mayapy child process (mayabatch's OpenGL context gives mayaHydra empty images). No render passes
-  (AOVs) or motion blur yet.
+  Cycles render override), which needs no display. The Render View shows the image while Cycles renders (sample
+  count in its caption and the progress bar); Esc stops Cycles. Cycles viewports pause during renders in the GUI.
+  Batch renders write the Cycles image themselves (mayabatch's core-profile OpenGL context composites nothing into
+  `ogsRender`'s images), with the renderer output transform of Maya's color management (EXR as 32-bit floats);
+  `Render` starts one Maya. No render
+  passes (AOVs) or motion blur yet.
 - Textured display for Cycles viewports, which mayaHydra needs to get the UVs of meshes, and one restart of the
   viewport render a few seconds after it starts in scenes with file textures (Maya adds the UVs once it has loaded
   them, which mayaHydra misses).

@@ -107,7 +107,8 @@ Cycles > Render Settings. Final frames look like the Cycles viewport (same mater
 world and depth of field), with the final samples.
 
 - Render > Render Current Frame (or Cycles > Render Current Frame): renders the frame of the
-  render camera into the Render View. The progress bar shows the progress; Esc stops waiting.
+  render camera into the Render View, which shows the image while Cycles renders (the sample count
+  is in the progress bar and under the image). Esc stops the render.
 - Cycles > Render Sequence: renders Maya's frame range (Render Settings > Common: frame range,
   renderable cameras, file name prefix, image format) into the project's images folder.
 - Batch / command line, without opening Maya (use Maya's Render.exe, in Maya's bin folder; the
@@ -116,12 +117,14 @@ world and depth of field), with the final samples.
     Render -usdVersion 0.25.5 -r cycles -s 1 -e 10 -rd D:enders scene.mb
 
   Options: -s / -e start and end frame, -rd image folder, -cam camera, -samples N, -denoise 0|1,
-  -device OPTIX|CUDA|CPU. Batch renders start Maya twice (about 30 s each) before the first frame.
+  -device OPTIX|CUDA|CPU. Batch renders start Maya once before the first frame. Images follow
+  Render Settings > Color Management ("Apply Output Transform to Renderer"); EXR files are
+  32-bit float.
 
 Not yet: render passes / AOVs and multi-layer EXR (only the beauty image), motion blur, render
-layers other than the master layer (untested), and baking. The Render View shows the finished
-frame, not the image while it renders. During a render in Maya, Cycles viewports pause and then
-start again.
+layers other than the master layer (untested), and baking. During a render in Maya, Cycles
+viewports pause and then start again, and Maya waits for the render (like Maya Software): Esc
+stops it; the Render View's stop button is for IPR only.
 
 
 5. Known limitations
