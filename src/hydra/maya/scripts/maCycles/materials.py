@@ -1309,11 +1309,284 @@ def _multiply_divide(doc, node, attr):
     return doc.op(category, 'color3', in1, doc.input(node, 'input2', 'color3'), node)
 
 
+def _plus_minus_average(doc, node, attr):
+    arrays = {'output1D': ('input1D', 'float'), 'output2D': ('input2D', 'vector2'),
+              'output3D': ('input3D', 'color3')}
+    if attr not in arrays or not _has_inputs(node):
+        return None
+    array, type = arrays[attr]
+    operation = cmds.getAttr(node + '.operation')
+    indices = cmds.getAttr('%s.%s' % (node, array), multiIndices=True) or []
+    if operation == 0 or not indices:
+        return None  # Maya's value: 0
+    values = [doc.input(node, '%s[%d]' % (array, i), type) for i in indices]
+    result = values[0]
+    for value in values[1:]:
+        result = doc.op('subtract' if operation == 2 else 'add', type, result, value, node)
+    if operation == 3:
+        result = doc.op('divide', type, result, float(len(values)), node + '_average')
+    return _const(doc, result, type, node)
+
+
+def _clamp(doc, node, attr):
+    if attr != 'output' or not _has_inputs(node):
+        return None
+    return doc.node('clamp', 'color3', [('in', 'color3', doc.input(node, 'input', 'color3')),
+                                        ('low', 'color3', doc.input(node, 'min', 'color3')),
+                                        ('high', 'color3', doc.input(node, 'max', 'color3'))],
+                    node)
+
+
+def _condition(doc, node, attr):
+    if attr != 'outColor' or not _has_inputs(node):
+        return None
+    a = doc.input(node, 'firstTerm', 'float')
+    b = doc.input(node, 'secondTerm', 'float')
+    t = doc.input(node, 'colorIfTrue', 'color3')
+    f = doc.input(node, 'colorIfFalse', 'color3')
+    # Equal, Not Equal, Greater Than, Greater or Equal, Less Than, Less or Equal
+    category, v1, v2, in1, in2 = (
+        ('ifequal', a, b, t, f), ('ifequal', a, b, f, t), ('ifgreater', a, b, t, f),
+        ('ifgreatereq', a, b, t, f), ('ifgreater', b, a, t, f),
+        ('ifgreatereq', b, a, t, f))[cmds.getAttr(node + '.operation')]
+    return doc.node(category, 'color3', [('value1', 'float', v1), ('value2', 'float', v2),
+                                         ('in1', 'color3', in1), ('in2', 'color3', in2)], node)
+
+
+def _set_range(doc, node, attr):
+    if attr != 'outValue' or not _has_inputs(node):
+        return None
+    old_min = doc.input(node, 'oldMin', 'color3')
+    old_max = doc.input(node, 'oldMax', 'color3')
+    # Maya clamps the value to the old range.
+    value = doc.node('clamp', 'color3', [('in', 'color3', doc.input(node, 'value', 'color3')),
+                                         ('low', 'color3', old_min), ('high', 'color3', old_max)],
+                     node + '_clamp')
+    return doc.node('remap', 'color3', [
+        ('in', 'color3', value), ('inlow', 'color3', old_min), ('inhigh', 'color3', old_max),
+        ('outlow', 'color3', doc.input(node, 'min', 'color3')),
+        ('outhigh', 'color3', doc.input(node, 'max', 'color3'))], node)
+
+
+def _gamma_correct(doc, node, attr):
+    if attr != 'outValue' or not _has_inputs(node):
+        return None
+    gamma = doc.input(node, 'gamma', 'color3')
+    exponent = doc.op('divide', 'color3', (1.0, 1.0, 1.0), gamma, node + '_exponent') \
+        if isinstance(gamma, Ref) else tuple(1.0 / g if g else 0.0 for g in gamma)
+    return doc.op('power', 'color3', doc.input(node, 'value', 'color3'), exponent, node)
+
+
+def _contrast(doc, node, attr):
+    """contrast: bias as a gamma (bias^(1/g) = 0.5), then an S curve around 0.5 per channel."""
+    if attr != 'outValue' or not _has_inputs(node):
+        return None
+    value = doc.input(node, 'value', 'color3')
+    contrast = doc.input(node, 'contrast', 'color3')
+    bias = doc.input(node, 'bias', 'color3')
+    channels = []
+    for i in range(3):
+        base = '%s_%d' % (node, i)
+        v, c, b = (doc.extract(x, i) if isinstance(x, Ref) else x[i]
+                   for x in (value, contrast, bias))
+        k = math.log(0.5) / math.log(min(max(b, 1e-6), 1 - 1e-6)) if not isinstance(b, Ref) \
+            else doc.op('divide', 'float', math.log(0.5), doc.unary('ln', 'float', b,
+                                                                     base + '_ln'), base + '_k')
+        g = doc.op('power', 'float', v, k, base + '_bias')
+        low = doc.op('multiply', 'float', doc.op('power', 'float', doc.op(
+            'multiply', 'float', g, 2.0, base + '_2g'), c, base + '_lowc'), 0.5, base + '_low')
+        high = doc.one_minus(doc.op('multiply', 'float', doc.op('power', 'float', doc.op(
+            'multiply', 'float', doc.one_minus(g, 'float'), 2.0, base + '_2h'), c,
+            base + '_highc'), 0.5, base + '_high'), 'float')
+        channels.append(doc.node('ifgreater', 'float', [
+            ('value1', 'float', 0.5), ('value2', 'float', g), ('in1', 'float', low),
+            ('in2', 'float', high)], base))
+    return doc.node('combine3', 'color3', [('in%d' % (i + 1), 'float', c)
+                                           for i, c in enumerate(channels)], node)
+
+
 def _luminance(doc, node, attr):
     if attr != 'outValue':
         return None
     value = doc.connected(node, 'value', 'color3')
     return doc.luminance(value) if value is not None else None
+
+
+def _rgb_to_hsv(doc, node, attr):
+    if attr != 'outHsv' or not _has_inputs(node):
+        return None
+    hsv = doc.unary('rgbtohsv', 'color3', doc.input(node, 'inRgb', 'color3'), node)
+    return doc.op('multiply', 'color3', hsv, (360.0, 1.0, 1.0), node + '_degrees')
+
+
+def _hsv_to_rgb(doc, node, attr):
+    if attr != 'outRgb' or not _has_inputs(node):
+        return None
+    hsv = doc.op('multiply', 'color3', doc.input(node, 'inHsv', 'color3'),
+                 (1.0 / 360.0, 1.0, 1.0), node + '_turns')
+    return doc.unary('hsvtorgb', 'color3', hsv, node)
+
+
+# Maya ramp attribute interpolations: None, Linear, Smooth, Spline.
+# shortcut: Spline as Linear (Maya's is a Catmull-Rom spline through the keys).
+CURVE_INTERPOLATIONS = ('none', 'linear', 'smooth', 'linear')
+
+
+def _curve_entries(doc, node, attr, value_attr, type):
+    """Keys of a Maya ramp attribute (remapValue.value, remapColor.red, ...)."""
+    keys = []
+    for i in cmds.getAttr('%s.%s' % (node, attr), multiIndices=True) or []:
+        key = '%s[%d].%s_' % (attr, i, attr)
+        keys.append((cmds.getAttr('%s.%sPosition' % (node, key)),
+                     doc.input(node, key + value_attr, type),
+                     CURVE_INTERPOLATIONS[cmds.getAttr('%s.%sInterp' % (node, key)) or 0]))
+    return keys
+
+
+def _remap(doc, value, low, high, out_low, out_high, type, base):
+    return doc.node('remap', type, [('in', type, value), ('inlow', 'float', low),
+                                    ('inhigh', 'float', high), ('outlow', 'float', out_low),
+                                    ('outhigh', 'float', out_high)], base)
+
+
+def _ranges(doc, node):
+    return [doc.input(node, a, 'float') for a in ('inputMin', 'inputMax', 'outputMin',
+                                                   'outputMax')]
+
+
+def _remap_value(doc, node, attr):
+    if attr not in ('outValue', 'outColor') or not _has_inputs(node):
+        return None
+    in_min, in_max, out_min, out_max = _ranges(doc, node)
+    t = _remap(doc, doc.input(node, 'inputValue', 'float'), in_min, in_max, 0.0, 1.0, 'float',
+               node + '_t')
+    if attr == 'outValue':
+        type, curve = 'float', doc.ramp(t, _curve_entries(doc, node, 'value', 'FloatValue',
+                                                          'float'), 'float', node + '_value')
+    else:
+        type, curve = 'color3', doc.ramp(t, _curve_entries(doc, node, 'color', 'Color',
+                                                           'color3'), 'color3', node + '_color')
+    if curve is None:
+        return None
+    return _remap(doc, curve, 0.0, 1.0, out_min, out_max, type, node)
+
+
+def _remap_channels(doc, node, color, ramps, base):
+    in_min, in_max, out_min, out_max = _ranges(doc, node)
+    channels = []
+    for i, ramp in enumerate(ramps):
+        c = doc.extract(color, i) if isinstance(color, Ref) else color[i]
+        t = _remap(doc, c, in_min, in_max, 0.0, 1.0, 'float', '%s_%s_t' % (base, ramp))
+        curve = doc.ramp(t, _curve_entries(doc, node, ramp, 'FloatValue', 'float'), 'float',
+                         '%s_%s' % (base, ramp))
+        channels.append(c if curve is None else
+                        _remap(doc, curve, 0.0, 1.0, out_min, out_max, 'float',
+                               '%s_%s_out' % (base, ramp)))
+    return doc.node('combine3', 'color3', [('in%d' % (i + 1), 'float', c)
+                                           for i, c in enumerate(channels)], base)
+
+
+def _remap_color(doc, node, attr):
+    if attr != 'outColor' or not _has_inputs(node):
+        return None
+    return _remap_channels(doc, node, doc.input(node, 'color', 'color3'),
+                           ('red', 'green', 'blue'), node)
+
+
+def _remap_hsv(doc, node, attr):
+    if attr != 'outColor' or not _has_inputs(node):
+        return None
+    hsv = doc.unary('rgbtohsv', 'color3', doc.input(node, 'color', 'color3'), node + '_hsv')
+    hsv = _remap_channels(doc, node, hsv, ('hue', 'saturation', 'value'), node + '_remap')
+    return doc.unary('hsvtorgb', 'color3', hsv, node)
+
+
+def _facing(doc, node):
+    """Cosine of the angle between the normal and the view direction (Maya's facing ratio)."""
+    weight = doc.node('cycles_layer_weight', 'multioutput', [('blend', 'float', 0.5)],
+                      node + '_weight')
+    return doc.one_minus(Ref(weight.name, 'float', 'facing'), 'float')
+
+
+def _sampler_info(doc, node, attr):
+    if attr == 'facingRatio':
+        return _facing(doc, node)
+    if attr == 'uvCoord':
+        return doc.node('texcoord', 'vector2', [('index', 'integer', 0)], node + '_uv')
+    if attr == 'flippedNormal':
+        geometry = doc.node('cycles_geometry', 'multioutput', [], node + '_geometry')
+        return Ref(geometry.name, 'float', 'backfacing')
+    if attr in ('pointWorld', 'pointObj'):
+        return doc.node('position', 'vector3', [
+            ('space', 'string', 'world' if attr == 'pointWorld' else 'object')], node + '_' + attr)
+    return None
+
+
+def _vector_product(doc, node, attr):
+    if attr != 'output' or not _has_inputs(node):
+        return None
+    operation = cmds.getAttr(node + '.operation')
+    if operation not in (1, 2):
+        return None  # shortcut: matrix products are not translated.
+    in1 = doc.input(node, 'input1', 'vector3')
+    in2 = doc.input(node, 'input2', 'vector3')
+    normalize = cmds.getAttr(node + '.normalizeOutput')
+    if operation == 1:
+        if normalize:
+            in1 = doc.unary('normalize', 'vector3', in1, node + '_n1')
+            in2 = doc.unary('normalize', 'vector3', in2, node + '_n2')
+        return doc.cast(doc.node('dotproduct', 'float', [('in1', 'vector3', in1),
+                                                         ('in2', 'vector3', in2)], node),
+                        'vector3')
+    ref = doc.node('crossproduct', 'vector3', [('in1', 'vector3', in1), ('in2', 'vector3', in2)],
+                   node)
+    return doc.unary('normalize', 'vector3', ref, node + '_normalize') if normalize else ref
+
+
+def _math(categories, inputs, output, type):
+    """Binary math nodes: Arnold's aiAdd, ..., lookdevKit's floatMath and colorMath (categories
+    by operation)."""
+    def translate(doc, node, attr):
+        if attr != output or not _has_inputs(node):
+            return None
+        category = categories
+        if not isinstance(category, str):
+            operation = cmds.getAttr(node + '.operation')
+            category = categories[operation] if operation < len(categories) else None
+            if category is None:
+                return None
+        return doc.op(category, type, doc.input(node, inputs[0], type),
+                      doc.input(node, inputs[1], type), node)
+    return translate
+
+
+# floatMath operations; colorMath's Min and Max pick a color by luminance (not translated).
+FLOAT_MATH = ('add', 'subtract', 'multiply', 'divide', 'min', 'max', 'power')
+COLOR_MATH = ('add', 'subtract', 'multiply', 'divide')
+
+
+def _ai_range(doc, node, attr):
+    if attr != 'outColor' or not _has_inputs(node):
+        return None
+    # shortcut: smoothstep, contrast, bias and gain are not translated.
+    return doc.node('remap', 'color3', [
+        ('in', 'color3', doc.input(node, 'input', 'color3')),
+        ('inlow', 'float', doc.input(node, 'inputMin', 'float')),
+        ('inhigh', 'float', doc.input(node, 'inputMax', 'float')),
+        ('outlow', 'float', doc.input(node, 'outputMin', 'float')),
+        ('outhigh', 'float', doc.input(node, 'outputMax', 'float'))], node)
+
+
+def _ai_facing_ratio(doc, node, attr):
+    if attr != 'outValue':
+        return None
+    # shortcut: bias and gain are not translated.
+    facing = _facing(doc, node)
+    if cmds.getAttr(node + '.linear'):
+        angle = doc.unary('acos', 'float', facing, node + '_angle')
+        facing = doc.one_minus(doc.op('multiply', 'float', angle, 2.0 / math.pi,
+                                      node + '_linear'), 'float')
+    return doc.one_minus(facing, 'float') if cmds.getAttr(node + '.invert') else facing
 
 
 TEXTURES = {
@@ -1329,7 +1602,28 @@ TEXTURES = {
     'blendColors': _blend_colors,
     'reverse': _reverse,
     'multiplyDivide': _multiply_divide,
+    'plusMinusAverage': _plus_minus_average,
+    'clamp': _clamp,
+    'condition': _condition,
+    'setRange': _set_range,
+    'gammaCorrect': _gamma_correct,
+    'contrast': _contrast,
     'luminance': _luminance,
+    'rgbToHsv': _rgb_to_hsv,
+    'hsvToRgb': _hsv_to_rgb,
+    'remapValue': _remap_value,
+    'remapColor': _remap_color,
+    'remapHsv': _remap_hsv,
+    'samplerInfo': _sampler_info,
+    'vectorProduct': _vector_product,
+    'aiAdd': _math('add', ('input1', 'input2'), 'outColor', 'color3'),
+    'aiSubtract': _math('subtract', ('input1', 'input2'), 'outColor', 'color3'),
+    'aiMultiply': _math('multiply', ('input1', 'input2'), 'outColor', 'color3'),
+    'aiDivide': _math('divide', ('input1', 'input2'), 'outColor', 'color3'),
+    'aiRange': _ai_range,
+    'aiFacingRatio': _ai_facing_ratio,
+    'floatMath': _math(FLOAT_MATH, ('floatA', 'floatB'), 'outFloat', 'float'),
+    'colorMath': _math(COLOR_MATH, ('colorA', 'colorB'), 'outColor', 'color3'),
 }
 
 
