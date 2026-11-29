@@ -58,6 +58,7 @@
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <unordered_set>
 
 #include <pxr/base/gf/math.h>
 #include <pxr/base/js/json.h>
@@ -1616,14 +1617,121 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       VtValue(0.0f),
   });
 
+  /* The settings the delegate reads itself, with the values it uses when they are not set: hosts
+   * that apply descriptor defaults (mayaHydra sends every one) render as without them. Menus are
+   * strings. Session settings (IsSessionSetting) only apply to a new render. */
+  const auto &t = *HdCyclesRenderSettingsTokens;
+  const std::tuple<const char *, TfToken, VtValue> settings[] = {
+      // Device and performance (session settings)
+      {"Use CPU Too", t.useCpuToo, VtValue(false)},
+      {"GPU Devices", t.gpuDevices, VtValue(std::string())},
+      {"Threads", t.threads, VtValue(0)},
+      {"Tile Size", t.tileSize, VtValue(2048)},
+      {"Pixel Size (1, 2, 4, 8)", t.pixelSize, VtValue(std::string("1"))},
+      {"Resolution Divider", t.useResolutionDivider, VtValue(true)},
+      {"Spatial Splits", t.useSpatialSplits, VtValue(false)},
+      {"Compact BVH", t.useCompactBvh, VtValue(true)},
+      {"BVH Time Steps", t.bvhTimeSteps, VtValue(0)},
+      {"Curves BVH", t.useCurvesBvh, VtValue(true)},
+      {"Curve Shape (ribbon, thick)", t.curveShape, VtValue(std::string("ribbon"))},
+      {"Curve Subdivisions", t.curveSubdivisions, VtValue(3)},
+      {"Texture Cache", t.useTextureCache, VtValue(true)},
+      {"Auto Texture Cache", t.autoTextureCache, VtValue(false)},
+      {"Texture Cache Path", t.textureCachePath, VtValue(std::string())},
+      {"Texture Limit (off, 128 .. 8192)", t.textureLimit, VtValue(std::string("off"))},
+      // Simplify, culling and dicing
+      {"Simplify", t.useSimplify, VtValue(false)},
+      {"Texture Resolution (Viewport)", t.textureResolution, VtValue(1.0f)},
+      {"Texture Resolution", t.textureResolutionRender, VtValue(1.0f)},
+      {"Max Subdivision (Viewport)", t.simplifySubdivision, VtValue(6)},
+      {"Max Subdivision", t.simplifySubdivisionRender, VtValue(6)},
+      {"Volume Resolution (Viewport)", t.volumeResolution, VtValue(1.0f)},
+      {"Camera Culling", t.useCameraCull, VtValue(false)},
+      {"Camera Cull Margin", t.cameraCullMargin, VtValue(0.1f)},
+      {"Distance Culling", t.useDistanceCull, VtValue(false)},
+      {"Distance Cull Margin", t.distanceCullMargin, VtValue(50.0f)},
+      {"Dicing Rate", t.dicingRate, VtValue(1.0f)},
+      {"Dicing Rate (Viewport)", t.previewDicingRate, VtValue(8.0f)},
+      {"Offscreen Dicing Scale", t.offscreenDicingScale, VtValue(4.0f)},
+      {"Max Subdivisions", t.maxSubdivisions, VtValue(12)},
+      {"Dicing Camera", t.dicingCamera, VtValue(std::string())},
+      // Sampling
+      {"Sampling Pattern (automatic, tabulated_sobol, sobol_burley, blue_noise_pure, "
+       "blue_noise_round, blue_noise_first)",
+       t.samplingPattern,
+       VtValue(std::string("automatic"))},
+      {"Automatic Scrambling Distance", t.autoScramblingDistance, VtValue(false)},
+      {"Scrambling Distance (Viewport)", t.previewScramblingDistance, VtValue(false)},
+      {"Animated Seed", t.useAnimatedSeed, VtValue(false)},
+      {"Frame (Animated Seed)", t.houdiniFrame, VtValue(0.0f)},
+      {"Adaptive Sampling (Viewport)", t.usePreviewAdaptiveSampling, VtValue(true)},
+      {"Noise Threshold (Viewport)", t.previewAdaptiveThreshold, VtValue(0.1f)},
+      {"Min Samples (Viewport)", t.previewAdaptiveMinSamples, VtValue(0)},
+      // Denoising
+      {"Denoising Input Passes (none, albedo, albedo_normal)",
+       t.denoisingInputPasses,
+       VtValue(std::string("albedo_normal"))},
+      {"Denoising Input Passes (Viewport)",
+       t.previewDenoisingInputPasses,
+       VtValue(std::string("albedo"))},
+      {"Denoising Prefilter (Viewport: none, fast, accurate)",
+       t.previewDenoisingPrefilter,
+       VtValue(std::string("fast"))},
+      {"Denoising Quality (Viewport: high, balanced, fast)",
+       t.previewDenoisingQuality,
+       VtValue(std::string("balanced"))},
+      {"DLSS Upscale (Viewport: none, quality, balanced, performance, ultra_performance)",
+       t.previewDenoisingUpscaleQuality,
+       VtValue(std::string("none"))},
+      // Fast GI approximation
+      {"Fast GI", t.fastGi, VtValue(false)},
+      {"Fast GI Method (replace, add)", t.fastGiMethod, VtValue(std::string("replace"))},
+      {"AO Bounces", t.aoBounces, VtValue(1)},
+      {"AO Factor", t.aoFactor, VtValue(1.0f)},
+      // Motion blur and depth of field
+      {"Disable Motion Blur", t.disableMotionBlur, VtValue(false)},
+      {"Instantaneous Shutter", t.instantaneousShutter, VtValue(false)},
+      {"Motion Steps", t.motionSteps, VtValue(1)},
+      {"Disable Depth of Field", t.disableDepthOfField, VtValue(false)},
+      // Override and farm
+      {"Material Override (clay or a material path)",
+       t.materialOverride,
+       VtValue(std::string())},
+      {"Abort Without GPU", t.abortNoGpu, VtValue(false)},
+      {"Abort on Missing Texture", t.abortMissingTexture, VtValue(false)},
+      // Bake (renders the UV space of the object instead of the camera)
+      {"Bake Object", t.bakeObject, VtValue(std::string())},
+      {"Bake Instance", t.bakeInstance, VtValue(0)},
+      {"Bake UV Map", t.bakeUVMap, VtValue(std::string())},
+      {"Bake UDIM", t.bakeUdim, VtValue(1001)},
+      {"Bake Selected to Active", t.bakeSelectedToActive, VtValue(false)},
+      {"Bake Source", t.bakeSource, VtValue(std::string())},
+      {"Bake Cage Object", t.bakeCageObject, VtValue(std::string())},
+      {"Bake Cage Extrusion", t.bakeCageExtrusion, VtValue(0.0f)},
+      {"Bake Max Ray Distance", t.bakeMaxRayDistance, VtValue(0.0f)},
+      {"Bake Normal Space (tangent, object, world)",
+       t.bakeNormalSpace,
+       VtValue(std::string("tangent"))},
+      {"Bake Normal R (pos_x .. neg_z)", t.bakeNormalR, VtValue(std::string("pos_x"))},
+      {"Bake Normal G", t.bakeNormalG, VtValue(std::string("pos_y"))},
+      {"Bake Normal B", t.bakeNormalB, VtValue(std::string("pos_z"))},
+      {"Bake Margin", t.bakeMargin, VtValue(16)},
+  };
+  std::unordered_set<TfToken, TfToken::HashFunctor> own;
+  for (const auto &[label, key, value] : settings) {
+    descriptors.push_back({label, key, value});
+    own.insert(key);
+  }
+  /* The menus above set the passes unless this socket is set (SetDenoiserSockets). */
+  own.insert(TfToken("cycles:integrator:denoiser_passes"));
+
   for (const auto &[prefix, node] : GetSettingNodes(scene)) {
     for (const SocketType &socket : node->type->inputs) {
-      if (socket.type == SocketType::NODE) {
+      const TfToken key(prefix + socket.name.string());
+      if (socket.type == SocketType::NODE || own.count(key)) {
         continue;
       }
-      descriptors.push_back({socket.ui_name.string(),
-                             TfToken(prefix + socket.name.string()),
-                             GetNodeValue(node, socket)});
+      descriptors.push_back({socket.ui_name.string(), key, GetNodeValue(node, socket)});
     }
   }
 
