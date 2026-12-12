@@ -442,6 +442,12 @@ class Document(object):
         key = (node, '#cycles', terminal)
         if key in self.cache:
             return self.cache[key]
+        if terminal and data['name'] == 'script':
+            # UsdImaging only takes terminals with a registered node definition: an Add Shader.
+            closure = self.cycles_output(node, data, 'outColor')
+            self.cache[key] = self.node('cycles_add_closure', CYCLES_TERMINALS[terminal],
+                                        [('closure1', 'BSDF', closure)], 'SR_' + node, shader=True)
+            return self.cache[key]
         if terminal:
             type = CYCLES_TERMINALS[terminal]
         elif len(data['outputs']) == 1:
@@ -469,8 +475,7 @@ class Document(object):
         ref = self.node('cycles_' + data['name'], type, inputs,
                         ('SR_' if terminal else '') + node, shader=bool(terminal))
         if data['name'] == 'script':
-            self.definitions[ref.name] = script.definition(
-                'cycles_script__' + ref.name, data, CYCLES_TERMINALS.get(terminal))
+            self.definitions[ref.name] = script.definition('cycles_script__' + ref.name, data)
         self.cache[key] = ref
         return ref
 

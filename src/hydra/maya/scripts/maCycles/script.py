@@ -187,18 +187,13 @@ def describe(node):
     }
 
 
-def definition(name, data, terminal_type=None):
-    """MaterialX node definition of a Script node, for its own document: as a material terminal
-    with the terminal's type, like the variants of shader2maya.py."""
-    if terminal_type:
-        output = next((o for o in data['outputs'] if o['attr'] == 'outColor'), data['outputs'][0])
-        outputs = [(output['port'], terminal_type)]
-    else:
-        outputs = [(o['port'], o['mtlx']) for o in data['outputs']]
+def definition(name, data):
+    """MaterialX node definition of a Script node, for its own document."""
     return (['<nodedef name="%s" node="cycles_script">' % name] +
             ['  <input name="%s" type="%s" />' % (p['socket'], p['mtlx'])
              for p in data['params']] +
-            ['  <output name="%s" type="%s" />' % o for o in outputs] +
+            ['  <output name="%s" type="%s" />' % (o['port'], o['mtlx'])
+             for o in data['outputs']] +
             ['</nodedef>'])
 
 
