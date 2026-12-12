@@ -31,7 +31,8 @@ bool IsMaterialXNetwork(const PXR_NS::HdMaterialNetworkSchema &network);
 CCL_NS::unique_ptr<CCL_NS::ShaderGraph> BuildMaterialXShaderGraph(
     const PXR_NS::SdfPath &materialId,
     const PXR_NS::HdMaterialNetworkSchema &network,
-    const PXR_NS::HdContainerDataSourceHandle &primContainer);
+    const PXR_NS::HdContainerDataSourceHandle &primContainer,
+    CCL_NS::Scene *scene);
 
 /* The MaterialX nodes LinkMaterialXNode translated into one Cycles graph. */
 struct MaterialXLinkCache;

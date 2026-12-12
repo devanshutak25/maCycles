@@ -153,7 +153,7 @@ static bool IsAovPassThrough(const ShaderNode *node, const TfToken &socketName)
  * .oso) in "filepath", its inputs and outputs are the shader parameters. */
 static const TfToken kScriptFilepath("filepath");
 
-static std::string GetFilepath(const VtValue &value)
+std::string GetFilepath(const VtValue &value)
 {
   if (value.IsHolding<SdfAssetPath>()) {
     const SdfAssetPath &asset = value.UncheckedGet<SdfAssetPath>();
@@ -163,11 +163,11 @@ static std::string GetFilepath(const VtValue &value)
 }
 
 /* OSL node from a shader file, or from its bytecode when given (the file is then only a name). */
-static ShaderNode *CreateOSLNode(ShaderGraph *graph,
-                                 Scene *scene,
-                                 const std::string &filepath,
-                                 const SdfPath &nodePath,
-                                 const std::string &bytecode = "")
+ShaderNode *CreateOSLNode(ShaderGraph *graph,
+                          Scene *scene,
+                          const std::string &filepath,
+                          const SdfPath &nodePath,
+                          const std::string &bytecode)
 {
   if (filepath.empty()) {
     TF_WARN("Script node '%s' has no shader file", nodePath.GetText());
@@ -3855,7 +3855,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       if (IsMaterialXNetwork(pathNetwork)) {
         /* The node map is only for native networks. */
         _nodes.clear();
-        graph = BuildMaterialXShaderGraph(path, pathNetwork, primDs);
+        graph = BuildMaterialXShaderGraph(path, pathNetwork, primDs, lock.scene);
       }
       else
 #endif
