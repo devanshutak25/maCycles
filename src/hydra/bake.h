@@ -9,9 +9,15 @@
 #include "util/transform.h"
 #include "util/types.h"
 
+#include <pxr/base/vt/types.h>
+
 #include <memory>
 #include <string>
 #include <vector>
+
+CCL_NAMESPACE_BEGIN
+class Mesh;
+CCL_NAMESPACE_END
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -29,7 +35,9 @@ struct BakeSources;
 
 /* The bake render settings that pick what is baked (cycles:bake_*). */
 struct BakeSettings {
-  /* Prim path of the bake target, empty when not baking. */
+  /* Prim path of the bake target, empty when not baking. In Maya the DAG path of a mesh shape
+   * ("/ball/ballShape"): all its render items, whose prim paths change with the shading. Sources
+   * and cage too. */
   std::string object;
   /* Instance of an instanced target: its instanceId (the instance index of its instancer). */
   int instance = 0;
@@ -78,6 +86,17 @@ struct BakeShift {
  * "ForInstancer<hash>" children (UsdImagingPiPrototypePropagatingSceneIndex), which drops. */
 std::string UsdPrimPath(const std::string &path);
 
+/* Whether a mesh prim is (part of) the bake target, or a prototype or render item of it. */
+bool IsBakeTarget(const BakeSettings &bake, const std::string &primPath);
+
+/* Whether a prim is a mayaHydra prim at or below a Maya DAG path. */
+bool IsMayaPrimOf(const std::string &primPath, const std::string &dagPath);
+
+/* The UVs the host gave for the bake target (HdCyclesSetBakeUVs) into a triangle mesh with these
+ * Hydra points, for the bake: as its UV map when it has none, else as an attribute that bakes
+ * prefer, unless they are the mesh's UV map. Without host UVs only removes them. */
+void ApplyHostBakeUVs(CCL_NS::Mesh *mesh, const PXR_NS::VtVec3fArray &points, bool isBakeTarget);
+
 /* The shift filters of a Karma image filter list (JSON, `[["shift", {...}], ...]`), in order. */
 std::vector<BakeShift> ParseBakeShifts(const std::string &imageFilters);
 
@@ -95,16 +114,23 @@ void ApplyBakeShifts(const std::vector<BakeShift> &shifts,
  * Hydra holds while it resets the session, and so waits for the render to stop).
  * shortcut: about 150 bytes per triangle; share the mesh data if large bake targets need it. */
 struct BakeMesh {
-  const CCL_NS::Object *object = nullptr;
-  int objectIndex = 0; /* Device index of the object. */
+  /* An object of the target: one, or the render items of a Maya shape (one per material), whose
+   * triangles follow each other below. */
+  struct Part {
+    int objectIndex = 0; /* Device index of the object. */
+    size_t firstTriangle = 0;
+    CCL_NS::Transform tfm = CCL_NS::transform_identity();
+    CCL_NS::Transform inverseTfm = CCL_NS::transform_identity();
+    bool transformApplied = false;
+    bool tangents = false; /* Has MikkTSpace tangents. */
+  };
+  std::vector<Part> parts;
   size_t numTriangles = 0;
   std::vector<CCL_NS::float2> uv;
   std::vector<CCL_NS::float3> P;
-  std::vector<CCL_NS::float3> N;       /* Vertex normals, empty for flat meshes. */
+  std::vector<CCL_NS::float3> N;       /* Shading normals, the faces' own where flat. */
   std::vector<CCL_NS::float3> tangent; /* MikkTSpace tangents and signs, when Cycles has them. */
   std::vector<float> sign;
-  CCL_NS::Transform tfm = CCL_NS::transform_identity();
-  bool transformApplied = false;
   /* Selected to Active, null otherwise. */
   std::shared_ptr<const BakeSources> sources;
   /* Device object and triangle counts when copied: a copy reused after the device scene changed
@@ -115,6 +141,14 @@ struct BakeMesh {
   bool valid() const
   {
     return numTriangles > 0;
+  }
+  const Part &PartOf(const size_t triangle) const
+  {
+    size_t p = parts.size() - 1;
+    while (p > 0 && parts[p].firstTriangle > triangle) {
+      --p;
+    }
+    return parts[p];
   }
 };
 
@@ -134,9 +168,9 @@ BakeMesh SnapshotBakeMesh(CCL_NS::Scene *scene,
  * device scene, which the session thread (the output driver's) updates. */
 bool BakeMeshCurrent(const BakeMesh &mesh, const CCL_NS::Scene *scene);
 
-/* Writes Cycles' bake primitive and differential passes of a tile (all empty for an invalid
- * snapshot), and with Selected to Active the bake object pass: the source surface each pixel's
- * ray hits. */
+/* Writes Cycles' bake primitive, differential and object passes of a tile (all empty for an
+ * invalid snapshot): the target's surface, or with Selected to Active the source surface each
+ * pixel's ray hits. */
 bool FillBakeTile(const BakeMesh &mesh, const CCL_NS::OutputDriver::Tile &tile);
 
 /* Pixels of the tile inside the UV islands (1), from its bake primitive pass. Empty when the
@@ -161,7 +195,8 @@ void ConvertBakeNormals(const BakeMesh &mesh,
                         int channels,
                         BakeNormalSpace space);
 
-/* Makes the mesh object of the prim and instance the bake target (none for an empty name). */
+/* Makes the mesh object of the prim and instance the bake target (none for an empty name), or the
+ * objects of a Maya shape. */
 void SetBakeTarget(CCL_NS::Scene *scene, const BakeSettings &bake);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

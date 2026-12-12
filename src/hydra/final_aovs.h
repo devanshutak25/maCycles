@@ -14,6 +14,7 @@
 
 #include <pxr/imaging/hd/renderPass.h>
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 
@@ -45,7 +46,10 @@ void FinishFinalAovs(const HdCyclesSession *session,
                      std::unordered_map<PXR_NS::TfToken, std::string, PXR_NS::TfToken::HashFunctor>
                          &passNames);
 
-/* The output driver's final tile write: copy the final AOVs of the session's last sync. */
-void StoreFinalAovs(const HdCyclesSession *session, const CCL_NS::OutputDriver::Tile &tile);
+/* The output driver's final tile write: copy the final AOVs of the session's last sync, after
+ * `convert` (the AOV's name, its pixels and channels) but for those holding IDs. */
+void StoreFinalAovs(const HdCyclesSession *session,
+                    const CCL_NS::OutputDriver::Tile &tile,
+                    const std::function<void(const std::string &, float *, size_t)> &convert);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

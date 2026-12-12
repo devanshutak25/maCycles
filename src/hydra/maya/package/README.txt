@@ -74,6 +74,11 @@ Cycles menu (main menu bar):
 - Render Viewport with Cycles, Restart Viewport Render.
 - Light Mixer... : a slider per light group (see "Lookdev").
 - Render Current Frame, Render Sequence (final frames, see section 4).
+- Bake Textures...: bakes the selected mesh in its UV space to a texture file per pass (combined,
+  albedo, normal, ambient occlusion, emission, roughness). Select the mesh and choose Use Selection;
+  with more meshes selected the last one is baked and the others are the sources of Selected to
+  Active (high to low poly, with an optional cage). The mesh must be visible. It stays in the
+  scene during Selected to Active bakes and shadows its sources in Combined and AO.
 - Translate Maya Materials (on by default), Update Materials.
 
 Lookdev (Cycles > Render Settings):
@@ -135,7 +140,8 @@ world and depth of field), with the final samples.
 - Batch / command line, without opening Maya (use Maya's Render.exe, in Maya's bin folder; the
   -usdVersion 0.25.5 flag is required):
 
-    Render -usdVersion 0.25.5 -r cycles -s 1 -e 10 -rd D:enders scene.mb
+    Render -usdVersion 0.25.5 -r cycles -s 1 -e 10 -rd D:
+enders scene.mb
 
   Options: -s / -e start and end frame, -rd image folder, -cam camera, -samples N, -denoise 0|1,
   -device OPTIX|CUDA|CPU. Batch renders start Maya once before the first frame. Images follow
@@ -145,7 +151,7 @@ world and depth of field), with the final samples.
 Render passes: the AOVs frame of the Cycles tab writes light, data, Outline and Cryptomatte passes to
 OpenEXR with Render Sequence and batch renders. Motion blur: the Motion Blur frame of the same tab.
 
-Not yet: render layers other than the master layer (untested), baking, and OptiX temporal denoising
+Not yet: render layers other than the master layer (untested) and OptiX temporal denoising
 of sequences. During a render in Maya, Cycles
 viewports pause and then start again, and Maya waits for the render (like Maya Software): Esc
 stops it; the Render View's stop button is for IPR only.

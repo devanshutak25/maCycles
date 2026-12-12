@@ -142,8 +142,8 @@ void LogRestart(Scene *scene,
               << "; modified:" << (parts.empty() ? std::string(" none") : parts);
 }
 
-/* The rprims of Selected to Active bake sources: prim paths and their descendants (a group), or
- * USD collections "/prim.collection:name", separated by spaces. */
+/* The rprims of Selected to Active bake sources: prim paths (or Maya DAG paths) and their
+ * descendants (a group), or USD collections "/prim.collection:name", separated by spaces. */
 std::vector<std::string> ResolveBakeSources(HdRenderIndex *renderIndex, const std::string &sources)
 {
   static const char *const collectionSeparator = ".collection:";
@@ -158,7 +158,7 @@ std::vector<std::string> ResolveBakeSources(HdRenderIndex *renderIndex, const st
         continue;
       }
       for (const SdfPath &id : rprims) {
-        if (id.HasPrefix(path)) {
+        if (id.HasPrefix(path) || IsMayaPrimOf(id.GetString(), entry)) {
           prims.push_back(id.GetString());
         }
       }
