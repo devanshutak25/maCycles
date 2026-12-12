@@ -94,6 +94,7 @@ Materials:
 - Script node (OSL): create Cycles > Script, choose an .osl or .oso file in Shader File and press Load
   Shader: the shader's inputs appear under Extra Attributes. Press it again after editing the file.
   Turn on Cycles > Render Settings > Device > Open Shading Language, or the node renders black.
+  The first OptiX render with it can take several minutes to start while the GPU code is prepared.
 
 Volumes: Cycles > Import OpenVDB Volume... loads a .vdb file or a numbered sequence as a USD stage with a
 Principled Volume shader (select an aiVolume first to take its file). To change the look, select
