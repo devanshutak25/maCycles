@@ -1272,6 +1272,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   float _dofFocusDistance = 0.0f;
   mutable std::mutex _cameraOverridesMutex;
   std::map<std::string, PXR_NS::VtValue> _cameraOverrides;
+  // Shader of SetWorldGraph(), made when first used; Override Lighting hides it
+  CCL_NS::Shader *_customWorldShader = nullptr;
   bool _customWorld = false;
   bool _worldDirty = false;
   std::pair<float, float> GetShutter() const
