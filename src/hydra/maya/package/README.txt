@@ -113,9 +113,10 @@ Materials:
 
 Cameras: depth of field of the viewport camera (Maya's or Arnold's camera settings) and
 orthographic cameras work. Arnold's aiSkyDomeLight works as a dome light.
-Lights: Maya point, spot (cone angle), directional, area and Arnold area lights. Maya lights only
-send intensity, color, size and the spot cone to Cycles (not shadow color, decay, penumbra or
-emit diffuse/specular).
+Lights: Maya point, spot (cone angle), directional, area and Arnold area lights. Spot
+penumbra and dropoff, shadow color and emit diffuse/specular are used. Light falls off with the
+square of the distance as in Arnold, whatever the Decay Rate says, unless "Use Maya Decay Rate" is on
+in the Cycles section of the light's Attribute Editor.
 
 
 4. Final-frame and batch rendering
@@ -160,7 +161,6 @@ stops it; the Render View's stop button is for IPR only.
 - Not translated yet: aiColorCorrect, aiUserDataColor, aiTriplanar, aiRampRgb, aiNoise, Maya's
   procedural noises, projection, bump3d; ramp noise and Four Corner ramps.
 - No OSL (the Cycles Script node does not work) and no OpenVDB volumes.
-- Spot light penumbra and dropoff, light shadow color and decay are not used.
 - Cycles shader nodes show a simple diffuse color in Maya's own viewport (Viewport 2.0) and render
   that way in other renderers.
 - USD cameras inside a USD stage have no depth of field in the viewport.
