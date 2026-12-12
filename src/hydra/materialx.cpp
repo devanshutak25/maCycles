@@ -1566,6 +1566,7 @@ class Translator {
     /* Native Cycles nodes (cycles_<node> node definitions, like the Maya plug-in's) in networks
      * with MaterialX nodes. */
     if (TfStringStartsWith(category, "cycles_")) {
+      _unchecked.insert(node.get()); /* CyclesNode() warns about unknown inputs. */
       return CyclesNode(node, category.substr(strlen("cycles_")), output, scope);
     }
 

@@ -55,13 +55,29 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
 
 namespace {
 
+/* The light container of a gprim, null when it is no light: gprims of scene delegates (legacy
+ * UsdImaging, usdrecord) all have one, where isLight has no value unless they are lights. */
+HdContainerDataSourceHandle LightContainer(const HdContainerDataSourceHandle &primDs)
+{
+  const HdContainerDataSourceHandle light = HdLightSchema::GetFromParent(primDs).GetContainer();
+  if (light) {
+    const TfTokenVector names = light->GetNames();
+    if (std::find(names.begin(), names.end(), HdTokens->isLight) != names.end() &&
+        !GetTypedValue<bool>(light, HdTokens->isLight, false))
+    {
+      return nullptr;
+    }
+  }
+  return light;
+}
+
 /* The light of a geometry light, null for other prims. */
 HdContainerDataSourceHandle GetGeometryLight(const HdSceneIndexPrim &prim)
 {
   if (!prim.dataSource || !HdPrimTypeIsGprim(prim.primType)) {
     return nullptr;
   }
-  return HdLightSchema::GetFromParent(prim.dataSource).GetContainer();
+  return LightContainer(prim.dataSource);
 }
 
 /* The light container of Karma's Physical Sky as a dome light (HdCyclesLight::ReadSky), null for
@@ -390,7 +406,7 @@ bool HdCyclesGeometryLight::Sync(HdCyclesSession *session,
                                  const std::vector<Object *> &instances)
 {
   /* The child light also has the light link categories (HdCyclesGeometryLightSceneIndex). */
-  HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
+  HdContainerDataSourceHandle lightDs = LightContainer(primDs);
   if (lightDs) {
     if (HdContainerDataSourceHandle childDs =
             HdLightSchema::GetFromParent(

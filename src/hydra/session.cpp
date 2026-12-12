@@ -1157,15 +1157,13 @@ void HdCyclesSession::UpdateScene()
                            (have_lights || _emissiveObjects || overrideLighting) ?
                                           zero_float3() :
                                           make_float3(0.5f);
-      /* A new graph: compiling a black world removes its Background node (constant folding), so
-       * the white dome of Override Lighting after a scene with lights stayed black. */
+      /* A new graph: compiling a black one removes its background node, so later colors were
+       * lost (a black world after Override Lighting or removing the last light). */
       unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
       BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
       bgNode->set_color(color);
       graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
       scene->default_background->set_graph(std::move(graph));
-      /* Recompile: the shader kept its color from before (white world light after removing a
-       * dome light while other lights stay). */
       scene->default_background->tag_update(scene);
     }
     else {
