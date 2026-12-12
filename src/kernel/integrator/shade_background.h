@@ -169,6 +169,7 @@ ccl_device_inline ShaderEvalResult integrate_background(
 ccl_device_inline ShaderEvalResult integrate_sun_lights(
     KernelGlobals kg, IntegratorState state, ccl_global float *ccl_restrict render_buffer)
 {
+  const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
   const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
   const float ray_time = INTEGRATOR_STATE(state, ray, time);
   const int lamp_offset = integrator_shade_background_cache_miss_get_resume_offset(state);
@@ -202,7 +203,7 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
     }
 #endif
 #ifdef __SHADOW_LINKING__
-    if (kernel_data_fetch(objects, klight->object_id).shadow_set_membership != LIGHT_LINK_MASK_ALL)
+    if (kernel_object(klight->object_id).shadow_set_membership != LIGHT_LINK_MASK_ALL)
     {
       continue;
     }
@@ -220,8 +221,9 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
 
     /* Evaluate light shader. */
     Spectrum shader_eval;
-    const ShaderEvalResult eval_result = light_sample_shader_eval_forward(
-        kg, state, lamp, zero_float3(), ray_D, FLT_MAX, ray_time, shader_eval);
+    const ShaderEvalResult eval_result =
+        light_sample_shader_eval_forward<KERNEL_FEATURE_NODE_MASK_SURFACE_BACKGROUND>(
+            kg, state, lamp, ray_P, ray_D, FLT_MAX, ray_time, shader_eval);
 
     if (eval_result == SHADER_EVAL_CACHE_MISS) {
       integrator_shade_background_cache_miss_set_resume_offset(state, lamp);
@@ -259,6 +261,21 @@ ccl_device void integrator_shade_background(KernelGlobals kg,
 {
   PROFILING_INIT(kg, PROFILING_SHADE_LIGHT_SETUP);
 
+  /* Deep output (film/deep_passes.h): the background and distant lights the camera sees directly
+   * or through transparency are a deep sample at infinite depth, with the coverage the beauty's
+   * alpha gives them (none with a transparent background). The slot is only taken before the
+   * shading, which may run again (texture cache miss). */
+  const uint32_t deep_flag = INTEGRATOR_STATE(state, path, flag);
+  const bool deep = (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) &&
+                    INTEGRATOR_STATE(state, path, bounce) == 0 &&
+                    !(deep_flag & (PATH_RAY_LPE_HOLDOUT | PATH_RAY_SHADOW_CATCHER_BACKGROUND));
+  if (deep) {
+    INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_deep_slot(
+        kg,
+        film_pass_pixel_render_buffer(kg, state, render_buffer),
+        __uint_as_float(DEEP_KEY_BACKGROUND));
+  }
+
   /* TODO: unify these in a single loop to only have a single shader evaluation call. */
   ShaderEvalResult result = integrate_sun_lights(kg, state, render_buffer);
   if (result == SHADER_EVAL_CACHE_MISS) {
@@ -269,6 +286,18 @@ ccl_device void integrator_shade_background(KernelGlobals kg,
   if (result == SHADER_EVAL_CACHE_MISS) {
     integrator_path_cache_miss(state, DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
     return;
+  }
+
+  if (deep) {
+    const float throughput = average(INTEGRATOR_STATE(state, path, throughput));
+    film_deep_add(kg,
+                  film_pass_pixel_render_buffer(kg, state, render_buffer),
+                  INTEGRATOR_STATE(state, path, deep_slot),
+                  kernel_data.background.transparent ? 0.0f : throughput,
+                  throughput,
+                  1.0f,
+                  0.0f,
+                  0.0f);
   }
 
 #ifdef __SHADOW_CATCHER__

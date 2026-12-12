@@ -5,11 +5,13 @@
 
 #include "hydra/output_driver.h"
 #include "hydra/bake.h"
+#include "hydra/deep_output.h"
 #include "hydra/final_aovs.h"
 #include "hydra/render_buffer.h"
 #include "hydra/session.h"
 #include "integrator/path_trace_tile.h"
 
+#include "scene/film.h"
 #include "scene/pass.h"
 #include "scene/scene.h"
 #include "session/session.h"
@@ -51,6 +53,54 @@ void convert_depth(float *depth, const size_t num_pixels, const GfMatrix4d &proj
 #endif
 }
 
+/* The light mix: combined + sum (w_i - 1) * group_i into `out`, in the color channels (alpha
+ * stays combined's: light groups hold light only). Unweighted groups add nothing. */
+void MixLightGroups(const HdCyclesSession::LightMixCache &cache,
+                    const std::vector<std::pair<std::string, std::string>> &passes,
+                    const std::map<std::string, float> &weights,
+                    float *out)
+{
+  std::copy(cache.combined.begin(), cache.combined.end(), out);
+  const size_t numPixels = size_t(cache.size.x) * cache.size.y;
+  const size_t colors = std::min<size_t>(cache.channels, 3);
+  for (size_t g = 0; g < passes.size() && g < cache.groups.size(); ++g) {
+    const auto weight = weights.find(passes[g].first);
+    const float factor = weight != weights.end() ? weight->second - 1.0f : 0.0f;
+    const std::vector<float> &group = cache.groups[g];
+    if (factor == 0.0f || group.size() != cache.combined.size()) {
+      continue;
+    }
+    for (size_t i = 0; i < numPixels; ++i) {
+      for (size_t c = 0; c < colors; ++c) {
+        out[i * cache.channels + c] += factor * group[i * cache.channels + c];
+      }
+    }
+  }
+}
+
+/* Weights of groups the mix does not have: warned once per weights. */
+void WarnLightMixWeights(const std::vector<std::pair<std::string, std::string>> &passes,
+                         const std::set<std::string> &groups,
+                         const std::map<std::string, float> &weights)
+{
+  for (const auto &[name, weight] : weights) {
+    if (std::any_of(passes.begin(), passes.end(), [&](const auto &pass) {
+          return pass.first == name;
+        }))
+    {
+      continue;
+    }
+    if (groups.count(name)) {
+      TF_WARN("Light mix weight for %s: the light mix uses the first %d light groups only",
+              name.c_str(),
+              int(passes.size()));
+    }
+    else {
+      TF_WARN("Light mix weight for %s: the scene has no light group of that name", name.c_str());
+    }
+  }
+}
+
 // Karma's sample count render var
 const TfToken kPixelSamples("ray:pixelsamples");
 // Karma's motion vectors, from the Cycles motion pass
@@ -67,21 +117,26 @@ const TfToken kKarmaElement("ray:element");
  * is from there, Karma's ray:hitdist from the camera: add the distance to the near plane along
  * the pixel's ray. near / cos for perspective cameras (the ray through the pixel centre, from
  * the projection), near for orthographic and panoramic ones. Pixels without
- * a hit (0) stay 0. shortcut: the lens offset of depth of field and a crop (data window) inside
- * the display window are ignored; take them from the Cycles camera if a render needs them. */
+ * a hit (0) stay 0. The NDC are of the camera's raster, in which a crop or Render Region lies at
+ * the window's offset. shortcut: the lens offset of depth of field is ignored; take it from the
+ * Cycles camera if a render needs it. */
 void add_near_clip(float *data,
                    const OutputDriver::Tile &tile,
                    const size_t channels,
                    const HdCyclesSession::RenderCamera &camera,
+                   const HdCyclesSession::RenderWindow &window,
                    const GfMatrix4d &projection)
 {
   const GfMatrix4d inverse = projection.GetInverse();
+  const bool hasWindow = window.size.x > 0 && window.size.y > 0;
+  const int2 origin = hasWindow ? window.offset + tile.offset : tile.offset;
+  const int2 full = hasWindow ? window.size : tile.full_size;
   for (int y = 0; y < tile.size.y; ++y) {
     for (int x = 0; x < tile.size.x; ++x) {
       float offset = camera.nearclip;
       if (camera.perspective) {
-        const double ndcX = (tile.offset.x + x + 0.5) / tile.full_size.x * 2.0 - 1.0;
-        const double ndcY = (tile.offset.y + y + 0.5) / tile.full_size.y * 2.0 - 1.0;
+        const double ndcX = (origin.x + x + 0.5) / full.x * 2.0 - 1.0;
+        const double ndcY = (origin.y + y + 0.5) / full.y * 2.0 - 1.0;
         /* Point on the near plane in view space, which looks down -Z. */
         const GfVec3d p = inverse.Transform(GfVec3d(ndcX, ndcY, -1.0));
         const double length = p.GetLength();
@@ -98,10 +153,35 @@ void add_near_clip(float *data,
   }
 }
 
-/* Cycles' motion pass (motion blur off) holds xy = raster(t - 1) - raster(t) and
- * zw = raster(t) - raster(t + 1) in pixels, y up. Karma's motion vector is the raster
- * displacement from shutter open to close (frames), z 0: with g(s) = raster(t + s) - raster(t)
- * from the linear motion between the frames, g(close) - g(open). In place, 4 to `channels`. */
+/* Cycles' motion pass holds xy = raster(t - 1) - raster(t) and zw = raster(t) - raster(t + 1)
+ * in pixels, y up (with motion blur: the motion over the shutter scaled to one frame, in both).
+ * Karma's motion vector is the raster displacement from shutter open to close (frames), z 0:
+ * with g(s) = raster(t + s) - raster(t) from the linear motion between the frames,
+ * g(close) - g(open). In place, 4 to `channels`. */
+/* Karma's per sample AOVs: the Cycles pass (a sum over the samples) divided by the pixel's
+ * samples, which the sample count pass holds as a fraction of the tile's. In place. */
+void convert_per_sample(const OutputDriver::Tile &tile,
+                        const string &sampleCountPass,
+                        float *data,
+                        const size_t num_pixels,
+                        const size_t channels)
+{
+  const PathTraceTile *pathTraceTile = dynamic_cast<const PathTraceTile *>(&tile);
+  std::vector<float> samples(num_pixels);
+  if (!pathTraceTile || sampleCountPass.empty() ||
+      !tile.get_pass_pixels(sampleCountPass, 1, samples.data()))
+  {
+    return;
+  }
+  const float tileSamples = float(pathTraceTile->get_num_samples());
+  for (size_t i = 0; i < num_pixels; i++) {
+    const float count = std::round(samples[i] * tileSamples);
+    for (size_t c = 0; c < channels; c++) {
+      data[i * channels + c] = count > 0.0f ? data[i * channels + c] / count : 0.0f;
+    }
+  }
+}
+
 void convert_motion_vector(float *data,
                            const size_t num_pixels,
                            const size_t channels,
@@ -121,6 +201,39 @@ void convert_motion_vector(float *data,
   }
 }
 
+/* Karma's `shadow;X`: the part of the light the shadows take, 1 - X / unoccluded;X per color
+ * channel (measured with husk: 0 lit, 1 in full shadow, unclamped), 0 where nothing is lit. In
+ * place on X, alpha kept. */
+void convert_lpe_shadow(float *data,
+                        const float *unoccluded,
+                        const size_t num_pixels,
+                        const size_t channels)
+{
+  for (size_t i = 0; i < num_pixels * channels; ++i) {
+    if (i % channels < 3) {
+      data[i] = unoccluded[i] != 0.0f ? 1.0f - data[i] / unoccluded[i] : 0.0f;
+    }
+  }
+}
+
+/* Karma's `holdout;X` in 4 channels: alpha = the coverage of holdouts (the average of the coverage
+ * pass), not the beauty's (lpeprobe_impl.md P2). In place. */
+void convert_lpe_holdout_alpha(float *data, const float *coverage, const size_t num_pixels)
+{
+  for (size_t i = 0; i < num_pixels; ++i) {
+    data[i * 4 + 3] = (coverage[i * 3] + coverage[i * 3 + 1] + coverage[i * 3 + 2]) / 3.0f;
+  }
+}
+
+/* Karma's `!X`: 1 - X per color channel, unclamped, and the alpha inverted too (measured with
+ * husk, notes/session59/lpeprobe_impl.md P1). In place. */
+void convert_lpe_negate(float *data, const size_t num_pixels, const size_t channels)
+{
+  for (size_t i = 0; i < num_pixels * channels; ++i) {
+    data[i] = 1.0f - data[i];
+  }
+}
+
 }  // namespace
 
 HdCyclesOutputDriver::HdCyclesOutputDriver(HdCyclesSession *renderParam)
@@ -135,8 +248,39 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
   update_render_buffers(tile, true);
   StoreFinalAovs(_renderParam, tile);
 
+  // A finished final render writes its deep product, a canceled one does not
+  const HdCyclesSession::DeepOutput deep = _renderParam->GetDeepOutput();
+  const int deepSlots = _renderParam->GetDeepSlots();
+  if (deepSlots > 0 && !deep.path.empty() &&
+      !_renderParam->session->progress.get_cancel() &&
+      !_renderParam->session->progress.get_error())
+  {
+    /* The tile's place in the camera's raster, as for add_near_clip. */
+    const HdCyclesSession::RenderWindow window = _renderParam->GetRenderWindow();
+    const bool hasWindow = window.size.x > 0 && window.size.y > 0;
+    WriteDeepOutput(tile,
+                    deepSlots,
+                    _renderParam->GetDeepSampleCountPass(),
+                    _renderParam->GetDeepBeautyPass(),
+                    _renderParam->session->scene->film->get_exposure(),
+                    hasWindow ? window.offset + tile.offset : tile.offset,
+                    hasWindow ? window.size : tile.full_size,
+                    deep.colorOpacity,
+                    deep.sourceColorSpace,
+                    deep.outputColorSpace,
+                    deep.path);
+  }
+
   // Update convergence state of all render buffers, unless the render pass reset meanwhile
   _renderParam->MarkConverged(resets);
+
+  // A finished render no longer needs its checkpoint; a canceled one writes its tile too
+  if (!_renderParam->session->progress.get_cancel() &&
+      !_renderParam->session->progress.get_error() &&
+      _renderParam->GetConvergedResets() == resets)
+  {
+    _renderParam->RemoveCheckpoint();
+  }
 }
 
 void HdCyclesOutputDriver::convert_units(const HdRenderPassAovBinding &aovBinding,
@@ -168,16 +312,8 @@ void HdCyclesOutputDriver::convert_units(const HdRenderPassAovBinding &aovBindin
                   tile,
                   channels,
                   _renderParam->GetRenderCamera(),
+                  _renderParam->GetRenderWindow(),
                   _renderParam->GetProjectionMatrix());
-  }
-  else if (HdCyclesSession::IsHoldoutShadow(aovBinding)) {
-    /* Karma's holdout shadow is the occluded fraction of the light, Cycles' shadow catcher pass
-     * the unoccluded one (1 off catchers, above 1 with light from CG objects). */
-    for (size_t i = 0; i < num_pixels; ++i) {
-      for (size_t c = 0; c < std::min<size_t>(channels, 3); ++c) {
-        data[i * channels + c] = std::max(0.0f, 1.0f - data[i * channels + c]);
-      }
-    }
   }
   else if (HdCyclesSession::GetAovSourceName(aovBinding) == kPixelSamples) {
     /* Cycles' sample count pass is the fraction of the samples rendered, Karma's the count:
@@ -233,6 +369,12 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
   const auto bindingsLock = _renderParam->LockAovBindings();
   std::vector<float> pixels;
 
+  // The render report's time to first pixel
+  double totalTime;
+  double renderTime;
+  _renderParam->session->progress.get_time(totalTime, renderTime);
+  _renderParam->MarkFirstPixel(_renderParam->GetConvergedResets(), totalTime);
+
   // The Cycles display driver updates the display AOV texture while rendering. Until its texture
   // holds an image (no GL context yet, render done before the first upload) the buffer gets the
   // updates. The final image also goes to the buffer, which Houdini reads for slap comps and
@@ -241,10 +383,21 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
   const auto *const displayBuffer = static_cast<HdCyclesRenderBuffer *>(
       displayAovBinding.renderBuffer);
   const bool skipDisplayAov = !final && displayBuffer && displayBuffer->HasResource();
-  /* With a dome light the shown color AOV comes here instead of the display driver
+  /* A viewport Render Region goes to its place in the buffers. */
+  const HdCyclesSession::RenderWindow window = _renderParam->GetRenderWindow();
+  const int2 offset = window.inBuffers ? window.offset + tile.offset : tile.offset;
+  const PathTraceTile *const pathTraceTile = dynamic_cast<const PathTraceTile *>(&tile);
+  _renderParam->SetWrittenSamples(tile.full_size,
+                                  pathTraceTile ?
+                                      pathTraceTile->get_num_samples() :
+                                      _renderParam->session->progress.get_current_sample());
+  /* With a dome light or a depth AOV the shown color AOV comes here instead of the display driver
    * (HdCyclesRenderPass::_Execute): it is written on every update, and depth too, which Houdini
    * may draw a buffer render with (its dome, handles and grid). The others as below. */
   const HdRenderPassAovBindingVector &aovBindings = _renderParam->GetAovBindings();
+  /* The light mix replaces the shown beauty (the first color AOV, display driver off). */
+  const bool lightMix = _renderParam->lightMixActive && !displayBuffer && !aovBindings.empty() &&
+                        aovBindings.front().aovName == HdAovTokens->color;
   const bool domeColor = !displayBuffer && !aovBindings.empty() &&
                          aovBindings.front().aovName == HdAovTokens->color &&
                          aovBindings.front().renderBuffer;
@@ -268,6 +421,15 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
       _aovsUpdateTime = time;
     }
   }
+  /* Batch renders (husk: MPlay, snapshots) read back every AOV on each update: 100 LPE AOVs at
+   * 640x480 take 0.1 s. The AOVs but the first (the beauty) update at most every 10 times as
+   * long as their last update took, so they cost at most about 10 % of the render time. The
+   * first update and the final image write all of them. */
+  const bool batch = !_renderParam->IsViewport();
+  if (!final && batch && time_dt() - _aovsUpdateTime < 10.0 * _aovsUpdateCost) {
+    skipOtherAovs = true;
+  }
+  const double updateStart = time_dt();
 
   /* Texture baking: the margin around the UV islands, in every AOV but the IDs.
    * shortcut: margin x pixels work per update, so only final images and husk's progressive
@@ -361,17 +523,46 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
     }
   };
 
+  /* The AOVs to read, each with its buffer locked and, if written directly, mapped. */
+  struct AovRead {
+    const HdRenderPassAovBinding *aovBinding;
+    HdCyclesRenderBuffer *renderBuffer;
+    std::unique_lock<std::recursive_mutex> lock;
+    string passName;
+    size_t channels;
+    size_t readChannels;
+    TfToken source;
+    bool motionVector;
+    bool isId;
+    bool holdsIds;
+    bool direct;
+    float *data;
+    /* Houdini maps it on every redraw: the shown AOV, depth and the picking IDs. */
+    bool drawn;
+  };
+  std::vector<AovRead> reads;
+  reads.reserve(aovBindings.size());
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
-      const bool drawnWith = domeColor && (&aovBinding == &aovBindings.front() ||
-                                           aovBinding.aovName == HdAovTokens->depth);
+      const bool drawnWith = (domeColor || batch) && (&aovBinding == &aovBindings.front() ||
+                                                      aovBinding.aovName == HdAovTokens->depth);
       if (aovBinding == displayAovBinding ? skipDisplayAov : (skipOtherAovs && !drawnWith)) {
         continue;
       }
-
+      /* A render var whose light path expression the engine cannot write has no pass: it stays
+       * black (HdCyclesSession::SyncAovBindings warned). */
+      const string passName = _renderParam->GetPassName(aovBinding.aovName);
+      if (passName.empty()) {
+        continue;
+      }
+      /* The device to host copy (OptiX: the whole render buffer) before the first buffer lock:
+       * Houdini's Map() of the drawn AOVs waits for these locks. */
+      if (pathTraceTile) {
+        pathTraceTile->copy_from_device();
+      }
       /* Hydra must not resize the buffer between the size check and the write. LockData() is a
        * recursive mutex: Map() locks it again on this thread. */
-      const auto lock = renderBuffer->LockData();
+      auto lock = renderBuffer->LockData();
       const HdFormat format = renderBuffer->GetFormat();
       if (format == HdFormatInvalid) {
         continue;  // Skip invalid AOV bindings
@@ -379,8 +570,8 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
 
       /* A tile of the render from before a viewport resize: the reset that follows the resize
        * renders the new size. Writing it would overrun the buffer. */
-      if (tile.offset.x + tile.size.x > int(renderBuffer->GetWidth()) ||
-          tile.offset.y + tile.size.y > int(renderBuffer->GetHeight()))
+      if (offset.x + tile.size.x > int(renderBuffer->GetWidth()) ||
+          offset.y + tile.size.y > int(renderBuffer->GetHeight()))
       {
         continue;
       }
@@ -401,19 +592,88 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
                             source == HdAovTokens->instanceId ||
                             source == HdAovTokens->elementId;
       // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
-      const bool direct = !motionVector && tile.offset.x == 0 && tile.offset.y == 0 &&
+      const bool direct = !motionVector && offset.x == 0 && offset.y == 0 &&
                           tile.size.x == renderBuffer->GetWidth() &&
                           tile.size.y == renderBuffer->GetHeight() &&
                           (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4);
-      float *data;
-      if (direct) {
-        data = static_cast<float *>(renderBuffer->Map());
+      reads.push_back({&aovBinding,
+                       renderBuffer,
+                       std::move(lock),
+                       passName,
+                       channels,
+                       readChannels,
+                       source,
+                       motionVector,
+                       isId,
+                       holdsIds,
+                       direct,
+                       direct ? static_cast<float *>(renderBuffer->Map()) : nullptr,
+                       &aovBinding == &aovBindings.front() || aovBinding == displayAovBinding ||
+                           aovBinding.aovName == HdAovTokens->depth ||
+                           aovBinding.aovName == HdAovTokens->primId ||
+                           aovBinding.aovName == HdAovTokens->instanceId ||
+                           aovBinding.aovName == HdAovTokens->elementId});
+    }
+  }
+  /* The drawn AOVs are read, written and unlocked first, in a sweep of their own: with every AOV
+   * bound, the sweep over all of them held their locks for 100-450 ms (2K, 76 AOVs), and
+   * Houdini's Map() of them on each redraw waited for it. */
+  const size_t numDrawn = std::stable_partition(reads.begin(),
+                                                reads.end(),
+                                                [](const AovRead &read) { return read.drawn; }) -
+                          reads.begin();
+
+  /* The AOVs written into their buffers directly are read in one sweep over the render buffers,
+   * not one per AOV (100 LPE AOVs at 640x480: ~60 -> ~15 ms per update). */
+  std::vector<bool> readDirect(reads.size(), false);
+  const auto readSweep = [&](const size_t begin, const size_t end) {
+    if (!pathTraceTile) {
+      return;
+    }
+    CCL_NS::vector<PathTraceTile::PassPixels> passes;
+    std::vector<size_t> passReads;
+    for (size_t i = begin; i < end; ++i) {
+      if (reads[i].direct) {
+        passes.push_back({reads[i].passName, int(reads[i].readChannels), reads[i].data});
+        passReads.push_back(i);
       }
-      else {
+    }
+    if (!passes.empty()) {
+      pathTraceTile->get_passes_pixels(passes);
+      for (size_t p = 0; p < passes.size(); ++p) {
+        readDirect[passReads[p]] = passes[p].read;
+      }
+    }
+  };
+
+  for (size_t readIndex = 0; readIndex < reads.size(); ++readIndex) {
+    if (readIndex == 0) {
+      readSweep(0, numDrawn);
+    }
+    if (readIndex == numDrawn) {
+      readSweep(numDrawn, reads.size());
+    }
+    AovRead &read = reads[readIndex];
+    {
+      /* Each buffer is unlocked once it is written, not after the last AOV's conversion. */
+      const std::unique_lock<std::recursive_mutex> lock = std::move(read.lock);
+      const HdRenderPassAovBinding &aovBinding = *read.aovBinding;
+      HdCyclesRenderBuffer *const renderBuffer = read.renderBuffer;
+      const string &passName = read.passName;
+      const size_t channels = read.channels;
+      const size_t readChannels = read.readChannels;
+      const TfToken &source = read.source;
+      const bool motionVector = read.motionVector;
+      const bool isId = read.isId;
+      const bool holdsIds = read.holdsIds;
+      const bool direct = read.direct;
+      float *data = read.data;
+      if (!direct) {
         pixels.resize(readChannels * tile.size.x * tile.size.y);
         data = pixels.data();
       }
-      if (!tile.get_pass_pixels(_renderParam->GetPassName(aovBinding.aovName), readChannels, data))
+      if (!(pathTraceTile && direct ? readDirect[readIndex] :
+                                       tile.get_pass_pixels(passName, readChannels, data)))
       {
         if (direct) {
           renderBuffer->Unmap();
@@ -423,6 +683,30 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
           TF_RUNTIME_ERROR("Could not find pass for AOV '%s'", aovBinding.aovName.GetText());
         }
         continue;
+      }
+      if (HdCyclesSession::IsPerSampleAov(source)) {
+        convert_per_sample(tile,
+                           _renderParam->GetPerSampleCountPass(),
+                           data,
+                           size_t(tile.size.x) * tile.size.y,
+                           readChannels);
+      }
+      const string unoccludedPass = _renderParam->GetLpeShadowUnoccludedPass(aovBinding.aovName);
+      if (!unoccludedPass.empty()) {
+        std::vector<float> unoccluded(readChannels * tile.size.x * tile.size.y);
+        if (tile.get_pass_pixels(unoccludedPass, readChannels, unoccluded.data())) {
+          convert_lpe_shadow(data, unoccluded.data(), tile.size.x * tile.size.y, channels);
+        }
+      }
+      const string coveragePass = _renderParam->GetLpeHoldoutCoveragePass(aovBinding.aovName);
+      if (!coveragePass.empty() && channels == 4) {
+        std::vector<float> coverage(3 * tile.size.x * tile.size.y);
+        if (tile.get_pass_pixels(coveragePass, 3, coverage.data())) {
+          convert_lpe_holdout_alpha(data, coverage.data(), tile.size.x * tile.size.y);
+        }
+      }
+      if (_renderParam->IsLpeNegated(aovBinding.aovName)) {
+        convert_lpe_negate(data, tile.size.x * tile.size.y, channels);
       }
       if (motionVector) {
         const HdCyclesSession::RenderCamera camera = _renderParam->GetRenderCamera();
@@ -437,10 +721,13 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
         bakeNormals(aovBinding, data, channels);
         bakeMargin(aovBinding, data, channels);
       }
+      if (lightMix && &aovBinding == &aovBindings.front()) {
+        update_light_mix(tile, offset, final, data, channels);
+      }
       if (!direct) {
         renderBuffer->Map();
         renderBuffer->WritePixels(data,
-                                  GfVec2i(tile.offset.x, tile.offset.y),
+                                  GfVec2i(offset.x, offset.y),
                                   GfVec2i(tile.size.x, tile.size.y),
                                   channels,
                                   isId);
@@ -448,6 +735,80 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
       renderBuffer->Unmap();
     }
   }
+  if (batch && !skipOtherAovs) {
+    _aovsUpdateTime = time_dt();
+    _aovsUpdateCost = _aovsUpdateTime - updateStart;
+  }
+}
+
+void HdCyclesOutputDriver::update_light_mix(const Tile &tile,
+                                            const int2 offset,
+                                            const bool final,
+                                            float *data,
+                                            const size_t channels)
+{
+  HdCyclesSession::LightMixCache &cache = _renderParam->lightMixCache;
+  const auto &passes = _renderParam->lightMixPasses;
+  const size_t size = channels * tile.size.x * tile.size.y;
+  const unsigned int resets = _renderParam->GetConvergedResets();
+  const bool sameRender = cache.resets == resets && cache.offset == offset &&
+                          cache.size == tile.size && cache.channels == channels &&
+                          cache.groups.size() == passes.size();
+  cache.resets = resets;
+  cache.offset = offset;
+  cache.size = tile.size;
+  cache.channels = channels;
+  cache.combined.assign(data, data + size);
+  /* Each group is one more readback (30-50 ms at 2K on the CPU path): with many groups, read
+   * them at most twice a second while the render runs, and use the last ones in between. */
+  const double time = time_dt();
+  if (final || !sameRender || passes.size() <= 4 || time - cache.groupsTime >= 0.5) {
+    cache.groupsTime = time;
+    cache.groups.resize(passes.size());
+    for (size_t g = 0; g < passes.size(); ++g) {
+      cache.groups[g].resize(size);
+      if (!tile.get_pass_pixels(passes[g].second, int(channels), cache.groups[g].data())) {
+        cache.groups[g].clear();
+      }
+    }
+  }
+  const auto [weights, version] = _renderParam->GetLightMixWeights();
+  MixLightGroups(cache, passes, weights, data);
+  if (_lightMixWarned != version) {
+    _lightMixWarned = version;
+    WarnLightMixWeights(passes, _renderParam->lightMixGroups, weights);
+  }
+  _renderParam->SetLightMixApplied(version);
+}
+
+void WriteLightMix(HdCyclesSession *session)
+{
+  const auto [weights, version] = session->GetLightMixWeights();
+  const HdCyclesSession::LightMixCache &cache = session->lightMixCache;
+  const HdRenderPassAovBindingVector aovBindings = session->GetAovBindings();
+  /* No pixels of this render yet: the output driver's next update shows the weights. */
+  auto *const renderBuffer = aovBindings.empty() ? nullptr :
+                                                   static_cast<HdCyclesRenderBuffer *>(
+                                                       aovBindings.front().renderBuffer);
+  if (renderBuffer && cache.resets == session->GetConvergedResets() && !cache.combined.empty()) {
+    const auto lock = renderBuffer->LockData();
+    if (renderBuffer->GetFormat() != HdFormatInvalid &&
+        HdGetComponentCount(renderBuffer->GetFormat()) == cache.channels &&
+        cache.offset.x + cache.size.x <= int(renderBuffer->GetWidth()) &&
+        cache.offset.y + cache.size.y <= int(renderBuffer->GetHeight()))
+    {
+      std::vector<float> pixels(cache.combined.size());
+      MixLightGroups(cache, session->lightMixPasses, weights, pixels.data());
+      renderBuffer->Map();
+      renderBuffer->WritePixels(pixels.data(),
+                                GfVec2i(cache.offset.x, cache.offset.y),
+                                GfVec2i(cache.size.x, cache.size.y),
+                                cache.channels,
+                                false);
+      renderBuffer->Unmap();
+    }
+  }
+  session->SetLightMixApplied(version);
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

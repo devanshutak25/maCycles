@@ -26,7 +26,9 @@ EdgeDice::EdgeDice(const SubdParams &params_,
   mesh->num_subd_added_verts = num_verts - mesh->get_num_subd_base_verts();
   mesh->resize_mesh(num_verts, num_triangles);
 
-  mesh->attributes.add(ATTR_STD_VERTEX_NORMAL);
+  /* Motion normals of an earlier dicing do not match the new vertices: drop them, they are
+   * computed again with the positions (smooth) or after dicing (linear). */
+  mesh->attributes.add(ATTR_STD_VERTEX_NORMAL)->remove_motion();
 
   interpolation.setup();
 
@@ -133,13 +135,21 @@ void EdgeDice::set_triangle(const SubPatch &sub,
   mesh_shader[triangle_index] = patch->shader;
   mesh_smooth[triangle_index] = patch->smooth;
 
+  const bool reversed = params.mesh->subd_corners_reversed;
   if (mesh_ptex_face_id) {
-    mesh_ptex_face_id[triangle_index] = patch->patch_index;
+    int ptex_face = patch->patch_index;
+    if (reversed && patch->from_ngon) {
+      /* Sub-face `corner` of the reversed face is sub-face (n - corner) % n of the authored one. */
+      const int n = params.mesh->get_subd_num_corners()[sub.face_index];
+      ptex_face += (n - sub.corner) % n - sub.corner;
+    }
+    mesh_ptex_face_id[triangle_index] = ptex_face;
   }
   if (mesh_ptex_uv) {
-    mesh_ptex_uv[triangle_index * 3 + 0] = uv0;
-    mesh_ptex_uv[triangle_index * 3 + 0] = uv1;
-    mesh_ptex_uv[triangle_index * 3 + 0] = uv2;
+    /* Reversed corners run the patch u along the authored v edge and v along the u edge. */
+    mesh_ptex_uv[triangle_index * 3 + 0] = reversed ? make_float2(uv0.y, uv0.x) : uv0;
+    mesh_ptex_uv[triangle_index * 3 + 1] = reversed ? make_float2(uv1.y, uv1.x) : uv1;
+    mesh_ptex_uv[triangle_index * 3 + 2] = reversed ? make_float2(uv2.y, uv2.x) : uv2;
   }
 
   /* TODO: batch together multiple triangles. */

@@ -35,7 +35,7 @@ if(HOUDINI_ROOT AND EXISTS ${HOUDINI_ROOT})
   math(EXPR HOUDINI_VERSION_MINOR_NEXT "${HOUDINI_VERSION_MINOR} + 1")
 
   # USD
-  set(USD_LIBRARIES geomUtil hd hdGp hdsi hdMtlx hgi hgiGL gf ar arch garch plug tf trace vt work sdf cameraUtil hf js pxOsd usd usdImaging usdGeom usdLux python)
+  set(USD_LIBRARIES geomUtil hd hdGp hdsi hdMtlx hgi hgiGL sdr gf ar arch garch plug tf trace vt work sdf cameraUtil hf js pxOsd usd usdImaging usdGeom usdLux python)
 
   foreach(lib ${USD_LIBRARIES})
     find_library(_pxr_library NAMES pxr_${lib} PATHS ${_library_dir} NO_DEFAULT_PATH)
@@ -229,6 +229,11 @@ if(HOUDINI_ROOT AND EXISTS ${HOUDINI_ROOT})
   unset(_materialx_render_library CACHE)
   unset(_materialx_genglsl_library CACHE)
   unset(_materialx_genmsl_library CACHE)
+
+  # Ptex: Houdini ships the library but no headers (PTEX_INCLUDE_DIR = wdas/ptex v2.4 headers).
+  if(WITH_CYCLES_PTEX)
+    find_library(PTEX_LIBRARY NAMES Ptex_sidefx PATHS ${_library_dir} NO_DEFAULT_PATH)
+  endif()
 
   # Cleanup
   unset(_library_dir)

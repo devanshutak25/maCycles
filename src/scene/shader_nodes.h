@@ -124,6 +124,10 @@ class ImageTextureNode : public ImageSlotTextureNode {
 
   ShaderNodeType shader_node_type() const override;
 
+  /* A .ptx file in a build with Ptex: `handle` is the atlas, this the face table. */
+  bool is_ptex() const;
+  ImageHandle ptex_table_handle;
+
   /* Parameters. */
   NODE_SOCKET_API(ustring, filename)
   NODE_SOCKET_API(ustring, colorspace)
@@ -541,6 +545,7 @@ class DiffuseBsdfNode : public BsdfNode {
   }
 
   NODE_SOCKET_API(float, roughness)
+  NODE_SOCKET_API(bool, energy_compensation)
 };
 
 class OpenPBRBsdfNode : public BsdfBaseNode {
@@ -561,6 +566,9 @@ class OpenPBRBsdfNode : public BsdfBaseNode {
   NODE_SOCKET_API(float, specular_roughness)
   NODE_SOCKET_API(float, specular_roughness_anisotropy)
   NODE_SOCKET_API(float, specular_ior)
+  NODE_SOCKET_API(float, specular_haze)
+  NODE_SOCKET_API(float, specular_haze_spread)
+  NODE_SOCKET_API(float, specular_retroreflectivity)
   /* Transmission Component */
   NODE_SOCKET_API(float, transmission_weight)
   NODE_SOCKET_API(float3, transmission_color)
@@ -587,6 +595,7 @@ class OpenPBRBsdfNode : public BsdfBaseNode {
   NODE_SOCKET_API(float3, fuzz_color)
   NODE_SOCKET_API(float, fuzz_roughness)
   /* Emission Component */
+  NODE_SOCKET_API(float, emission_weight)
   NODE_SOCKET_API(float, emission_luminance)
   NODE_SOCKET_API(float3, emission_color)
   /* Thin-film Component */
@@ -613,6 +622,9 @@ class OpenPBRBsdfNode : public BsdfBaseNode {
   void expand(ShaderGraph *graph) override;
   bool has_bump() override;
   bool has_bssrdf_bump() override;
+  bool has_implicit_volume() override;
+  /* OpenPBR 1.2 specular haze: extra closures (ShaderGraph::get_num_closures). */
+  bool has_specular_haze();
 
  protected:
   /* Checks whether the given weight input is potentially non-zero. */
@@ -620,8 +632,6 @@ class OpenPBRBsdfNode : public BsdfBaseNode {
   /* Checks whether the mode is surely thin-walled. */
   bool is_thin_wall();
   bool subsurface_has_positive_weight();
-  /* If there is an implicit volume created by transmission depth. */
-  bool has_volume();
 };
 
 /* Disney principled BRDF */
@@ -643,6 +653,9 @@ class PrincipledBsdfNode : public BsdfBaseNode {
   NODE_SOCKET_API(float3, normal)
   NODE_SOCKET_API(float, alpha)
   NODE_SOCKET_API(float, diffuse_roughness)
+  NODE_SOCKET_API(bool, diffuse_energy_compensation)
+  NODE_SOCKET_API(bool, metallic_artistic_ior)
+  NODE_SOCKET_API(bool, coat_constant_tint)
   NODE_SOCKET_API(ClosureType, subsurface_method)
   NODE_SOCKET_API(float, subsurface_weight)
   NODE_SOCKET_API(float3, subsurface_radius)
@@ -657,6 +670,7 @@ class PrincipledBsdfNode : public BsdfBaseNode {
   NODE_SOCKET_API(float, retroreflectivity)
   NODE_SOCKET_API(float3, tangent)
   NODE_SOCKET_API(float, transmission_weight)
+  NODE_SOCKET_API(float, transmission_roughness)
   NODE_SOCKET_API(float, transmission_dispersion_scale)
   NODE_SOCKET_API(float, transmission_dispersion_abbe_number)
   NODE_SOCKET_API(float, sheen_weight)
@@ -954,6 +968,9 @@ class AmbientOcclusionNode : public ShaderNode {
 
   NODE_SOCKET_API(bool, only_local)
   NODE_SOCKET_API(bool, inside)
+  /* Trace sets (Object::trace_set_membership) to occlude with; non-zero makes the query local to
+   * the members (CPU and OptiX). 0 = only_local decides. */
+  NODE_SOCKET_API(uint, trace_set_mask)
 };
 
 class VolumeNode : public ShaderNode {
@@ -1117,6 +1134,22 @@ class HairBsdfNode : public BsdfNode {
   NODE_SOCKET_API(float3, tangent)
 };
 
+/* Exact layered BSDF: rough dielectric coat over a diffuse or metal base. */
+class LayeredBsdfNode : public BsdfNode {
+ public:
+  SHADER_NODE_CLASS(LayeredBsdfNode)
+
+  NODE_SOCKET_API(float3, base_color)
+  NODE_SOCKET_API(int, base_type)
+  NODE_SOCKET_API(float, base_roughness)
+  NODE_SOCKET_API(float, diffuse_roughness)
+  NODE_SOCKET_API(float, coat_roughness)
+  NODE_SOCKET_API(float, coat_ior)
+  NODE_SOCKET_API(float3, coat_tint)
+  NODE_SOCKET_API(float, coat_scatter)
+  NODE_SOCKET_API(bool, coat_energy_compensation)
+};
+
 class GeometryNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(GeometryNode)
@@ -1173,6 +1206,20 @@ class UVMapNode : public ShaderNode {
 class LightPathNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(LightPathNode)
+};
+
+/* 1 when the object the light lights (light linking receiver) has bit `bit` in its
+ * Object::filter_link_bits, else 0: light filters linked to objects (USD's filterLink). SVM only,
+ * 1 with OSL. */
+class LightFilterLinkNode : public ShaderNode {
+ public:
+  SHADER_NODE_CLASS(LightFilterLinkNode)
+  bool has_spatial_varying() override
+  {
+    return true;
+  }
+
+  NODE_SOCKET_API(int, bit)
 };
 
 class LightFalloffNode : public ShaderNode {
@@ -1334,7 +1381,8 @@ class InvertNode : public ShaderNode {
 
   bool is_linear_operation() override
   {
-    return true;
+    /* Product of Fac and Color when both vary. */
+    return input("Fac")->link == nullptr || input("Color")->link == nullptr;
   }
 };
 
@@ -1407,7 +1455,7 @@ class CombineColorNode : public ShaderNode {
   void constant_fold(const ConstantFolder &folder) override;
   bool is_linear_operation() override
   {
-    return true;
+    return color_type == NODE_COMBSEP_COLOR_RGB;
   }
 
   NODE_SOCKET_API(NodeCombSepColorType, color_type)
@@ -1459,7 +1507,7 @@ class SeparateColorNode : public ShaderNode {
   void constant_fold(const ConstantFolder &folder) override;
   bool is_linear_operation() override
   {
-    return true;
+    return color_type == NODE_COMBSEP_COLOR_RGB;
   }
 
   NODE_SOCKET_API(NodeCombSepColorType, color_type)
@@ -1961,6 +2009,9 @@ class BevelNode : public ShaderNode {
   NODE_SOCKET_API(float, radius)
   NODE_SOCKET_API(float3, normal)
   NODE_SOCKET_API(int, samples)
+  /* Trace sets (Object::trace_set_membership) to round with as well as the object itself (CPU and
+   * OptiX), 0 for the object itself only. */
+  NODE_SOCKET_API(uint, trace_set_mask)
 };
 
 class DisplacementNode : public ShaderNode {
@@ -2039,6 +2090,9 @@ class RaycastNode : public ShaderNode {
   NODE_SOCKET_API(float, length)
 
   NODE_SOCKET_API(bool, only_local)
+  /* Trace sets (Object::trace_set_membership) to hit; non-zero makes the query local to the
+   * members (CPU and OptiX). 0 = only_local decides. */
+  NODE_SOCKET_API(uint, trace_set_mask)
 
   /* Nodes with different attribute outputs are not the same, which the inputs do not tell. */
   bool equals(const ShaderNode &other) override

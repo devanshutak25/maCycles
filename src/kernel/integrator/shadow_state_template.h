@@ -33,13 +33,16 @@ KERNEL_STRUCT_MEMBER(shadow_path, uint16_t, queued_kernel, KERNEL_FEATURE_PATH_T
 KERNEL_STRUCT_MEMBER(shadow_path, uint8_t, visibility, KERNEL_FEATURE_PATH_TRACING)
 /* enum PathRayFlag */
 KERNEL_STRUCT_MEMBER(shadow_path, uint32_t, flag, KERNEL_FEATURE_PATH_TRACING)
+/* Deep output slot of the path that cast this shadow ray (film/deep_passes.h). */
+KERNEL_STRUCT_MEMBER(shadow_path, uint16_t, deep_slot, KERNEL_FEATURE_DEEP)
 /* Throughput. */
 KERNEL_STRUCT_MEMBER(shadow_path, PackedSpectrum, throughput, KERNEL_FEATURE_PATH_TRACING)
-/* Throughput for shadow pass. */
+/* Throughput for shadow pass. hdCycles: also the throughput before any blocker for `unoccluded;`
+ * light path expressions (film_write_direct_light_unoccluded). */
 KERNEL_STRUCT_MEMBER(shadow_path,
                      PackedSpectrum,
                      unshadowed_throughput,
-                     KERNEL_FEATURE_AO_ADDITIVE)
+                     KERNEL_FEATURE_AO_ADDITIVE | KERNEL_FEATURE_LPE_UNOCCLUDED)
 /* Ratio of throughput to distinguish diffuse / glossy / transmission render passes.
  * Preserve float precision: independent half rounding leaks reflection energy into the
  * implicit transmission remainder, which cannot reconstruct a zero-transmission material. */
@@ -65,6 +68,18 @@ KERNEL_STRUCT_MEMBER(shadow_path,
  * sample, 1 once used (light_sample_shadow_distance_init). */
 KERNEL_STRUCT_MEMBER(shadow_path, float, shadow_distance, KERNEL_FEATURE_SHADOW_DISTANCE)
 KERNEL_STRUCT_MEMBER(shadow_path, float, shadow_distance_weight, KERNEL_FEATURE_SHADOW_DISTANCE)
+/* Light path expression states after the light, one per lobe (diffuse, glossy, transmission)
+ * in 16 bits each, and the lobe weights (film/lpe.h). */
+KERNEL_STRUCT_MEMBER(shadow_path, uint64_t, lpe_states, KERNEL_FEATURE_LPE)
+KERNEL_STRUCT_MEMBER(shadow_path, SpectrumCompressedOnGPU, lpe_diffuse_weight, KERNEL_FEATURE_LPE)
+KERNEL_STRUCT_MEMBER(shadow_path, SpectrumCompressedOnGPU, lpe_glossy_weight, KERNEL_FEATURE_LPE)
+KERNEL_STRUCT_MEMBER(shadow_path,
+                     SpectrumCompressedOnGPU,
+                     lpe_transmission_weight,
+                     KERNEL_FEATURE_LPE)
+/* One over the MIS weight of the light sample, for `unoccluded;` light path expressions
+ * (lpe_unoccluded_init). */
+KERNEL_STRUCT_MEMBER(shadow_path, float, lpe_unoccluded_weight, KERNEL_FEATURE_LPE_UNOCCLUDED)
 /* Packed number of intersections found by ray-tracing, and on GPU also the resume hit index
  * and skip_volume flag for cache miss handling.
  * Note that this is the total number of intersections for the shadow ray.
@@ -73,6 +88,8 @@ KERNEL_STRUCT_MEMBER(shadow_path, float, shadow_distance_weight, KERNEL_FEATURE_
 KERNEL_STRUCT_MEMBER(shadow_path, uint16_t, packed_num_hits, KERNEL_FEATURE_PATH_TRACING)
 /* Light group. */
 KERNEL_STRUCT_MEMBER(shadow_path, uint8_t, lightgroup, KERNEL_FEATURE_PATH_TRACING)
+/* Object lit by the shadow ray (light linking receiver), for light filters linked to objects. */
+KERNEL_STRUCT_MEMBER(shadow_path, int, light_link_receiver, KERNEL_FEATURE_LIGHT_LINKING)
 /* Path guiding. */
 KERNEL_STRUCT_MEMBER(shadow_path,
                      SpectrumCompressedOnGPU,

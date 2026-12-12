@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "kernel/film/deep_passes.h"
+#include "kernel/film/lpe.h"
 #include "kernel/film/write.h"
 
 #include "kernel/integrator/shadow_catcher.h"
@@ -23,18 +25,23 @@ CCL_NAMESPACE_BEGIN
  * them separately. */
 
 ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval,
+                                      const ccl_private ShaderData *sd,
                                       const ccl_private ShaderClosure *sc,
                                       const float3 wo,
                                       Spectrum value)
 {
   eval->diffuse = zero_spectrum();
   eval->glossy = zero_spectrum();
+  eval->coat = zero_spectrum();
 
   if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
     eval->diffuse = value;
   }
   else if (CLOSURE_IS_BSDF_GLOSSY(sc->type)) {
     eval->glossy = value;
+    if (closure_is_lpe_coat(sd, sc)) {
+      eval->coat = value;
+    }
   }
   else if (CLOSURE_IS_GLASS(sc->type)) {
     /* Glass can count as glossy or transmission, depending on which side we end up on. */
@@ -50,10 +57,12 @@ ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval, Spectrum value
 {
   eval->diffuse = zero_spectrum();
   eval->glossy = zero_spectrum();
+  eval->coat = zero_spectrum();
   eval->sum = value;
 }
 
 ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval,
+                                       const ccl_private ShaderData *sd,
                                        const ccl_private ShaderClosure *sc,
                                        const float3 wo,
                                        Spectrum value)
@@ -63,6 +72,9 @@ ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval,
   }
   else if (CLOSURE_IS_BSDF_GLOSSY(sc->type)) {
     eval->glossy += value;
+    if (closure_is_lpe_coat(sd, sc)) {
+      eval->coat += value;
+    }
   }
   else if (CLOSURE_IS_GLASS(sc->type)) {
     if (dot(sc->N, wo) > 0.0f) {
@@ -87,6 +99,7 @@ ccl_device_inline void bsdf_eval_mul(ccl_private BsdfEval *eval, const float val
 {
   eval->diffuse *= value;
   eval->glossy *= value;
+  eval->coat *= value;
   eval->sum *= value;
 }
 
@@ -94,6 +107,7 @@ ccl_device_inline void bsdf_eval_mul(ccl_private BsdfEval *eval, Spectrum value)
 {
   eval->diffuse *= value;
   eval->glossy *= value;
+  eval->coat *= value;
   eval->sum *= value;
 }
 
@@ -108,6 +122,7 @@ ccl_device_inline void bsdf_eval_mul_diffuse_glossy(ccl_private BsdfEval *eval,
   eval->sum = rest + eval->diffuse * diffuse_fac + eval->glossy * glossy_fac;
   eval->diffuse *= diffuse_fac;
   eval->glossy *= glossy_fac;
+  eval->coat *= glossy_fac;
 }
 
 ccl_device_inline Spectrum bsdf_eval_sum(const ccl_private BsdfEval *eval)
@@ -361,6 +376,11 @@ ccl_device_forceinline void film_write_shadow_catcher_bounce_data(
   const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
   film_write_pass_float(buffer + kernel_data.film.pass_shadow_catcher_matte + 3,
                         average(throughput));
+
+  /* hdCycles: Karma's Background holdouts are shadow catchers. */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LPE) {
+    film_write_lpe_holdout_coverage(kg, state, buffer);
+  }
 }
 
 #endif /* __SHADOW_CATCHER__ */
@@ -377,6 +397,9 @@ ccl_device_inline void film_write_combined_pass(KernelGlobals kg,
                                                 const Spectrum contribution,
                                                 ccl_global float *ccl_restrict buffer)
 {
+  if (film_lpe_holdout_only(kg, path_flag)) {
+    return;
+  }
 #ifdef __SHADOW_CATCHER__
   if (film_write_shadow_catcher(kg, path_flag, contribution, buffer)) {
     return;
@@ -401,6 +424,9 @@ ccl_device_inline void film_write_combined_transparent_pass(
     const float transparent,
     ccl_global float *ccl_restrict buffer)
 {
+  if (film_lpe_holdout_only(kg, path_flag)) {
+    return;
+  }
 #ifdef __SHADOW_CATCHER__
   if (film_write_shadow_catcher_transparent(kg, path_flag, contribution, transparent, buffer)) {
     return;
@@ -445,6 +471,9 @@ ccl_device_inline void film_write_emission_or_background_pass(
 #ifdef __PASSES__
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   int pass_offset = PASS_UNUSED;
+  if (film_lpe_holdout_only(kg, path_flag)) {
+    return;
+  }
 
   /* Denoising albedo. */
 #  ifdef __DENOISING_FEATURES__
@@ -459,7 +488,9 @@ ccl_device_inline void film_write_emission_or_background_pass(
 #  endif /* __DENOISING_FEATURES__ */
 
   const bool is_shadowcatcher = (path_flag & PATH_RAY_SHADOW_CATCHER_HIT) != 0;
+  /* hdCycles: ids from num_lightgroup_passes on are tags of light path expressions only. */
   if (!is_shadowcatcher && lightgroup != LIGHTGROUP_NONE &&
+      lightgroup < kernel_data.film.num_lightgroup_passes &&
       kernel_data.film.pass_lightgroup != PASS_UNUSED)
   {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_lightgroup + 3 * lightgroup,
@@ -563,6 +594,14 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
   const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
   const int sample = INTEGRATOR_STATE(state, shadow_path, sample);
 
+  /* hdCycles: a Matte holdout's path writes only the `holdout;` light path expressions. */
+  if (film_lpe_holdout_only(kg, path_flag)) {
+    if (!(path_flag & PATH_RAY_SHADOW_FOR_AO)) {
+      film_write_lpe_direct_light(kg, state, contribution, buffer, LPE_RULE_HOLDOUT);
+    }
+    return;
+  }
+
   /* Ambient occlusion. */
   if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
     if ((kernel_data.kernel_features & KERNEL_FEATURE_AO_PASS) &&
@@ -574,12 +613,23 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
       const Spectrum ao_weight = INTEGRATOR_STATE(state, shadow_path, unshadowed_throughput);
       film_write_combined_pass(
           kg, path_visibility, path_flag, sample, contribution * ao_weight, buffer);
+      if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+        film_write_deep_light(kg,
+                              INTEGRATOR_STATE(state, shadow_path, deep_slot),
+                              path_flag,
+                              contribution * ao_weight,
+                              buffer);
+      }
     }
     return;
   }
 
   /* Direct light shadow. */
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+    film_write_deep_light(
+        kg, INTEGRATOR_STATE(state, shadow_path, deep_slot), path_flag, contribution, buffer);
+  }
 
 #ifdef __PASSES__
   if (kernel_data.film.light_pass_flag & PASS_ANY) {
@@ -588,14 +638,26 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
     /* Don't write any light passes for shadow catcher, for easier
      * compositing back together of the combined pass. */
     if (path_flag & PATH_RAY_SHADOW_CATCHER_HIT) {
+      /* hdCycles: except the `holdout;` light path expressions, the lighting of the catcher (see
+       * lpe_rule_mask). */
+      const int rule_mask = lpe_rule_mask(path_flag, LPE_RULE_NORMAL);
+      if ((kernel_data.kernel_features & KERNEL_FEATURE_LPE) && rule_mask) {
+        film_write_lpe_direct_light(kg, state, contribution, buffer, rule_mask);
+      }
       return;
     }
 
     /* Write lightgroup pass. LIGHTGROUP_NONE is ~0 so decode from unsigned to signed */
     const int lightgroup = (int)(INTEGRATOR_STATE(state, shadow_path, lightgroup)) - 1;
-    if (lightgroup != LIGHTGROUP_NONE && kernel_data.film.pass_lightgroup != PASS_UNUSED) {
+    if (lightgroup != LIGHTGROUP_NONE && lightgroup < kernel_data.film.num_lightgroup_passes &&
+        kernel_data.film.pass_lightgroup != PASS_UNUSED)
+    {
       film_write_pass_spectrum(buffer + kernel_data.film.pass_lightgroup + 3 * lightgroup,
                                contribution);
+    }
+
+    if (kernel_data.kernel_features & KERNEL_FEATURE_LPE) {
+      film_write_lpe_direct_light(kg, state, contribution, buffer, LPE_RULE_NORMAL);
     }
 
     if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
@@ -648,6 +710,35 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
       }
     }
   }
+#endif
+}
+
+/* hdCycles: the `unoccluded;` light path expressions of a shadow path, once at its end, before
+ * the shadow color: the light that passed the blockers (MIS weighted, the bounce rays that reach
+ * the light add the rest), and the light they stopped without the MIS weight (bounce rays cannot
+ * reach it). `light` is the throughput before any blocker (integrator_intersect_shadow). */
+ccl_device_inline void film_write_direct_light_unoccluded(KernelGlobals kg,
+                                                          ConstIntegratorShadowState state,
+                                                          ccl_global float *ccl_restrict
+                                                              render_buffer,
+                                                          const bool opaque)
+{
+#ifdef __PASSES__
+  const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
+  const int rule_mask = lpe_rule_mask(path_flag, LPE_RULE_UNOCCLUDED);
+  if (!(kernel_data.kernel_features & KERNEL_FEATURE_LPE_UNOCCLUDED) ||
+      (path_flag & PATH_RAY_SHADOW_FOR_AO) || rule_mask == 0)
+  {
+    return;
+  }
+  const Spectrum light = INTEGRATOR_STATE(state, shadow_path, unshadowed_throughput);
+  const Spectrum passed = opaque ? zero_spectrum() :
+                                   Spectrum(INTEGRATOR_STATE(state, shadow_path, throughput));
+  Spectrum contribution = passed + max(light - passed, zero_spectrum()) *
+                                       INTEGRATOR_STATE(state, shadow_path, lpe_unoccluded_weight);
+  film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, shadow_path, bounce));
+  ccl_global float *buffer = film_pass_pixel_render_buffer_shadow(kg, state, render_buffer);
+  film_write_lpe_direct_light(kg, state, contribution, buffer, rule_mask);
 #endif
 }
 
@@ -711,8 +802,21 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
     const int sample = INTEGRATOR_STATE(state, path, sample);
     film_write_combined_transparent_pass(
         kg, path_visibility, path_flag, sample, contribution, transparent, buffer);
+    /* Camera rays that miss have no slot: the background is no deep sample. */
+    if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+      film_write_deep_light(
+          kg, INTEGRATOR_STATE(state, path, deep_slot), path_flag, contribution, buffer);
+    }
   }
   /* A transparent background is not in the combined pass, so not a visible light either. */
+  if (!is_transparent_background_ray) {
+    film_write_lpe_hit(
+        kg, state, LPE_EVENT_L, kernel_data.background.lightgroup, contribution, buffer);
+  }
+  /* The path left the scene: Karma's B event, its coverage (alpha expressions such as
+   * `!C<TG>*B`), also where the film is transparent. */
+  film_write_lpe_hit(
+      kg, state, LPE_EVENT_B, LIGHTGROUP_NONE, INTEGRATOR_STATE(state, path, throughput), buffer);
   film_write_emission_or_background_pass(kg,
                                          state,
                                          contribution,
@@ -740,6 +844,11 @@ ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
   const int sample = INTEGRATOR_STATE(state, path, sample);
 
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+    film_write_deep_light(
+        kg, INTEGRATOR_STATE(state, path, deep_slot), path_flag, contribution, buffer);
+  }
+  film_write_lpe_hit(kg, state, LPE_EVENT_O, lightgroup, contribution, buffer);
   film_write_emission_or_background_pass(
       kg, state, contribution, buffer, kernel_data.film.pass_emission, lightgroup);
 }
@@ -762,6 +871,12 @@ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
   const int sample = INTEGRATOR_STATE(state, path, sample);
 
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+    film_write_deep_light(
+        kg, INTEGRATOR_STATE(state, path, deep_slot), path_flag, contribution, buffer);
+  }
+  film_write_lpe_hit(
+      kg, state, is_light ? LPE_EVENT_L : LPE_EVENT_O, lightgroup, contribution, buffer, klight);
   film_write_emission_or_background_pass(kg,
                                          state,
                                          contribution,

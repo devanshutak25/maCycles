@@ -78,7 +78,8 @@ enum NodeGeometry : uint8_t {
   NODE_GEOM_T,
   NODE_GEOM_I,
   NODE_GEOM_Ng,
-  NODE_GEOM_uv
+  NODE_GEOM_uv,
+  NODE_GEOM_ray_origin
 };
 
 enum NodeObjectInfo : uint {
@@ -134,6 +135,7 @@ enum NodeLightPath : uint {
   NODE_LP_ray_transparent,
   NODE_LP_ray_transmission,
   NODE_LP_ray_portal,
+  NODE_LP_filter_link,
 };
 
 enum NodeLightFalloff : uint {
@@ -288,7 +290,9 @@ enum NodeVectorMathType : uint {
   NODE_VECTOR_MATH_POWER,
   NODE_VECTOR_MATH_SIGN,
   NODE_VECTOR_MATH_ROUND,
-  NODE_VECTOR_MATH_LOGARITHM,
+  /* Coefficients for interior volume, internal use only. */
+  NODE_VECTOR_MATH_INTERIOR_VOLUME_SCATTER,
+  NODE_VECTOR_MATH_INTERIOR_VOLUME_ABSORPTION,
 };
 
 enum NodeClampType : uint {
@@ -523,6 +527,7 @@ enum ClosureType : uint {
   CLOSURE_BSDF_ASHIKHMIN_VELVET_ID,
   CLOSURE_BSDF_PHONG_RAMP_ID,
   CLOSURE_BSDF_GLOSSY_TOON_ID,
+  CLOSURE_BSDF_LAYERED_ID,
   CLOSURE_BSDF_HAIR_REFLECTION_ID,
 
   /* Transmission */

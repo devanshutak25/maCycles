@@ -5,7 +5,7 @@
 """Generate the Maya Cycles shader nodes from the Cycles shader node registry.
 
 Reads shader_nodes.json (written by shaders_node_dump) and Blender's node layouts, like the
-Houdini HDAs (houdini/src/shader2hda.py), and writes:
+Houdini HDAs of hcycles (houdini/src/shader2hda.py), and writes:
 
 - cycles_nodes.json: one Maya node type per Cycles shader node, with its attributes in Blender's
   order, labels, menus, ranges, panels and defaults (read by the maCycles plug-in, nodes.py).
@@ -31,7 +31,7 @@ import re
 import sys
 from xml.sax.saxutils import quoteattr
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "houdini", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "nodes"))
 import blender_layout  # noqa: E402
 
 # Maya node ids of the nodes: a hash of the Cycles node name in a block of the range Autodesk

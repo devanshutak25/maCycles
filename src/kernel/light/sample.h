@@ -41,6 +41,7 @@ ccl_device bool light_sample_shader_eval_nee_constant(KernelGlobals kg,
 
 /* Evaluate shader on light. Not supported for background and triangle lights, that happens
  * in shade_surface and shader_background. */
+template<uint64_t node_feature_mask = KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>
 ccl_device_noinline_cpu ShaderEvalResult
 light_sample_shader_eval_forward(KernelGlobals kg,
                                  IntegratorState state,
@@ -83,13 +84,15 @@ light_sample_shader_eval_forward(KernelGlobals kg,
                              time,
                              false,
                              true);
+    /* The lit point, for the Ray Origin of distant lights. */
+    emission_sd->ray_P = ray_P;
 
     PROFILING_SHADER(emission_sd->object, emission_sd->shader);
     PROFILING_EVENT(PROFILING_SHADE_LIGHT_EVAL);
 
     /* No proper path flag, we're evaluating this for all closures. that's
      * weak but we'd have to do multiple evaluations otherwise. */
-    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
+    surface_shader_eval<node_feature_mask>(
         kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
     if (emission_sd->runtime_flag & SR_CACHE_MISS) {
       return SHADER_EVAL_CACHE_MISS;
@@ -231,7 +234,7 @@ ccl_device_inline float3 shadow_ray_offset(KernelGlobals kg,
 
   if ((sd->type & PRIMITIVE_TRIANGLE) && (sd->shader & SHADER_SMOOTH_NORMAL)) {
     const float offset_cutoff =
-        kernel_data_fetch(objects, sd->object).shadow_terminator_geometry_offset;
+        kernel_object(sd->object).shadow_terminator_geometry_offset;
     /* Do ray offset (heavy stuff) only for close to be terminated triangles:
      * offset_cutoff = 0.1f means that 10-20% of rays will be affected. Also
      * make a smooth transition near the threshold. */
@@ -367,7 +370,7 @@ ccl_device_inline void light_sample_shadow_color_init(KernelGlobals kg,
   {
     return;
   }
-  const ccl_global KernelObject *kobject = &kernel_data_fetch(objects, object);
+  const ccl_global KernelObject *kobject = &kernel_object(object);
   const Spectrum color = rgb_to_spectrum(
       make_float3(kobject->shadow_color[0], kobject->shadow_color[1], kobject->shadow_color[2]));
   if (is_zero(color)) {

@@ -114,7 +114,6 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
             const int fieldIndex)
   {
     /* Disable delay loading and file copying, this has poor performance on network drives. */
-    const bool delay_load = false;
 #  ifdef WITH_HOUDINI_VOLUMES
     if (houdiniField) {
       grid = LoadHoudiniVolumeGrid(filePath, gridName, fieldIndex);
@@ -139,7 +138,12 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
 #  ifdef OPENVDB_USE_DELAYED_LOADING
       file.setCopyMaxBytes(0);
 #  endif
-      if (file.open(delay_load)) {
+#  if OPENVDB_LIBRARY_MAJOR_VERSION_NUMBER >= 14
+      const bool file_opened = file.open();
+#  else
+      const bool file_opened = file.open(false);
+#  endif
+      if (file_opened) {
         grid = file.readGrid(gridName);
       }
     }

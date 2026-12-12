@@ -233,6 +233,8 @@ Hair::Hair() : Geometry(get_node_type(), Geometry::HAIR)
 {
   curve_segment_offset = 0;
   curve_shape = CURVE_RIBBON;
+  curve_oriented = false;
+  curve_flat_normals = false;
 
   add_builtin_attributes();
 }
@@ -457,6 +459,15 @@ PrimitiveType Hair::primitive_type() const
                                                     PRIMITIVE_CURVE_THICK);
 }
 
+bool Hair::traced_oriented() const
+{
+  if (!curve_oriented || curve_shape != CURVE_RIBBON) {
+    return false;
+  }
+  const Attribute *attr_N = attributes.find(ATTR_STD_VERTEX_NORMAL);
+  return attr_N && attr_N->element == ATTR_ELEMENT_CURVE_KEY_NORMAL;
+}
+
 /* Fill in coordinates for curve transparency shader evaluation on device. */
 static int fill_shader_input(const Hair *hair,
                              const size_t object_index,
@@ -568,10 +579,13 @@ bool Hair::update_shadow_transparency(Device *device, Scene *scene, Progress &pr
 
   for (size_t i = 0; i < scene->objects.size(); i++) {
     if (scene->objects[i]->get_geometry() == this) {
-      object_index = i;
+      object_index = scene->objects[i]->get_device_index();
       break;
     }
   }
+
+  /* Shader evaluation reads the per row object tables: upload them if still pending. */
+  scene->object_manager->device_upload_row_tables(&scene->dscene);
 
   /* Evaluate shader on device. */
   ShaderEval shader_eval(device, progress);

@@ -23,10 +23,13 @@ KERNEL_DATA_ARRAY(float2, prim_time)
 
 /* objects */
 KERNEL_DATA_ARRAY(KernelObject, objects)
+KERNEL_DATA_ARRAY(KernelObjectRow, object_rows)
 KERNEL_DATA_ARRAY(Transform, object_motion_pass)
 KERNEL_DATA_ARRAY(DecomposedTransform, object_motion)
 KERNEL_DATA_ARRAY(uint, object_flag)
 KERNEL_DATA_ARRAY(uint, object_prim_offset)
+/* Trace sets: .x membership bits, .y SSS trace set bits. Empty unless bvh.have_trace_sets. */
+KERNEL_DATA_ARRAY(uint2, object_trace_sets)
 
 /* cameras */
 KERNEL_DATA_ARRAY(DecomposedTransform, camera_motion)
@@ -73,6 +76,12 @@ KERNEL_DATA_ARRAY(uint, triangle_to_tree)
 
 /* particles */
 KERNEL_DATA_ARRAY(KernelParticle, particles)
+
+/* light path expressions, see LpeEventKind */
+KERNEL_DATA_ARRAY(uint, lpe_transition)
+KERNEL_DATA_ARRAY(uint2, lpe_rule_range)
+KERNEL_DATA_ARRAY(int2, lpe_rule)
+KERNEL_DATA_ARRAY(uint, lpe_tag_class)
 
 /* shaders */
 KERNEL_DATA_ARRAY(uint, svm_nodes)

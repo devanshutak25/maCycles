@@ -7,6 +7,7 @@
 
 #include "hydra/bake.h"
 #include "hydra/config.h"
+#include "device/denoise.h"
 #include "scene/pass.h"
 #include "util/boundbox.h"
 #include "util/set.h"
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,6 +36,63 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 class HdCyclesLight;
 class HdCyclesSession;
+
+/* Karma's fake caustics properties (rm41): refractive surfaces cast tinted see-through shadows
+ * instead of real caustics. Unset values come from the next level: the object's primvars, then
+ * the material's Karma Material Properties, then the render settings, then Karma's defaults. */
+struct KarmaFakeCaustics {
+  std::optional<bool> caustics;          /* causticsenable: real caustics, as Cycles renders. */
+  std::optional<bool> bsdf;              /* fakecausticsbsdfenable: the BSDF tints the shadow. */
+  std::optional<CCL_NS::float3> color;   /* fakecausticscolor: darkens. */
+  std::optional<CCL_NS::float3> opacity; /* fakecausticsopacity: lightens. */
+  std::optional<float> fresnelDarken;    /* fakecausticsfresneldarken */
+
+  /* The object attribute that tells shaders whether an object has fake caustics: 0 yes, 1 no
+   * (real caustics), -1 as the material's causticsenable; none (the default) as the material.
+   * Set by the object settings, read by AddFakeCaustics (material.cpp). */
+  static constexpr const char *objectAttribute = "hdcycles:fake_caustics";
+
+  /* Karma's Render Settings LOP always authors causticsenable (its default 0): leave it out to
+   * know whether the fake caustics values were authored. */
+  bool Authored(const bool withCaustics = true) const
+  {
+    return (withCaustics && caustics) || bsdf || color || opacity || fresnelDarken;
+  }
+  /* These values, unset ones from `fallback`. */
+  KarmaFakeCaustics Over(const KarmaFakeCaustics &fallback) const
+  {
+    return {caustics ? caustics : fallback.caustics,
+            bsdf ? bsdf : fallback.bsdf,
+            color ? color : fallback.color,
+            opacity ? opacity : fallback.opacity,
+            fresnelDarken ? fresnelDarken : fallback.fresnelDarken};
+  }
+  bool operator==(const KarmaFakeCaustics &other) const = default;
+};
+
+/* Outlines on every surface (rm40 M2), like Karma's: the cycles:outline:* render settings, with
+ * Karma's karma:global:outline_* settings as fallbacks. */
+struct OutlineSettings {
+  bool enable = false;
+  bool apply = true;     /* Draw the lines in the beauty, else only in the outline AOV. */
+  bool linesAovs = false; /* Also the outline_contour, outline_crease and outline_depth AOVs. */
+  float radius = 1.0f;   /* Scale of the objects' radius (karma:object:outline_radius). */
+  bool primary = true;
+  int primarySamples = 4;
+  int primaryStencils = 1;
+  bool secondary = true;
+  int secondarySamples = 4;
+  int secondaryStencils = 1;
+  bool random = false; /* Karma's Random mode, else Determined. */
+  float intensity = 1.0f;
+  float fitMin = 0.0f;
+  float fitMax = 1.0f;
+  float depthBlend = 0.0f;
+  float depthThreshold = 1.0f; /* Scale of the objects' depth threshold. */
+  CCL_NS::float3 color = CCL_NS::zero_float3();
+  bool debug = false; /* Karma's Debug: the export_outline_id, _thickness and _color AOVs. */
+  bool operator==(const OutlineSettings &other) const = default;
+};
 
 /* The OS id of the calling thread (Windows' GetCurrentThreadId, Python's
  * threading.get_native_id), for the HD_CYCLES_TIMING_LOCK lines. */
@@ -75,7 +134,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   static CCL_NS::PassType GetPassType(const PXR_NS::TfToken &aovName);
   // Source name of a render var (its AOV name without one)
   static PXR_NS::TfToken GetAovSourceName(const PXR_NS::HdRenderPassAovBinding &aovBinding);
-  // Karma's holdout shadow LPE "holdouts;shadow;CDL", read from the Shadow Catcher pass
+  // Karma's holdout shadow LPE ("holdouts;shadow;CDL", or "holdout;shadow;X")
   static bool IsHoldoutShadow(const PXR_NS::HdRenderPassAovBinding &aovBinding);
 
   // Override the automatic background transparency, which depends on presence of a dome light
@@ -99,6 +158,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void SetInstanceCategories(const std::string &prototype,
                              const std::vector<CCL_NS::Object *> &instances,
                              const std::vector<PXR_NS::VtValue> *categories);
+  // Light filter linking: the link categories of a light's filters (empty for unlinked ones).
+  // Returns the bit of Object::filter_link_bits of each, kept while a light uses its category,
+  // -1 for unlinked filters and when all 32 bits are taken. Called with the scene locked.
+  std::vector<int> SetFilterLinks(const std::string &light,
+                                  const std::vector<PXR_NS::TfToken> &categories);
   void RemoveLinking(const std::string &name);
   // Objects were added: they need their sets
   void TagLightLinking()
@@ -111,6 +175,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   // priority, as in Karma, unless the cycles:integrator:dielectric_default_priority render setting
   // is authored. Called with the scene locked.
   void SetKarmaDielectricPriority(const PXR_NS::SdfPath &id, bool used);
+  // Karma trace sets (rm38b) work on the CPU and OptiX with SVM: a warning, once per process, when
+  // an object uses them on another device or with OSL, where they are ignored
+  void WarnIfTraceSetsIgnored() const;
   void SetDielectricDefaultAuthored(bool authored);
 
   double GetStageMetersPerUnit() const
@@ -183,6 +250,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     float nearclip = 0.0f;
     float shutterOpen = 0.0f;
     float shutterClose = 0.0f;
+    /* For the image metadata (GetRenderStats). */
+    float farclip = 0.0f;
+    PXR_NS::GfMatrix4d worldToCamera = PXR_NS::GfMatrix4d(1.0);
+    /* The camera prim (empty without one), for the render report. */
+    PXR_NS::SdfPath path;
   };
   RenderCamera GetRenderCamera() const
   {
@@ -194,6 +266,54 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   {
     const CCL_NS::thread_scoped_lock lock(_projectionMutex);
     _renderCamera = camera;
+  }
+
+  /* Where the render buffer lies in the camera's raster: the offset of the data window (a crop,
+   * or the viewport's Render Region) and the raster size. In the viewport the bound render
+   * buffers hold the whole raster, so the output driver writes at the offset (inBuffers). Set by
+   * the render pass at each reset. */
+  struct RenderWindow {
+    CCL_NS::int2 offset = CCL_NS::make_int2(0, 0);
+    CCL_NS::int2 size = CCL_NS::make_int2(0, 0);
+    bool inBuffers = false;
+  };
+  RenderWindow GetRenderWindow() const
+  {
+    const CCL_NS::thread_scoped_lock lock(_projectionMutex);
+    return _renderWindow;
+  }
+  void SetRenderWindow(const RenderWindow &window)
+  {
+    const CCL_NS::thread_scoped_lock lock(_projectionMutex);
+    _renderWindow = window;
+  }
+
+  /* Click-to-focus (the viewerMouseClick render setting): the clicked pixel of the render
+   * buffers (y up), negative for none, and a version each click bumps. The render pass renders a
+   * box around it first. */
+  void SetFocus(const CCL_NS::int2 pixel)
+  {
+    const CCL_NS::thread_scoped_lock lock(_projectionMutex);
+    _focus = pixel;
+    ++_focusVersion;
+  }
+  std::pair<CCL_NS::int2, unsigned int> GetFocus() const
+  {
+    const CCL_NS::thread_scoped_lock lock(_projectionMutex);
+    return {_focus, _focusVersion};
+  }
+  /* The size of the render and the samples of the last update the output driver wrote: the
+   * render pass sees when the focus box has its samples. */
+  void SetWrittenSamples(const CCL_NS::int2 size, const int samples)
+  {
+    const CCL_NS::thread_scoped_lock lock(_projectionMutex);
+    _writtenSize = size;
+    _writtenSamples = samples;
+  }
+  std::pair<CCL_NS::int2, int> GetWrittenSamples() const
+  {
+    const CCL_NS::thread_scoped_lock lock(_projectionMutex);
+    return {_writtenSize, _writtenSamples};
   }
 
   // The shutter:open/close render settings (frames), if set
@@ -453,6 +573,222 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return _materialOverride;
   }
 
+  /* Fake caustics render settings (rm41): the cycles:fake_caustics mode and Karma's fake
+   * caustics properties of the render settings (karma:object:causticsenable, ...). Set outside
+   * of syncs, read by material syncs. */
+  struct FakeCausticsSettings {
+    /* 0 Off, 1 Karma properties only (where one is authored, so scenes without them keep their
+     * look), 2 On (every refractive surface, Karma's default). */
+    int mode = 1;
+    KarmaFakeCaustics global;
+    /* Whether an rprim authors Karma's fake caustics primvars (GetFakeCaustics). */
+    bool objects = false;
+    bool operator==(const FakeCausticsSettings &other) const = default;
+  };
+  void SetFakeCaustics(const FakeCausticsSettings &settings)
+  {
+    {
+      const std::lock_guard<std::mutex> lock(_materialOverrideMutex);
+      if (settings == _fakeCaustics) {
+        return;
+      }
+      _fakeCaustics = settings;
+    }
+    RequestResync(true, false);
+  }
+  /* Outlines on every surface (OutlineSettings). Set outside of syncs, read by material syncs
+   * and the default surface. */
+  void SetOutlines(const OutlineSettings &settings)
+  {
+    {
+      const std::lock_guard<std::mutex> lock(_materialOverrideMutex);
+      if (settings == _outlines) {
+        return;
+      }
+      _outlines = settings;
+    }
+    {
+      const SceneLock lock(this);
+      UpdateDefaultSurface();
+    }
+    RequestResync(true, false);
+  }
+  OutlineSettings GetOutlines() const
+  {
+    const std::lock_guard<std::mutex> lock(_materialOverrideMutex);
+    return _outlines;
+  }
+
+  /* With the scene locked. */
+  FakeCausticsSettings GetFakeCaustics() const
+  {
+    const std::lock_guard<std::mutex> lock(_materialOverrideMutex);
+    FakeCausticsSettings settings = _fakeCaustics;
+    settings.objects = !_fakeCausticsPrims.empty();
+    return settings;
+  }
+  /* Whether an rprim authors Karma's fake caustics primvars (karma:object:causticsenable, ...).
+   * While any does, the shaders with fake caustics read them, and materials without fake caustics
+   * properties get them where an object authors them. Called with the scene locked. */
+  void SetKarmaFakeCaustics(const PXR_NS::SdfPath &id, const bool authored)
+  {
+    if (authored ? _fakeCausticsPrims.insert(id).second && _fakeCausticsPrims.size() == 1 :
+                   _fakeCausticsPrims.erase(id) != 0 && _fakeCausticsPrims.empty())
+    {
+      RequestResync(true, false);
+    }
+  }
+
+  /* Karma's Render Curves As and Render Points As render settings (karma:object:curve_style,
+   * point_style): the shape of the curves and points without their own. Set outside of syncs
+   * (empty when not used), read by rprim syncs. Returns whether they changed. */
+  bool SetKarmaObjectStyles(const PXR_NS::VtValue &curveStyle, const PXR_NS::VtValue &pointStyle)
+  {
+    {
+      const std::lock_guard<std::mutex> lock(_materialOverrideMutex);
+      if (curveStyle == _karmaCurveStyle && pointStyle == _karmaPointStyle) {
+        return false;
+      }
+      _karmaCurveStyle = curveStyle;
+      _karmaPointStyle = pointStyle;
+    }
+    RequestResync(false, true);
+    return true;
+  }
+  PXR_NS::VtValue GetKarmaCurveStyle() const
+  {
+    const std::lock_guard<std::mutex> lock(_materialOverrideMutex);
+    return _karmaCurveStyle;
+  }
+  PXR_NS::VtValue GetKarmaPointStyle() const
+  {
+    const std::lock_guard<std::mutex> lock(_materialOverrideMutex);
+    return _karmaPointStyle;
+  }
+
+  /* Karma's Override Lighting (cycles:override_lighting): 0 Off, 1 Emissive Objects (no light
+   * sources, a black world), 2 Headlight (also a distant light from the camera), 3 Dome Light (a
+   * white world instead). Light syncs read it, UpdateScene() sets the world and the headlight. */
+  int GetOverrideLighting() const
+  {
+    const int authored = _overrideLighting;
+    return authored != 0 || !_viewport ? authored : _viewportLighting.load();
+  }
+  /* Houdini's viewport Lighting buttons (the lighting_mode render setting) as an Override
+   * Lighting mode, 0 for normal lighting. An authored Override Lighting wins. Viewport only. */
+  void SetViewportLighting(const int mode)
+  {
+    if (_viewportLighting.exchange(mode) != mode) {
+      const SceneLock lock(this);
+      lightsChanged = true;
+    }
+  }
+  /* The studio HDRI the viewport's Dome Light Only lights with (Blender's viewport studio light,
+   * the cycles:viewport_studio_* settings): the image, its strength, its rotation around the
+   * pole (radians), and how much the camera sees of it (0 transparent). No file: the white world
+   * of Override Lighting Dome Light. */
+  struct StudioLight {
+    std::string file;
+    float strength = 1.0f;
+    float rotation = 0.0f;
+    float opacity = 0.0f;
+    bool operator==(const StudioLight &other) const = default;
+  };
+  void SetStudioLight(const StudioLight &light)
+  {
+    const SceneLock lock(this);
+    if (light != _studioLight) {
+      _studioLight = light;
+      lightsChanged = true;
+    }
+  }
+  /* Interactive light mix (rm78), viewport only: the shown beauty plus (weight - 1) times each
+   * light group, so all weights 1 is the beauty. Turning it on adds a noisy pass per light group
+   * of the scene (SyncAovBindings, one restart); weight changes rewrite the shown image from the
+   * last passes read (LightMixCache) without a restart. */
+  // Whether it changed
+  bool SetLightMix(const bool enable)
+  {
+    if (_lightMix.exchange(enable) == enable) {
+      return false;
+    }
+    lightMixChanged = true;
+    return true;
+  }
+  bool GetLightMix() const
+  {
+    return _lightMix && _viewport;
+  }
+  void SetLightMixWeights(std::map<std::string, float> weights);
+  /* The weights by light group name relative to the ones the lights render with (the mix
+   * factors of the shown render), and their version. */
+  std::pair<std::map<std::string, float>, unsigned int> GetLightMixWeights() const;
+  /* Once weight edits settle for half a second, the lights render with the weights: one restart
+   * gives a clean (denoised) render of the mix, the remix shows the edits in between. Only groups
+   * of lights (domes included): emissive objects have no strength to scale, their groups stay
+   * remixed. */
+  // The weight a light of the group renders with
+  float LightMixSceneWeight(const std::string &group) const;
+  // Weights not given to the lights yet: the render pass keeps executing until they are
+  bool LightMixRestartPending() const;
+  /* Give the settled weights to the lights, scene locked. Whether the lights need to sync again
+   * (HdCyclesDelegate::ResyncLights), which restarts the render. */
+  bool ApplyLightMixScene(const CCL_NS::Scene *scene);
+  // Mix off: the lights back to their own strength. Whether they need to sync again.
+  bool ClearLightMixScene();
+  // At a render reset: the weights the lights render with from now on (once they synced them)
+  void LightMixSceneRendered();
+  // The lights sync the applied weights now (HdCyclesDelegate::Update, before the syncs)
+  void LightMixLightsSynced()
+  {
+    const std::lock_guard<std::mutex> lock(_lightMixMutex);
+    _lightMixLightsPending = false;
+  }
+  // Weights not written to the shown image yet: the render pass writes them (WriteLightMix)
+  bool LightMixPending() const
+  {
+    const std::lock_guard<std::mutex> lock(_lightMixMutex);
+    return lightMixActive && _lightMixVersion != _lightMixApplied;
+  }
+  void SetLightMixApplied(const unsigned int version)
+  {
+    const std::lock_guard<std::mutex> lock(_lightMixMutex);
+    _lightMixApplied = version;
+  }
+  // The light groups of the scene changed since the mix passes were made. Scene locked.
+  bool LightMixGroupsChanged() const;
+  // Set when the light mix is turned on or off: the render pass syncs the AOV bindings again
+  std::atomic<bool> lightMixChanged = false;
+  // The mix is on and has passes: the shown color AOV goes through the output driver
+  std::atomic<bool> lightMixActive = false;
+  /* (light group, Cycles pass name) of the mix, from SyncAovBindings, and the last pixels read of
+   * the shown beauty and of each group (resets: GetConvergedResets() when read). Guarded by
+   * LockAovBindings(). */
+  std::vector<std::pair<std::string, std::string>> lightMixPasses;
+  // The light groups of the scene when the mix passes were made, also those past the limit
+  std::set<std::string> lightMixGroups;
+  struct LightMixCache {
+    unsigned int resets = ~0u;
+    CCL_NS::int2 offset = CCL_NS::make_int2(0, 0);
+    CCL_NS::int2 size = CCL_NS::make_int2(0, 0);
+    size_t channels = 0;
+    double groupsTime = 0.0;
+    std::vector<float> combined;
+    std::vector<std::vector<float>> groups;
+  };
+  LightMixCache lightMixCache;
+
+  void SetOverrideLighting(const int mode)
+  {
+    if (_overrideLighting.exchange(mode) != mode) {
+      const SceneLock lock(this);
+      lightsChanged = true;
+    }
+  }
+  // Points the headlight along the render camera. Called with the scene locked after the render
+  // pass set the camera.
+  void UpdateHeadlight(CCL_NS::Scene *scene);
+
   /* Blender's Camera Culling and Distance Culling: the ray visibility of a geometry instance and
    * whether it may be culled (its use_camera_cull / use_distance_cull object settings).
    * CullObjects() hides the culled ones for the render camera, after every sync. Lights are never
@@ -462,6 +798,22 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
                            bool cameraCull,
                            bool distanceCull);
   void CullObjects(CCL_NS::Scene *scene);
+
+  /* Point instancer prototypes with `count` instances may be one instance array object (render
+   * settings cycles:instance_arrays and cycles:instance_array_min, overridden by the env
+   * HD_CYCLES_INSTANCE_ARRAYS: 0 never, 1 from one instance), on devices whose BVH has them
+   * (Embree, OptiX, multi OptiX). The prototype checks its own conditions (HdCyclesGeometry). */
+  bool UseInstanceArray(size_t count) const;
+  // True when changed: the rprims must sync again
+  bool SetInstanceArrays(bool use, int minimum)
+  {
+    if (use == _instanceArrays && minimum == _instanceArrayMin) {
+      return false;
+    }
+    _instanceArrays = use;
+    _instanceArrayMin = minimum;
+    return true;
+  }
 
   // Simplify's Camera Culling and Distance Culling settings (final renders), read by CullObjects
   struct CullSettings {
@@ -529,6 +881,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   {
     return std::unique_lock(_aovBindingsMutex);
   }
+  // For the UI thread: not owned while the output driver writes
+  std::unique_lock<std::recursive_mutex> TryLockAovBindings() const
+  {
+    return std::unique_lock(_aovBindingsMutex, std::try_to_lock);
+  }
 
   PXR_NS::TfToken GetStageUpAxis() const
   {
@@ -559,6 +916,15 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return _aovBindings;
   }
 
+  // Calls fn with every binding under the short lock, so its render buffer can be used
+  template<typename Fn> void ForEachAovBinding(Fn &&fn) const
+  {
+    const std::lock_guard<std::mutex> lock(_aovBindingsReadMutex);
+    for (const PXR_NS::HdRenderPassAovBinding &aovBinding : _aovBindings) {
+      fn(aovBinding);
+    }
+  }
+
   // Whether every bound render buffer is converged
   bool AovBindingsConverged() const;
 
@@ -572,6 +938,19 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   // Whether the denoising the AOV bindings were last synced with changed (the pass modes depend
   // on it). Called with the scene locked, like SyncAovBindings.
   bool AovDenoiseChanged() const;
+
+  /* OptiX temporal denoising of frame sequences (cycles:denoising_temporal) and the frame it is
+   * for (houdini:frame rounded, INT_MIN when not set), from the render settings. */
+  std::atomic<bool> temporalDenoise = false;
+  std::atomic<int> temporalDenoiseFrame = INT_MIN;
+  /* Whether the temporal denoiser runs: final renders with the OptiX denoiser, a frame and no
+   * motion blur (no motion pass then). Warns once when it is on but cannot run. Called with the
+   * scene locked. */
+  bool UseTemporalDenoise() const;
+  /* Whether DLSS denoises this final render (cycles:denoising_dlss_final, the delegate keeps
+   * DLSS only then): its motion guides need the motion samples, and it keeps the history of the
+   * frame before. Warns once when that history cannot be used. Called with the scene locked. */
+  bool UseDlssFinal() const;
 
   // Primvar AOVs as (Cycles pass name, primvar name): every shader writes the primvar to the pass
   const std::vector<std::pair<std::string, std::string>> &GetPrimvarAovs() const
@@ -600,9 +979,24 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   // it is a Cycles pass (Karma's "st" is the UV pass), or a Karma geometry value shaders compute
   // (HdCyclesMaterial::IsGeometryAOV). Empty if none.
   static std::string GetPrimvar(const std::string &sourceName, const PXR_NS::TfToken &sourceType);
+  // Karma's stat:cputime and stat:indirectraycount, which Karma writes per sample: the output
+  // driver divides their Cycles pass (a sum) by the pixel's samples, from this sample count pass
+  static bool IsPerSampleAov(const PXR_NS::TfToken &sourceName);
+  const std::string &GetPerSampleCountPass() const
+  {
+    return _perSampleCountPass;
+  }
 
   // Name of the Cycles pass holding an AOV, which can be shared with other AOVs
   std::string GetPassName(const PXR_NS::TfToken &aovName) const;
+  // For Karma's `shadow;X` AOVs (whose GetPassName() is X's pass): the pass of `unoccluded;X`.
+  // Empty for other AOVs.
+  std::string GetLpeShadowUnoccludedPass(const PXR_NS::TfToken &aovName) const;
+  // Karma's `!X` AOVs, which the output driver writes as 1 - X
+  bool IsLpeNegated(const PXR_NS::TfToken &aovName) const;
+  // For Karma's `holdout;` AOVs in 4 channels: the pass of the holdout coverage, their alpha.
+  // Empty for other AOVs.
+  std::string GetLpeHoldoutCoveragePass(const PXR_NS::TfToken &aovName) const;
 
   // World material of a dome light ("inputs:cycles:light:world_material", empty for none), the
   // light's own shader and its rotation. UpdateScene() uses the material's shader as background
@@ -616,13 +1010,24 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     CCL_NS::Shader *lightShader;
     float exposure = 0.0f;
     float saturation = 1.0f;
+    // False for the material bound to another light: its shader, not a world
+    bool world = true;
+    // The light's sprim type, to sync it again when the material's shader is created
+    PXR_NS::TfToken sprimType;
   };
   void SetWorldMaterial(CCL_NS::Light *light, const WorldMaterial &world);
   void RemoveWorldMaterial(CCL_NS::Light *light);
-  // Stop using the shader of a material as world, before it is deleted
+  // Stop using the shader of a material as world or light shader, before it is deleted
   void ReleaseWorldShader(CCL_NS::Shader *shader);
   // The world of the dome light that uses the material as world, nullptr when no light does
   const WorldMaterial *GetWorldOf(const std::string &material) const;
+  // Whether a non-dome light uses the material as its shader
+  bool IsLightMaterial(const std::string &material) const;
+  // Sync again the non-dome lights using the material, once its shader exists
+  void DeferSyncLightsOf(const std::string &material);
+  // The shader of the material at a path, nullptr before its first sync. Scene locked.
+  CCL_NS::Shader *FindMaterialShader(const std::string &material) const;
+  void SetLightShader(CCL_NS::Light *light, CCL_NS::Shader *shader);
   // Scales the strength and the saturation of the Background nodes of a world shader graph
   static void AdjustWorld(CCL_NS::ShaderGraph *graph, float strength, float saturation);
   // Replaces the Dome Texture nodes of a world material's graph by a copy of its dome light's
@@ -657,6 +1062,76 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   /* Mark the render buffers as converged, unless ResetConverged() ran after `resets` was read:
    * it does not wait for the output driver's final write. */
   void MarkConverged(unsigned int resets);
+  /* The render's total time when the output driver first wrote pixels (Karma's ttfp stat),
+   * unless ResetConverged() ran after `resets` was read. Negative until then. */
+  void MarkFirstPixel(unsigned int resets, double totalTime);
+  double GetFirstPixelTime() const;
+
+  /* A checkpoint render product (husk's delegateRenderProducts): final renders save themselves
+   * to `path` every `interval` seconds (0: never), and with `resume` continue from a file whose
+   * render settings match. No path: off. */
+  struct Checkpoint {
+    std::string path;
+    double interval = 0.0;
+    bool resume = false;
+  };
+  void SetCheckpoint(const Checkpoint &checkpoint);
+  /* At each reset of a final render, before Session::reset, with the scene locked: `settings`
+   * (HdCyclesDelegate::GetCheckpointSettings) go into the checkpoints and must match to resume. */
+  void UpdateCheckpoint(const std::string &settings);
+  // After a final render finished: its checkpoint is no longer needed (Karma deletes it too)
+  void RemoveCheckpoint();
+
+  /* A deep render product (husk's delegateRenderProducts): final renders write a deep EXR to
+   * `path` (deep_output.cpp) from `slots` deep slots per pixel. No slots: off. */
+  struct DeepOutput {
+    std::string path;
+    int slots = 0;
+    float zTolerance = 1e-3f;
+    // Karma's DCM Z-Bias: absolute depth buckets when > 0
+    float zBias = 0.0f;
+    bool excludeHoldouts = false;
+    // Depth range of world volumes (nothing behind) in mean free paths
+    float worldDepth = 3.0f;
+    // Karma's DCM Of Size 3: colour opacity channels RA GA BA (all equal to A)
+    bool colorOpacity = false;
+    // husk's source / output colour space of the product or its first render var, else empty
+    std::string sourceColorSpace;
+    std::string outputColorSpace;
+  };
+  void SetDeepOutput(const DeepOutput &deep)
+  {
+    const std::lock_guard<std::mutex> lock(_deepMutex);
+    if (deep.slots != _deep.slots || deep.zTolerance != _deep.zTolerance ||
+        deep.zBias != _deep.zBias || deep.excludeHoldouts != _deep.excludeHoldouts ||
+        deep.worldDepth != _deep.worldDepth)
+    {
+      deepChanged = true;
+    }
+    _deep = deep;
+  }
+  DeepOutput GetDeepOutput() const
+  {
+    const std::lock_guard<std::mutex> lock(_deepMutex);
+    return _deep;
+  }
+  /* Set when the deep passes change: the render pass syncs the AOV bindings again. A new path
+   * per frame does not. */
+  std::atomic<bool> deepChanged = false;
+  // The deep slots of the passes, the sample count pass they are divided by and the beauty pass
+  // whose alpha gives shadow catchers their coverage (SyncAovBindings)
+  int GetDeepSlots() const
+  {
+    return _deepSlots;
+  }
+  const std::string &GetDeepSampleCountPass() const
+  {
+    return _deepSampleCountPass;
+  }
+  const std::string &GetDeepBeautyPass() const
+  {
+    return _deepBeautyPass;
+  }
 
   // With scene indices, Hydra only syncs a prim again when the scene changes it, not when the
   // render delegate marks it dirty. Changes only the delegate knows about request a sync here,
@@ -667,10 +1142,17 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void RequestMaterialResync(const std::string &material);
   // The materials RequestMaterialResync() asked for since the last call, for SendResync()
   std::set<std::string> TakeMaterialResyncs();
+  /* Geometry that got the default shader when its material was deleted (FlushDeletedNodes):
+   * Hydra may not sync its binding again when a material is back at that path (an undo) either,
+   * so the material's first sync asks SendResync() to. */
+  void RequestRebind(const std::string &material);
+  // The geometry RequestRebind() asked for since the last call, for SendResync()
+  std::set<std::string> TakeRebinds();
 
   /* Whether a viewport sync of an existing prim may skip it while the session thread holds the
    * scene lock, and sync it again later (DeferSync), like Blender's viewport sync: not in batch
-   * renders, not with HD_CYCLES_DEFER_SYNC=0, and not once deferred for 2 s already (since
+   * renders, only with HD_CYCLES_DEFER_SYNC=1, not before the resync scene index was found
+   * (resyncSceneIndexFound), and not once deferred for 2 s already (since
    * `deferredSince`, the time_dt() of the first deferral or 0), so edits do not retry forever. */
   bool CanDeferSync(double deferredSince) const;
   // Sync a prim again that skipped its sync (CanDeferSync), by SendResync(): an rprim for an
@@ -726,6 +1208,13 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::atomic<int64_t> lockWaitMaxUs = 0;
   // The OS thread id of the longest wait (NativeThreadId)
   std::atomic<unsigned long> lockWaitMaxThread = 0;
+  // HD_CYCLES_TIMING_LOCK: syncs that found the scene locked and were deferred (SceneLock), and
+  // syncs of deferred prims that ran again (CanDeferSync), since the last CommitResources
+  std::atomic<int> deferredSyncs = 0;
+  mutable std::atomic<int> deferredRetries = 0;
+  // HdCyclesDelegate::GetResyncSceneIndex() found the resync scene index, so a deferred sync can
+  // be sent again (CanDeferSync). Without it a deferred prim would wait for its next edit.
+  std::atomic<bool> resyncSceneIndexFound = false;
   // HD_CYCLES_TIMING_LOCK: how long geometry syncs held the scene lock since the last
   // CommitResources, indexed by CCL_NS::Geometry::Type (mesh, hair, volume, pointcloud), and how
   // many of them staged their arrays before taking it (HD_CYCLES_NARROW_SYNC_LOCK)
@@ -772,7 +1261,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   {
     const std::lock_guard<CCL_NS::thread_mutex> lock(_resyncMaterialIdsMutex);
     return resyncMaterials || resyncRprims || resyncPending || deferredPending ||
-           !_resyncMaterialIds.empty() || !_deferredSyncs.empty();
+           !_resyncMaterialIds.empty() || !_deferredSyncs.empty() || !_rebinds.empty();
   }
 
  private:
@@ -793,6 +1282,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   std::unordered_map<std::string, std::pair<PXR_NS::TfToken, PXR_NS::TfToken>> _lightLinks;
   std::unordered_map<std::string, PXR_NS::VtArray<PXR_NS::TfToken>> _categories;
+  // Link categories of the filters of each light, and the filter_link_bits bit of each category
+  std::unordered_map<std::string, std::vector<PXR_NS::TfToken>> _filterLinks;
+  std::map<PXR_NS::TfToken, int> _filterLinkBits;
   // Per prototype, not per instance: each distinct category list of its instances once, and
   // which one each instance has (none: all have the first). Instances from `count` on have only
   // those of the prototype.
@@ -810,9 +1302,12 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::set<PXR_NS::SdfPath> _karmaPriorityPrims;
   bool _dielectricDefaultAuthored = false;
   std::map<CCL_NS::Light *, WorldMaterial> _worldMaterials;
-  void SetLightShader(CCL_NS::Light *light, CCL_NS::Shader *shader);
   CCL_NS::Shader *GetWorldShader(CCL_NS::Light *light) const;
   CCL_NS::Shader *UpdateCombinedWorld(const std::vector<CCL_NS::Light *> &domes);
+  // Creates or deletes the Override Lighting headlight. Scene locked.
+  void UpdateHeadlightNode(CCL_NS::Scene *scene, bool enable);
+  // Creates, updates or deletes the studio HDRI world and its light. Scene locked.
+  void UpdateStudioLight(CCL_NS::Scene *scene, bool enable);
 
   struct WorldSource {
     std::shared_ptr<CCL_NS::ShaderGraph> graph;
@@ -822,6 +1317,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   // World materials with Dome Texture nodes: rebuilt when their dome light's shader changes
   std::set<std::string> _domeTextureMaterials;
   uint64_t _worldSourceVersion = 0;
+  /* UpdateScene: the scene has lights, or (without lights) emissive objects (HasEmissiveObjects),
+   * either of which turns off the grey default world. */
+  bool _haveLights = false;
+  bool _emissiveObjects = false;
   std::map<const CCL_NS::Light *, bool> _domeUseMis;
   void UpdateSun();
   struct Sun {
@@ -840,12 +1339,20 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::set<std::string> _resyncMaterialIds;
   // DeferSync(): prim and sprim type (empty for rprims). Rprims sync in parallel on TBB workers.
   std::vector<std::pair<PXR_NS::SdfPath, PXR_NS::TfToken>> _deferredSyncs;
-  // Guards _resyncMaterialIds and _deferredSyncs
+  // The geometry FlushDeletedNodes() unbound, by material path, and RequestRebind()
+  std::map<std::string, std::set<std::string>> _unboundGeometry;
+  std::set<std::string> _rebinds;
+  // Guards _resyncMaterialIds, _deferredSyncs, _unboundGeometry and _rebinds
   mutable CCL_NS::thread_mutex _resyncMaterialIdsMutex;
   const bool _ownCyclesSession;
   double _stageMetersPerUnit = 0.01;
   PXR_NS::GfMatrix4d _projectionMatrix = PXR_NS::GfMatrix4d(1.0);
   RenderCamera _renderCamera;
+  RenderWindow _renderWindow;
+  CCL_NS::int2 _focus = CCL_NS::make_int2(-1, -1);
+  unsigned int _focusVersion = 0;
+  CCL_NS::int2 _writtenSize = CCL_NS::make_int2(0, 0);
+  int _writtenSamples = 0;
   mutable CCL_NS::thread_mutex _projectionMutex;
   bool _viewport = false;
   /* The shutter is set from render settings (the application's thread, also while a sync runs)
@@ -858,12 +1365,22 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   int _motionSteps = 1;
   DicingSettings _dicing;
   mutable std::mutex _denoiseAovsMutex;
+  mutable std::mutex _deepMutex;
+  DeepOutput _deep;
+  int _deepSlots = 0;
+  std::string _deepSampleCountPass;
+  std::string _deepBeautyPass;
   std::vector<std::string> _denoiseAovs;
   /* The denoising the last SyncAovBindings applied: compared locally, the integrator modified
    * flags may clear before the render pass reads them. */
   bool _syncedUseDenoise = false;
   bool _syncedLightgroupDenoise = false;
   bool _syncedLightgroupWantsDenoise = false;
+  bool _syncedTemporalDenoise = false;
+  mutable bool _temporalDenoiseWarned = false;
+  bool _syncedDlssFinal = false;
+  mutable bool _dlssFinalWarned = false;
+  std::string _perSampleCountPass;
   mutable std::mutex _bakeMutex;
   BakeSettings _bake;
   std::vector<std::string> _bakeSourcePrims;
@@ -872,6 +1389,34 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::atomic<bool> _bakeShadowCatcher = false;
   mutable std::mutex _materialOverrideMutex;
   std::string _materialOverride;
+  FakeCausticsSettings _fakeCaustics;
+  OutlineSettings _outlines;
+  std::set<PXR_NS::SdfPath> _fakeCausticsPrims;
+  PXR_NS::VtValue _karmaCurveStyle;
+  PXR_NS::VtValue _karmaPointStyle;
+  std::atomic<int> _overrideLighting = 0;
+  std::atomic<int> _viewportLighting = 0;
+  // The session's distant light of Override Lighting Headlight, nullptr in the other modes
+  CCL_NS::Object *_headlight = nullptr;
+  // The studio HDRI: settings, the settings its nodes were made with, its world and its light
+  StudioLight _studioLight;
+  StudioLight _studioBuilt;
+  CCL_NS::Shader *_studioWorld = nullptr;
+  CCL_NS::Object *_studioObject = nullptr;
+  // The light mix: on, weights, their version and the version shown
+  std::atomic<bool> _lightMix = false;
+  mutable std::mutex _lightMixMutex;
+  std::map<std::string, float> _lightMixWeights;
+  unsigned int _lightMixVersion = 0;
+  unsigned int _lightMixApplied = 0;
+  // When the weights last changed (time_dt)
+  double _lightMixEditTime = 0.0;
+  /* The weights given to the lights (those != 1 of groups of lights only), the weights they came
+   * from, the ones the current render uses, and whether the lights still have to sync them. */
+  std::map<std::string, float> _lightMixScene;
+  std::map<std::string, float> _lightMixSceneSource;
+  std::map<std::string, float> _lightMixRendered;
+  bool _lightMixLightsPending = false;
   mutable std::mutex _materialWarningsMutex;
   /* The warnings of the last sync of a material. */
   struct MaterialWarnings {
@@ -888,12 +1433,28 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   double _framesPerSecond = 0.0;
   std::optional<bool> _transparentBackground;
   mutable std::recursive_mutex _aovBindingsMutex;
-  // Guards _aovBindings, _displayAovBinding and _convergedResets (see LockAovBindings)
+  // Guards _aovBindings, _displayAovBinding, _convergedResets and _firstPixelTime (see
+  // LockAovBindings)
   mutable std::mutex _aovBindingsReadMutex;
+  // The checkpoint, also read by the session thread (Session::checkpoint_cb)
+  std::mutex _checkpointMutex;
+  Checkpoint _checkpoint;
+  std::string _checkpointSettings;
+  CCL_NS::DenoiseParams _checkpointDenoise;
+  // This render wrote its own checkpoint: no longer resume from the file
+  bool _checkpointWritten = false;
   unsigned int _convergedResets = 0;
+  double _firstPixelTime = -1.0;
   PXR_NS::HdRenderPassAovBindingVector _aovBindings;
   std::unordered_map<PXR_NS::TfToken, std::string, PXR_NS::TfToken::HashFunctor> _passNames;
+  std::unordered_map<PXR_NS::TfToken, std::string, PXR_NS::TfToken::HashFunctor>
+      _lpeShadowUnoccluded;
+  std::unordered_set<PXR_NS::TfToken, PXR_NS::TfToken::HashFunctor> _lpeNegated;
+  std::unordered_map<PXR_NS::TfToken, std::string, PXR_NS::TfToken::HashFunctor>
+      _lpeHoldoutCoverage;
   std::vector<std::pair<std::string, std::string>> _primvarAovs;
+  /* The AOV passes (type, name) the shaders were last built for, none before the first sync. */
+  std::optional<std::vector<std::pair<int, std::string>>> _aovPassLayout;
   std::map<PXR_NS::SdfPath, std::pair<bool, std::vector<std::pair<std::string, std::string>>>>
       _renderSettingsPrimvarAovs;
   // Render settings prim: (active, has a motion pass)
@@ -919,11 +1480,21 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   uint64_t _cullPass = 0;
   // Written and read with the scene locked
   CullSettings _culling;
+  // UseInstanceArray()
+  bool _instanceArrays = true;
+  int _instanceArrayMin = 1024;
   CCL_NS::set<CCL_NS::Object *> _deletedObjects;
   CCL_NS::set<CCL_NS::Geometry *> _deletedGeometry;
-  CCL_NS::set<CCL_NS::Shader *> _deletedShaders;
+  // With their name when deleted: the path of their material
+  std::map<CCL_NS::Shader *, std::string> _deletedShaders;
+
+  /* Scene node counts at the end of the last UpdateScene(), to see additions. */
+  size_t _lastObjectCount = 0;
+  size_t _lastGeometryCount = 0;
 
   void FlushDeletedNodes();
+  /* Puts the geometry and objects in a reproducible order (prim path, instance). */
+  void SortSceneNodes();
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

@@ -29,6 +29,10 @@ enum CustomPrimitiveHitKind {
   CUSTOM_PRIMITIVE_HIT_KIND_POINT,
 };
 
+/* Payload registers 2 and 3 of a Gaussian splat peel query: no pointer packs to this pair. Ray
+ * flags cannot mark the query, optixTraverse() drops them for the intersection program. */
+#define GSPLAT_PEEL_PAYLOAD_MARKER 0x5a1a7c0du
+
 template<typename T> ccl_device_forceinline T *get_payload_ptr_0()
 {
   return pointer_unpack_from_uint<T>(optixGetPayload_0(), optixGetPayload_1());
@@ -46,19 +50,26 @@ template<typename T> ccl_device_forceinline T *get_payload_ptr_6()
 ccl_device_forceinline int get_object_id()
 {
 #ifdef __OBJECT_MOTION__
-  /* Always get the instance ID from the TLAS
-   * There might be a motion transform node between TLAS and BLAS which does not have one. */
-  return optixGetInstanceIdFromHandle(optixGetTransformListHandle(0));
+  /* Get the instance ID from the instance of the object: the last transform, or the one before it
+   * when there is a motion transform node between the instance and the BLAS, which has no ID.
+   * A split top level (KERNEL_FEATURE_TOP_LEVEL_SPLIT) puts a chunk instance before it. */
+  const uint last = optixGetTransformListSize() - 1;
+  OptixTraversableHandle handle = optixGetTransformListHandle(last);
+  if (optixGetTransformTypeFromHandle(handle) != OPTIX_TRANSFORM_TYPE_INSTANCE) {
+    handle = optixGetTransformListHandle(last - 1);
+  }
+  return optixGetInstanceIdFromHandle(handle);
 #else
   return optixGetInstanceId();
 #endif
 }
 
-ccl_device_forceinline Intersection get_intersection()
+/* The hit of a trace that starts t_shift behind the ray origin (optix_ray_t_shift). */
+ccl_device_forceinline Intersection get_intersection(const float t_shift)
 {
   Intersection isect;
 
-  isect.t = optixGetRayTmax();
+  isect.t = max(optixGetRayTmax() - t_shift, 0.0f);
   isect.prim = optixGetPrimitiveIndex();
   isect.object = get_object_id();
 
@@ -67,7 +78,7 @@ ccl_device_forceinline Intersection get_intersection()
     const float2 barycentrics = optixGetTriangleBarycentrics();
     isect.u = barycentrics.x;
     isect.v = barycentrics.y;
-    isect.type = kernel_data_fetch(objects, isect.object).primitive_type;
+    isect.type = kernel_object(isect.object).primitive_type;
   }
 #ifdef __HAIR__
   else if (optixGetHitKind() != CUSTOM_PRIMITIVE_HIT_KIND_POINT) {
@@ -83,9 +94,11 @@ ccl_device_forceinline Intersection get_intersection()
   else {
     /* Point. */
     kernel_assert(optixGetHitKind() == CUSTOM_PRIMITIVE_HIT_KIND_POINT);
+    /* The distance from the true ray origin, see __intersection__point. */
+    isect.t = __uint_as_float(optixGetAttribute_0());
     isect.u = 0.0f;
     isect.v = 0.0f;
-    isect.type = kernel_data_fetch(objects, isect.object).primitive_type;
+    isect.type = kernel_object(isect.object).primitive_type;
   }
 
   return isect;
@@ -118,14 +131,30 @@ extern "C" __global__ void __anyhit__kernel_optix_local_hit()
 
 #ifdef __BVH_LOCAL__
   const int object = get_object_id();
-  if (object != optixGetPayload_4() /* local_object */) {
+  /* local_object, or with bit 31 set the trace set mask (see scene_intersect_local). */
+  const uint local_object_or_mask = optixGetPayload_4();
+  const bool use_trace_sets = (local_object_or_mask & 0x80000000u) != 0;
+  if (use_trace_sets) {
+    /* Only intersect with members of the trace sets, and the local object, which p4 cannot hold
+     * as well, so scene_intersect_local stores it in the hit record. */
+    if (!(kernel_data_fetch(object_trace_sets, object).x & local_object_or_mask & 0x7fffffffu)) {
+      const LocalIntersection *const local_isect_self = get_payload_ptr_2<LocalIntersection>();
+      if (local_isect_self == nullptr || object != local_isect_self->local_object) {
+        return optixIgnoreIntersection();
+      }
+    }
+  }
+  else if (object != local_object_or_mask) {
     /* Only intersect with matching object. */
     return optixIgnoreIntersection();
   }
 
   const int prim = optixGetPrimitiveIndex();
   ccl_private Ray *const ray = get_payload_ptr_6<Ray>();
-  if (intersection_skip_self_local(ray->self, prim)) {
+  /* Instances of one mesh share primitive indices, so trace sets also compare the object. */
+  if (use_trace_sets ? intersection_skip_self(ray->self, object, prim) :
+                       intersection_skip_self_local(ray->self, prim))
+  {
     return optixIgnoreIntersection();
   }
 
@@ -150,14 +179,14 @@ extern "C" __global__ void __anyhit__kernel_optix_local_hit()
   isect->t = isect_t;
   isect->prim = prim;
   isect->object = get_object_id();
-  isect->type = kernel_data_fetch(objects, isect->object).primitive_type;
+  isect->type = kernel_object(isect->object).primitive_type;
 
   const float2 barycentrics = optixGetTriangleBarycentrics();
   isect->u = barycentrics.x;
   isect->v = barycentrics.y;
 
   /* Record geometric normal. */
-  const int position_offset = kernel_data_fetch(objects, object).position_offset;
+  const int position_offset = kernel_object(object).position_offset;
   const packed_uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
   const float3 tri_a = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
   const float3 tri_b = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
@@ -170,6 +199,42 @@ extern "C" __global__ void __anyhit__kernel_optix_local_hit()
 #endif
 }
 
+/* OptiX reports no hit at t == tmin, the other devices do (t >= tmin). A ray leaving a surface
+ * that touches another one (a subsurface exit through the face of an object resting on the
+ * ground, or a shadow ray from it) would pass through it. So scene_intersect,
+ * scene_intersect_shadow and scene_intersect_shadow_all start such rays this far behind their
+ * origin, and the any-hit drops the hits behind the true origin. */
+ccl_device_forceinline float optix_ray_t_shift(const ccl_private Ray *ray)
+{
+  return (ray->self.prim != PRIM_NONE && ray->tmin == 0.0f) ?
+             1e-5f * reduce_max(fabs(ray->P)) :
+             0.0f;
+}
+
+/* Whether the current hit lies behind the true origin of a trace that starts behind it
+ * (optix_ray_t_shift), which the other devices do not report: their depth test for triangles,
+ * the distance for built-in curves. Custom primitives are intersected from the true origin
+ * (optix_custom_ray_origin). */
+ccl_device_forceinline bool optix_hit_behind_origin(const ccl_private Ray *ray, const int object)
+{
+  const float t_shift = optix_ray_t_shift(ray);
+  /* Not near the origin, or a trace that starts at it (a Gaussian splat peel query). */
+  if (!(optixGetRayTmax() < 2.0f * t_shift) || isequal(optixGetWorldRayOrigin(), ray->P)) {
+    return false;
+  }
+  if (optixIsTriangleHit()) {
+    const packed_uint3 tri_vindex = kernel_data_fetch(tri_vindex, optixGetPrimitiveIndex());
+    const int position_offset = kernel_object(object).position_offset;
+    const float3 tri_a = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
+    const float3 tri_b = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
+    const float3 tri_c = kernel_data_fetch(tri_verts, position_offset + tri_vindex.z);
+    const float3 Ng = cross(tri_b - tri_a, tri_c - tri_a);
+    const float3 P = optixTransformPointFromWorldToObjectSpace(ray->P);
+    return dot(tri_a - P, Ng) / dot(optixGetObjectRayDirection(), Ng) < 0.0f;
+  }
+  return optixGetPrimitiveType() != OPTIX_PRIMITIVE_TYPE_CUSTOM && optixGetRayTmax() < t_shift;
+}
+
 extern "C" __global__ void __anyhit__kernel_optix_shadow_all_hit()
 {
 #ifdef __TRANSPARENT_SHADOWS__
@@ -179,7 +244,12 @@ extern "C" __global__ void __anyhit__kernel_optix_shadow_all_hit()
   const uint ray_visibility = optixGetPayload_4();
   ccl_private Ray *const ray = get_payload_ptr_6<Ray>();
 
-  Intersection isect = get_intersection();
+  /* The trace starts behind the ray origin (scene_intersect_shadow_all). */
+  if (optix_hit_behind_origin(ray, get_object_id())) {
+    optixIgnoreIntersection();
+    return;
+  }
+  const Intersection isect = get_intersection(optix_ray_t_shift(ray));
   if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_ALL>(
           kg, payload->state, *payload, ray->self, ray_visibility, isect))
   {
@@ -235,7 +305,7 @@ extern "C" __global__ void __anyhit__kernel_optix_visibility_test()
   const uint object = get_object_id();
   const uint visibility = optixGetPayload_4();
 #ifdef __VISIBILITY_FLAG__
-  if ((kernel_data_fetch(objects, object).visibility & visibility) == 0) {
+  if ((kernel_object(object).visibility & visibility) == 0) {
     return optixIgnoreIntersection();
   }
 #endif
@@ -252,6 +322,11 @@ extern "C" __global__ void __anyhit__kernel_optix_visibility_test()
 #endif
 
   ccl_private Ray *const ray = get_payload_ptr_6<Ray>();
+
+  /* The trace starts behind the ray origin (scene_intersect, scene_intersect_shadow). */
+  if (optix_hit_behind_origin(ray, object)) {
+    return optixIgnoreIntersection();
+  }
 
   if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
 #ifdef __SHADOW_LINKING__
@@ -288,7 +363,7 @@ extern "C" __global__ void __closesthit__kernel_optix_hit()
     optixSetPayload_1(__float_as_uint(barycentrics.x));
     optixSetPayload_2(__float_as_uint(barycentrics.y));
     optixSetPayload_3(prim);
-    optixSetPayload_5(kernel_data_fetch(objects, object).primitive_type);
+    optixSetPayload_5(kernel_object(object).primitive_type);
   }
   else if (optixGetHitKind() != CUSTOM_PRIMITIVE_HIT_KIND_POINT) {
     const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
@@ -299,14 +374,33 @@ extern "C" __global__ void __closesthit__kernel_optix_hit()
   }
   else {
     kernel_assert(optixGetHitKind() == CUSTOM_PRIMITIVE_HIT_KIND_POINT);
-    optixSetPayload_1(0);
+    /* The distance from the true ray origin, see __intersection__point. */
+    optixSetPayload_1(optixGetAttribute_0());
     optixSetPayload_2(0);
     optixSetPayload_3(prim);
-    optixSetPayload_5(kernel_data_fetch(objects, object).primitive_type);
+    optixSetPayload_5(kernel_object(object).primitive_type);
   }
 }
 
 /* Custom primitive intersection functions. */
+
+#if defined(__HAIR__) || defined(__POINTCLOUD__)
+/* Rays leaving a surface start behind their origin (optix_ray_t_shift()). Custom primitives
+ * are intersected from the true origin instead, like on the other devices, so that hits behind
+ * it are not reported. Returns the object space origin and the shift, zero for traces that start
+ * at the ray origin (local, volume and Gaussian splat peel traces). */
+ccl_device_forceinline float optix_custom_ray_origin(ccl_private float3 *ray_P)
+{
+  const ccl_private Ray *ray = get_payload_ptr_6<Ray>();
+  if (isequal(optixGetWorldRayOrigin(), ray->P)) {
+    *ray_P = optixGetObjectRayOrigin();
+    return 0.0f;
+  }
+  /* Not the trace origin moved back: that would round the position of surfaces touching it. */
+  *ray_P = optixTransformPointFromWorldToObjectSpace(ray->P);
+  return optix_ray_t_shift(ray);
+}
+#endif
 
 #ifdef __HAIR__
 ccl_device_inline void optix_intersection_curve(const int prim, const int type)
@@ -315,12 +409,13 @@ ccl_device_inline void optix_intersection_curve(const int prim, const int type)
 
 #  ifdef __VISIBILITY_FLAG__
   const uint visibility = optixGetPayload_4();
-  if ((kernel_data_fetch(objects, object).visibility & visibility) == 0) {
+  if ((kernel_object(object).visibility & visibility) == 0) {
     return;
   }
 #  endif
 
-  const float3 ray_P = optixGetObjectRayOrigin();
+  float3 ray_P;
+  const float t_shift = optix_custom_ray_origin(&ray_P);
   const float3 ray_D = optixGetObjectRayDirection();
   const float ray_tmin = optixGetRayTmin();
 
@@ -331,11 +426,11 @@ ccl_device_inline void optix_intersection_curve(const int prim, const int type)
 #  endif
 
   Intersection isect;
-  isect.t = optixGetRayTmax();
+  isect.t = optixGetRayTmax() - t_shift;
 
   if (curve_intersect(nullptr, &isect, ray_P, ray_D, ray_tmin, isect.t, object, prim, time, type))
   {
-    optixReportIntersection(isect.t,
+    optixReportIntersection(isect.t + t_shift,
                             CUSTOM_PRIMITIVE_HIT_KIND_CURVE,
                             __float_as_int(isect.u),  /* Attribute_0 */
                             __float_as_int(isect.v)); /* Attribute_1 */
@@ -358,16 +453,17 @@ extern "C" __global__ void __intersection__point()
 {
   const int prim = optixGetPrimitiveIndex();
   const int object = get_object_id();
-  const int type = kernel_data_fetch(objects, object).primitive_type;
+  const int type = kernel_object(object).primitive_type;
 
 #  ifdef __VISIBILITY_FLAG__
   const uint visibility = optixGetPayload_4();
-  if ((kernel_data_fetch(objects, object).visibility & visibility) == 0) {
+  if ((kernel_object(object).visibility & visibility) == 0) {
     return;
   }
 #  endif
 
-  const float3 ray_P = optixGetObjectRayOrigin();
+  float3 ray_P;
+  const float t_shift = optix_custom_ray_origin(&ray_P);
   const float3 ray_D = optixGetObjectRayDirection();
   const float ray_tmin = optixGetRayTmin();
 
@@ -376,13 +472,48 @@ extern "C" __global__ void __intersection__point()
    * the original Cycles Ray in payload registers 6/7. */
   const float time = get_payload_ptr_6<Ray>()->time;
 
+#  if defined(__GSPLATS__)
+  if (type & PRIMITIVE_GSPLAT) {
+    const uint ray_visibility = optixGetPayload_4();
+    if (optixGetPayload_2() == GSPLAT_PEEL_PAYLOAD_MARKER &&
+        optixGetPayload_3() == ~GSPLAT_PEEL_PAYLOAD_MARKER)
+    {
+      /* Peel query: record, and once the buffer is full accept a hit at its last splat so the
+       * traversal culls what is behind it. */
+      GSplatPeelBuffer *buffer = get_payload_ptr_0<GSplatPeelBuffer>();
+      if (gsplat_peel_record(nullptr,
+                             *buffer,
+                             ray_P,
+                             ray_D,
+                             ray_tmin,
+                             optixGetRayTmax(),
+                             ray_visibility,
+                             object,
+                             prim,
+                             time,
+                             type))
+      {
+        optixReportIntersection(buffer->t[GSPLAT_PEEL_SIZE - 1], CUSTOM_PRIMITIVE_HIT_KIND_POINT);
+      }
+      return;
+    }
+    /* Depth-peeled splats are composited by scene_intersect_gsplat_peel_optix() instead. */
+    if (gsplat_peel_object(nullptr, object, ray_visibility)) {
+      return;
+    }
+  }
+#  endif
+
   Intersection isect;
-  isect.t = optixGetRayTmax();
+  isect.t = optixGetRayTmax() - t_shift;
 
   if (point_or_gsplat_intersect(
           nullptr, &isect, ray_P, ray_D, ray_tmin, isect.t, object, prim, time, type))
   {
-    optixReportIntersection(isect.t, CUSTOM_PRIMITIVE_HIT_KIND_POINT);
+    /* Shading computes the position from the distance, so pass the distance from the true
+     * origin: removing the shift again would round it. */
+    optixReportIntersection(
+        isect.t + t_shift, CUSTOM_PRIMITIVE_HIT_KIND_POINT, __float_as_uint(isect.t));
   }
 }
 #endif
@@ -415,11 +546,14 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
     ray_flags |= OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
   }
 
+  /* Start rays leaving a surface behind their origin, see optix_ray_t_shift(). */
+  const float t_shift = optix_ray_t_shift(ray);
+
   optixTrace(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
-             ray->P,
+             ray->P - t_shift * ray->D,
              ray->D,
              ray->tmin,
-             ray->tmax,
+             ray->tmax + t_shift,
              ray->time,
              ray_mask,
              ray_flags,
@@ -435,12 +569,19 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
              p6,
              p7);
 
-  isect->t = __uint_as_float(p0);
+  isect->t = max(__uint_as_float(p0) - t_shift, 0.0f);
   isect->u = __uint_as_float(p1);
   isect->v = __uint_as_float(p2);
   isect->prim = p3;
   isect->object = p4;
   isect->type = p5;
+#ifdef __POINTCLOUD__
+  if (p5 & PRIMITIVE_ANY_POINT) {
+    /* The distance from the true origin (__closesthit__kernel_optix_hit). */
+    isect->t = __uint_as_float(p1);
+    isect->u = 0.0f;
+  }
+#endif
 
   return p5 != PRIMITIVE_NONE;
 }
@@ -470,11 +611,14 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
     ray_flags |= OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
   }
 
+  /* Start rays leaving a surface behind their origin, see optix_ray_t_shift(). */
+  const float t_shift = optix_ray_t_shift(ray);
+
   optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
-                ray->P,
+                ray->P - t_shift * ray->D,
                 ray->D,
                 ray->tmin,
-                ray->tmax,
+                ray->tmax + t_shift,
                 ray->time,
                 ray_mask,
                 ray_flags,
@@ -493,6 +637,51 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
   return optixHitObjectIsHit();
 }
 
+#if defined(__POINTCLOUD__) && defined(__GSPLATS__)
+ccl_device_intersect void scene_intersect_gsplat_peel_optix(const ccl_private Ray *ray,
+                                                            const uint visibility,
+                                                            ccl_private GSplatPeelBuffer *buffer)
+{
+  /* Note: some registers have hardcoded meaning.
+   * Be careful when changing the values here. See the note at the top of this file for more
+   * details. The any-hit program of PG_HITD skips self intersections, so a triangle is only
+   * accepted at the end of the segment. */
+  uint p0 = pointer_pack_to_uint_0(buffer);
+  uint p1 = pointer_pack_to_uint_1(buffer);
+  uint p2 = GSPLAT_PEEL_PAYLOAD_MARKER;
+  uint p3 = ~GSPLAT_PEEL_PAYLOAD_MARKER;
+  uint p4 = visibility;
+  uint p5 = PRIMITIVE_NONE;
+  uint p6 = pointer_pack_to_uint_0(ray);
+  uint p7 = pointer_pack_to_uint_1(ray);
+
+  uint ray_mask = visibility & 0xFF;
+  if (0 == ray_mask && (visibility & ~0xFF) != 0) {
+    ray_mask = 0xFF;
+  }
+
+  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+                ray->P,
+                ray->D,
+                ray->tmin,
+                ray->tmax,
+                ray->time,
+                ray_mask,
+                OPTIX_RAY_FLAG_ENFORCE_ANYHIT,
+                0, /* SBT offset for PG_HITD */
+                0,
+                0,
+                p0,
+                p1,
+                p2,
+                p3,
+                p4,
+                p5,
+                p6,
+                p7);
+}
+#endif
+
 #ifdef __BVH_LOCAL__
 template<bool single_hit = false>
 ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
@@ -500,8 +689,20 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
                                                 ccl_private LocalIntersection *local_isect,
                                                 const int local_object,
                                                 ccl_private uint *lcg_state,
-                                                const int max_hits)
+                                                const int max_hits,
+                                                const uint trace_set_mask = 0)
 {
+  if (local_isect) {
+    local_isect->num_hits = 0; /* Initialize hit count to zero. */
+    /* Trace sets: the any-hit also accepts this object. Without local_isect (no hit records),
+     * a trace set query hits the members only, so callers pass OBJECT_NONE there. */
+    local_isect->local_object = local_object;
+  }
+  if (trace_set_mask && !kernel_data.bvh.have_trace_sets) {
+    /* No object is in a trace set (object_trace_sets is empty). */
+    return false;
+  }
+
   /* Note: some registers have hardcoded meaning.
    * Be careful when changing the values here. See the note at the top of this file for more
    * details. */
@@ -509,16 +710,13 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
   uint p1 = pointer_pack_to_uint_1(lcg_state);
   uint p2 = pointer_pack_to_uint_0(local_isect);
   uint p3 = pointer_pack_to_uint_1(local_isect);
-  uint p4 = local_object;
+  /* No payload register is free: bit 31 tells the any-hit that p4 is a trace set mask. */
+  uint p4 = trace_set_mask ? (0x80000000u | trace_set_mask) : uint(local_object);
   uint p6 = pointer_pack_to_uint_0(ray);
   uint p7 = pointer_pack_to_uint_1(ray);
 
   /* Is set to zero on miss or if ray is aborted, so can be used as return value. */
   uint p5 = max_hits;
-
-  if (local_isect) {
-    local_isect->num_hits = 0; /* Initialize hit count to zero. */
-  }
   optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
                 ray->P,
                 ray->D,
@@ -567,11 +765,14 @@ ccl_device_intersect void scene_intersect_shadow_all_optix(
     ray_mask = 0xFF;
   }
 
+  /* Start rays leaving a surface behind their origin, see optix_ray_t_shift(). */
+  const float t_shift = optix_ray_t_shift(ray);
+
   optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
-                ray->P,
+                ray->P - t_shift * ray->D,
                 ray->D,
                 ray->tmin,
-                ray->tmax,
+                ray->tmax + t_shift,
                 ray->time,
                 ray_mask,
                 /* Need to always call into __anyhit__kernel_optix_shadow_all_hit. */

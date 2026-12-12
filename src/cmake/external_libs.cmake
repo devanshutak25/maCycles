@@ -31,6 +31,15 @@ if(WITH_USD)
   endif()
 endif()
 
+if(WITH_CYCLES_PTEX)
+  if(PTEX_INCLUDE_DIR AND PTEX_LIBRARY AND EXISTS "${PTEX_INCLUDE_DIR}/Ptexture.h")
+    message(STATUS "Found Ptex: ${PTEX_LIBRARY}")
+  else()
+    message(STATUS "Ptex not found (PTEX_INCLUDE_DIR, PTEX_LIBRARY), disabling WITH_CYCLES_PTEX")
+    set(WITH_CYCLES_PTEX OFF)
+  endif()
+endif()
+
 ###########################################################################
 # Precompiled libraries detection
 #
@@ -115,7 +124,8 @@ if(EXISTS ${_cycles_lib_dir} AND WITH_LIBS_PRECOMPILED)
   _set_default(VULKAN_ROOT_DIR "${_cycles_lib_dir}/vulkan")
   _set_default(ZLIB_ROOT "${_cycles_lib_dir}/zlib")
   _set_default(ZSTD_ROOT_DIR "${_cycles_lib_dir}/zstd")
-  if(WIN32)
+  # Older Windows libraries name the folder level_zero, current ones level-zero.
+  if(WIN32 AND EXISTS ${_cycles_lib_dir}/level_zero)
     set(LEVEL_ZERO_ROOT_DIR ${_cycles_lib_dir}/level_zero)
   else()
     set(LEVEL_ZERO_ROOT_DIR ${_cycles_lib_dir}/level-zero)
@@ -935,7 +945,10 @@ if(DEFINED SYCL_ROOT_DIR AND _cycles_bundle_sycl)
   unset(_sycl_runtime_libraries)
 endif()
 
-if(WIN32 AND DEFINED LEVEL_ZERO_ROOT_DIR AND _cycles_bundle_sycl)
+# Not for Houdini: the Intel graphics driver installs ze_loader.dll in System32, which Windows
+# finds before the plugin's PATH entry, and on machines without that driver the bundled loader
+# crashed in zeInitDrivers when the oneAPI device was enumerated.
+if(WIN32 AND DEFINED LEVEL_ZERO_ROOT_DIR AND _cycles_bundle_sycl AND NOT HOUDINI_FOUND)
   file(GLOB _ze_runtime_libraries ${LEVEL_ZERO_ROOT_DIR}/bin/*.dll)
   foreach(_bundled_lib ${_ze_runtime_libraries})
     if(${_bundled_lib} MATCHES "_d.dll$")
@@ -1113,6 +1126,7 @@ if(WIN32)
 elseif(APPLE)
   if(HOUDINI_FOUND)
     set(PLATFORM_LIB_INSTALL_DIR "houdini/lib")
+    list(APPEND CMAKE_INSTALL_RPATH "@loader_path/../../lib")
   else()
     set(PLATFORM_LIB_INSTALL_DIR "lib")
   endif()
@@ -1133,6 +1147,7 @@ elseif(APPLE)
 elseif(UNIX)
   if(HOUDINI_FOUND)
     set(PLATFORM_LIB_INSTALL_DIR "houdini/lib")
+    list(APPEND CMAKE_INSTALL_RPATH "$ORIGIN/../../lib")
   else()
     set(PLATFORM_LIB_INSTALL_DIR "lib")
   endif()

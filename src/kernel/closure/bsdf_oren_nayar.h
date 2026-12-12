@@ -15,6 +15,8 @@ struct OrenNayarParam {
   float roughness;
   float a;
   float b;
+  /* MaterialX's qualitative model without energy compensation (bsdf_oren_nayar_param). */
+  int qualitative;
   Spectrum multiscatter_term;
 };
 
@@ -49,12 +51,12 @@ ccl_device_inline float bsdf_oren_nayar_G(const float cosTheta)
          2.0f / 3.0f * (sinTheta / cosTheta) * (1.0f - sqr(sinTheta) * sinTheta);
 }
 
-ccl_device Spectrum bsdf_oren_nayar_get_intensity(const ccl_private OrenNayarBsdf *bsdf,
-                                                  const float3 n,
-                                                  const float3 v,
-                                                  const float3 l)
+/* Value times the cosine, without the closure weight. Also used by the base of the layered BSDF. */
+ccl_device_inline Spectrum bsdf_oren_nayar_intensity(const OrenNayarParam param,
+                                                     const float3 n,
+                                                     const float3 v,
+                                                     const float3 l)
 {
-  const OrenNayarParam param = bsdf->param;
   const float nl = max(dot(n, l), 0.0f);
   if (param.b <= 0.0f) {
     return make_spectrum(nl * M_1_PI_F);
@@ -65,8 +67,14 @@ ccl_device Spectrum bsdf_oren_nayar_get_intensity(const ccl_private OrenNayarBsd
   if (t > 0.0f) {
     t /= max(nl, nv) + FLT_MIN;
   }
+  else if (param.qualitative) {
+    t = 0.0f;
+  }
 
   const float single_scatter = param.a + param.b * t;
+  if (param.qualitative) {
+    return make_spectrum(nl * single_scatter);
+  }
 
   const float El = param.a * M_PI_F + param.b * bsdf_oren_nayar_G(nl);
   const Spectrum multi_scatter = param.multiscatter_term * (1.0f - El);
@@ -74,10 +82,30 @@ ccl_device Spectrum bsdf_oren_nayar_get_intensity(const ccl_private OrenNayarBsd
   return nl * (make_spectrum(single_scatter) + multi_scatter);
 }
 
+ccl_device Spectrum bsdf_oren_nayar_get_intensity(const ccl_private OrenNayarBsdf *bsdf,
+                                                  const float3 n,
+                                                  const float3 v,
+                                                  const float3 l)
+{
+  return bsdf_oren_nayar_intensity(bsdf->param, n, v, l);
+}
+
 ccl_device_inline OrenNayarParam bsdf_oren_nayar_param(const Spectrum color,
                                                        const float nv,
-                                                       const float roughness)
+                                                       const float roughness,
+                                                       const bool energy_compensation = true)
 {
+  if (!energy_compensation) {
+    /* MaterialX's oren_nayar_diffuse_bsdf without energy compensation (mx_oren_nayar_diffuse):
+     * the qualitative Oren-Nayar model, not Fujii's, and no multiple scattering term. */
+    const float sigma2 = sqr(roughness);
+    return {/* .roughness = */ roughness,
+            /* .a = */ M_1_PI_F * (1.0f - 0.5f * sigma2 / (sigma2 + 0.33f)),
+            /* .b = */ M_1_PI_F * 0.45f * sigma2 / (sigma2 + 0.09f),
+            /* .qualitative = */ 1,
+            /* .multiscatter_term = */ zero_spectrum()};
+  }
+
   const float sigma = saturatef(roughness);
   const float a = 1.0f / (M_PI_F + sigma * (M_PI_2_F - 2.0f / 3.0f));
   const float b = sigma * a;
@@ -92,6 +120,7 @@ ccl_device_inline OrenNayarParam bsdf_oren_nayar_param(const Spectrum color,
   return {/* .roughness = */ roughness,
           /* .a = */ a,
           /* .b = */ b,
+          /* .qualitative = */ 0,
           /* .multiscatter_term = */ Ems * (1.0f - Ev)};
 }
 
@@ -99,14 +128,16 @@ ccl_device void bsdf_oren_nayar_setup(ccl_private ShaderData *sd,
                                       const float3 N,
                                       const Spectrum weight,
                                       const float roughness,
-                                      const Spectrum color)
+                                      const Spectrum color,
+                                      const bool energy_compensation = true)
 {
   ccl_private OrenNayarBsdf *bsdf = (ccl_private OrenNayarBsdf *)bsdf_alloc(
       sd, sizeof(OrenNayarBsdf), weight);
   if (bsdf) {
     bsdf->N = N;
     bsdf->type = CLOSURE_BSDF_OREN_NAYAR_ID;
-    bsdf->param = bsdf_oren_nayar_param(color, dot(bsdf->N, sd->wi), roughness);
+    bsdf->param = bsdf_oren_nayar_param(
+        color, dot(bsdf->N, sd->wi), roughness, energy_compensation);
     sd->runtime_flag |= SR_BSDF | SR_BSDF_HAS_EVAL;
   }
 }

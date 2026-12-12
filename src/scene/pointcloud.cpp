@@ -29,6 +29,24 @@ void PointCloud::Point::bounds_grow(const packed_float3 *points,
   bounds.grow(P, radius[index]);
 }
 
+BoundBox PointCloud::gsplat_bounds(const size_t i) const
+{
+  const float3 P = attributes.find(ATTR_STD_POSITION)->data<packed_float3>()[i];
+  const float radius = attributes.find(ATTR_STD_RADIUS)->data<float>()[i];
+  const float3 scale = fabs(
+      float3(attributes.find(ATTR_STD_GSPLAT_SCALE)->data<packed_float3>()[i]));
+  const float max_scale = reduce_max(scale);
+  if (!(max_scale > 0.0f)) {
+    return BoundBox(P - make_float3(radius), P + make_float3(radius));
+  }
+  /* The radius is the cut distance along the longest axis: the same cut along each axis. */
+  const float3 axes = scale * (radius / max_scale);
+  const float3x3 R = quaternion_to_rotation(
+      attributes.find(ATTR_STD_GSPLAT_ROTATION)->data<Quaternion>()[i]);
+  const float3 half = make_float3(len(R.x * axes), len(R.y * axes), len(R.z * axes));
+  return BoundBox(P - half, P + half);
+}
+
 void PointCloud::Point::bounds_grow(const float4 &point, BoundBox &bounds) const
 {
   bounds.grow(make_float3(point), point.w);
@@ -78,6 +96,13 @@ NODE_DEFINE(PointCloud)
   render_as_enum.insert("gaussian_splats", RENDER_AS_GSPLATS);
 
   SOCKET_ENUM(render_as, "Render As", render_as_enum, RENDER_AS_POINTS);
+
+  static NodeEnum point_shape_enum;
+  point_shape_enum.insert("sphere", POINT_SPHERE);
+  point_shape_enum.insert("disc", POINT_DISC);
+  point_shape_enum.insert("oriented_disc", POINT_DISC_ORIENTED);
+
+  SOCKET_ENUM(point_shape, "Point Shape", point_shape_enum, POINT_SPHERE);
 
   return type;
 }
@@ -390,6 +415,19 @@ void PointCloud::create_missing_gsplat_attributes()
     Quaternion *quaternion = attr_rotation->data_for_write<Quaternion>();
     std::fill_n(quaternion, numpoints, identity_quaternion());
   }
+}
+
+PointShapeType PointCloud::traced_point_shape() const
+{
+  if (point_shape == POINT_DISC_ORIENTED) {
+    const Attribute *attr_N = attributes.find(ATTR_STD_VERTEX_NORMAL);
+    if (!attr_N || attr_N->element != ATTR_ELEMENT_VERTEX ||
+        attr_N->data_sizeof() != sizeof(packed_float3))
+    {
+      return POINT_DISC;
+    }
+  }
+  return point_shape;
 }
 
 PrimitiveType PointCloud::primitive_type() const

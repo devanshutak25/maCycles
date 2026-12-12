@@ -16,6 +16,7 @@
 #include "util/colorspace.h"
 #include "util/debug.h"
 #include "util/log.h"
+#include "util/path.h"
 #include "util/progress.h"
 #include "util/task.h"
 #include "util/types_image.h"
@@ -382,8 +383,60 @@ void ImageManager::conform_udim_tiles(ImageUDIM *udim, Progress &progress)
   }
 }
 
+/* Find UDIM tile numbers on disk matching a <UDIM> filename. */
+static array<int> image_udim_tiles(const string &filename)
+{
+  array<int> tiles;
+
+  const int num_udim_digits = 4;
+  const char *udim_token = "<UDIM>";
+
+  const string name = path_filename(filename);
+  const size_t token_pos = name.find(udim_token);
+  if (token_pos == string::npos) {
+    return tiles;
+  }
+
+  const string prefix = name.substr(0, token_pos);
+  const string suffix = name.substr(token_pos + strlen(udim_token));
+
+  auto safe_isdigit = [](const char c) { return c >= '0' && c <= '9'; };
+
+  string dirname = path_dirname(filename);
+  if (dirname.empty()) {
+    dirname = ".";
+  }
+
+  path_files_in_directory_foreach(dirname, [&](const string &file) {
+    if (file.size() != prefix.size() + num_udim_digits + suffix.size() ||
+        !string_startswith(file, prefix) || !string_endswith(file, suffix))
+    {
+      return;
+    }
+
+    const string number = file.substr(prefix.size(), num_udim_digits);
+    if (!std::all_of(number.begin(), number.end(), safe_isdigit)) {
+      return;
+    }
+
+    const int tile = atoi(number.c_str());
+    if (tile >= 1001 && tile <= 2000) {
+      tiles.push_back_slow(tile);
+    }
+  });
+
+  std::sort(tiles.begin(), tiles.end());
+  return tiles;
+}
+
 ImageHandle ImageManager::add_image(const string &filename, const ImageParams &params)
 {
+  if (path_filename(filename).find("<UDIM>") != string::npos) {
+    const array<int> tiles = image_udim_tiles(filename);
+    if (!tiles.empty()) {
+      return add_image(filename, params, tiles);
+    }
+  }
   ImageSingle *image = add_image_texture(make_unique<OIIOImageLoader>(filename), params, false);
   return ImageHandle(image, this);
 }
@@ -393,7 +446,9 @@ ImageHandle ImageManager::add_image(const string &filename,
                                     const array<int> &tiles)
 {
   if (tiles.empty()) {
-    return add_image(filename, params);
+    /* Don't do tile auto detection if explicitly provided with an empty array. */
+    ImageSingle *image = add_image_texture(make_unique<OIIOImageLoader>(filename), params, false);
+    return ImageHandle(image, this);
   }
 
   ImageParams tile_params = params;
@@ -592,6 +647,7 @@ void ImageManager::device_load_image(Device *device,
   tex.use_transform_3d = img->metadata.use_transform_3d;
   tex.transform_3d = img->metadata.transform_3d;
   tex.average_color = img->metadata.average_color;
+  tex.channels = image_data_type_channels(img->metadata.type);
 
   int max_dim = std::max(img->metadata.width, img->metadata.height);
 
@@ -611,7 +667,10 @@ void ImageManager::device_load_image(Device *device,
     /* Compute texture resolution scale factor from texture size limit. */
     float texture_resolution = scene->params.texture_resolution;
     const int texture_limit = scene->params.texture_limit;
-    if (texture_limit > 0 && max_dim > texture_limit) {
+    if (img->metadata.ignore_resolution_limit) {
+      texture_resolution = 1.0f;
+    }
+    else if (texture_limit > 0 && max_dim > texture_limit) {
       texture_resolution = std::min(texture_resolution, float(texture_limit) / float(max_dim));
     }
     img->vdb_memory = image_cache.load_image_full(

@@ -105,6 +105,9 @@ Session::~Session()
    * TODO(sergey): Convert device to be unique_ptr, and rely on C++ to destruct objects in the
    * pre-defined order. */
   path_trace_.reset();
+  /* Resume buffers not applied yet (canceled during kernel load) also free on the device. */
+  resume_buffers_.reset();
+  delayed_reset_.resume_buffers.reset();
 
   /* Destroy scene and device. */
   scene.reset();
@@ -170,6 +173,7 @@ void Session::run_main_render_loop()
 
   while (true) {
     RenderWork render_work = run_update_for_next_iteration();
+    unique_ptr<RenderBuffers> checkpoint;
 
     const bool did_cancel = progress.get_cancel();
 
@@ -231,6 +235,14 @@ void Session::run_main_render_loop()
         progress.set_error(device->error_message());
         break;
       }
+
+      checkpoint = copy_checkpoint_if_needed();
+    }
+
+    /* Write the checkpoint without the buffers lock, so it does not stall a reset or a draw. */
+    if (checkpoint) {
+      checkpoint_cb(*checkpoint);
+      checkpoint_time_ = time_dt();
     }
 
     progress.set_update();
@@ -343,6 +355,7 @@ RenderWork Session::run_update_for_next_iteration()
 
   if (reset_buffers) {
     update_buffers_for_params();
+    resume_if_requested();
 
     /* After reset make sure the tile manager is at the first big tile. */
     have_tiles = tile_manager_.next();
@@ -523,7 +536,12 @@ int2 Session::get_effective_tile_size() const
   const int image_width = buffer_params_.width;
   const int image_height = buffer_params_.height;
 
-  if (!params.use_auto_tile) {
+  /* hdCycles: the denoiser upscale renders at a lower resolution, which the tile file and the
+   * resume checks do not support (Blender upscales only the viewport, untiled): one tile. */
+  const Integrator *integrator = scene->integrator;
+  if (!params.use_auto_tile ||
+      (integrator->get_use_denoise() && integrator->get_denoiser_upscale_factor() != 1.0f))
+  {
     return make_int2(image_width, image_height);
   }
 
@@ -602,6 +620,76 @@ void Session::update_buffers_for_params()
   const double time_limit = params.time_limit * ((double)tile_manager_.get_num_tiles());
   progress.set_render_start_time();
   progress.set_time_limit(time_limit);
+
+  checkpoint_time_ = time_dt();
+}
+
+void Session::resume(unique_ptr<RenderBuffers> buffers)
+{
+  const thread_scoped_lock reset_lock(delayed_reset_.mutex);
+  resume_buffers_ = std::move(buffers);
+}
+
+void Session::resume_if_requested()
+{
+  unique_ptr<RenderBuffers> buffers;
+  {
+    const thread_scoped_lock reset_lock(delayed_reset_.mutex);
+    /* A newer reset came in since the one being applied: it carries its own buffers (a host can
+     * reset again while kernels load), apply them with it. */
+    if (delayed_reset_.do_reset) {
+      return;
+    }
+    buffers = std::move(delayed_reset_.resume_buffers);
+  }
+  if (!buffers) {
+    return;
+  }
+
+  /* Viewport renders restart at a lower resolution, and tiles each start at sample zero.
+   * A denoiser that upscales renders a smaller tile than the checkpoint of a full resolution
+   * render, and the scheduler would continue at the stored sample count with zeroed buffers. */
+  const DenoiseParams denoise_params = scene->integrator->get_denoise_params();
+  const BufferParams &resume_params = buffers->params;
+  const int num_samples = resume_params.samples;
+  if (!params.background || tile_manager_.has_multiple_tiles() ||
+      (denoise_params.use && denoise_params.upscale_factor != 1.0f) ||
+      resume_params.width != buffer_params_.width ||
+      resume_params.height != buffer_params_.height ||
+      resume_params.full_x != buffer_params_.full_x ||
+      resume_params.full_y != buffer_params_.full_y ||
+      resume_params.full_width != buffer_params_.full_width ||
+      resume_params.full_height != buffer_params_.full_height ||
+      resume_params.passes != buffer_params_.passes || num_samples <= 0 ||
+      num_samples > render_scheduler_.get_num_samples())
+  {
+    LOG_WARNING << "Render buffers to resume from do not match the render, rendering from the "
+                   "first sample.";
+    return;
+  }
+
+  LOG_INFO << "Resuming render at sample " << num_samples << ".";
+
+  render_scheduler_.resume(num_samples);
+  path_trace_->set_resume_render_buffers(std::move(buffers));
+  progress.add_samples(uint64_t(buffer_params_.width) * buffer_params_.height * num_samples,
+                       num_samples);
+}
+
+unique_ptr<RenderBuffers> Session::copy_checkpoint_if_needed()
+{
+  /* Never once the render is done (all samples, adaptive convergence or time limit) or canceled:
+   * the last works post-process the buffers (cryptomatte) and write the result, after which the
+   * host removes its checkpoint, so a new one would resume a finished render. */
+  if (!checkpoint_cb || params.checkpoint_interval <= 0.0 || !params.background ||
+      tile_manager_.has_multiple_tiles() || render_scheduler_.done() || progress.get_cancel() ||
+      render_scheduler_.get_num_rendered_samples() >= render_scheduler_.get_num_samples() ||
+      time_dt() - checkpoint_time_ < params.checkpoint_interval)
+  {
+    return nullptr;
+  }
+
+  return path_trace_->copy_render_tile_to_host();
 }
 
 void Session::reset(const SessionParams &session_params, const BufferParams &buffer_params)
@@ -613,6 +701,7 @@ void Session::reset(const SessionParams &session_params, const BufferParams &buf
     delayed_reset_.do_reset = true;
     delayed_reset_.session_params = session_params;
     delayed_reset_.buffer_params = buffer_params;
+    delayed_reset_.resume_buffers = std::move(resume_buffers_);
 
     scene->scene_updated_while_loading_kernels = true;
 
@@ -747,7 +836,8 @@ bool Session::update_scene(const bool reset_samples)
   const bool reset = scene->need_reset(false);
 
   if (scene->update(progress)) {
-    profiler.reset(scene->shaders.size(), scene->objects.size());
+    /* Hits are counted per kernel object row. */
+    profiler.reset(scene->shaders.size(), scene->object_manager->get_num_object_rows());
   }
 
   return reset;

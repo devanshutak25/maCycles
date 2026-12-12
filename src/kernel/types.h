@@ -31,6 +31,7 @@ CCL_NAMESPACE_BEGIN
 
 /* Constants */
 #define OBJECT_MOTION_PASS_SIZE 2
+#define OBJECT_MOTION_PASS_NONE 0xFFFFFFFFu
 #define FILTER_TABLE_SIZE 1024
 #define RAMP_TABLE_SIZE 256
 #define SHUTTER_TABLE_SIZE 256
@@ -92,6 +93,11 @@ enum PathTraceDimension {
   PRNG_SURFACE_AO = 4,
   PRNG_SURFACE_BEVEL = 5,
   PRNG_SURFACE_BSDF_GUIDING = 6,
+  /* Not 7: PRNG_VOLUME_SHADE_OFFSET uses it in the same bounce when the ray crossed a volume. */
+  PRNG_SURFACE_LPE = 13,
+  PRNG_SURFACE_LPE_NEE = 14,
+  /* hdCycles: the depth-peeled Gaussian splat a stochastic splat path would hit, and its AO ray. */
+  PRNG_GSPLAT_PEEL = 15,
 
   /* Guiding RIS */
   PRNG_SURFACE_RIS_GUIDING_0 = 10,
@@ -185,6 +191,10 @@ enum PathRayVisibilityFlag : uint32_t {
    *
    * NOTE: SHADOW_CATCHER and OSL macros below assume there are no more than 16 visibility bits. */
   PATH_RAY_VISIBILITY_OBJECT_ALL = (PATH_RAY_VISIBILITY_ALL | PATH_RAY_VISIBILITY_RAYCAST),
+
+  /* Scene intersection only: hit the depth-peeled Gaussian splats like other splats (a ray inside a
+   * volume, whose attenuation the peeled emission would miss). */
+  PATH_RAY_VISIBILITY_GSPLAT_NO_PEEL = (1U << 14U),
 
   /* Special flag to tag unaligned BVH nodes.
    * Only set and used in BVH nodes to distinguish how to interpret bounding box information stored
@@ -301,6 +311,17 @@ enum PathRayFlag : uint32_t {
 
   /* Path has associated wavelength. */
   PATH_RAY_SPECTRAL = (1U << 27U),
+
+  /* Path reached the transmission limit with thin wall on: refractive surfaces are transparent. */
+  PATH_RAY_THIN_WALL = (1U << 28U),
+
+  /* hdCycles: the camera path hit a Matte holdout and goes on for the `holdout;` light path
+   * expressions only (KERNEL_FEATURE_LPE_HOLDOUT): it writes no other pass. */
+  PATH_RAY_LPE_HOLDOUT = (1U << 29U),
+
+  /* hdCycles: the specular motion of this reflection is written (its first surface or a
+   * depth-peeled Gaussian splat). */
+  PATH_RAY_SPECULAR_MOTION_DONE = (1U << 30U),
 };
 
 // 8bit enum, just in case we need to move more variables in it
@@ -396,6 +417,8 @@ enum PassType {
   /* Lights, geometry lights and the world seen directly by the camera (Karma's CL), which then
    * are not in the emission pass (Karma's CO). */
   PASS_VISIBLE_LIGHTS,
+  /* Light path expression (Pass::lpe), written by the LPE automaton. */
+  PASS_LPE,
   PASS_CATEGORY_LIGHT_END = 31,
 
   /* Data passes */
@@ -409,6 +432,8 @@ enum PassType {
   PASS_MOTION,
   PASS_MOTION_WEIGHT,
   PASS_CRYPTOMATTE,
+  /* Deep output slots, two passes per slot (film/deep_passes.h). */
+  PASS_DEEP,
   PASS_AOV_COLOR,
   PASS_AOV_VALUE,
   PASS_ADAPTIVE_AUX_BUFFER,
@@ -446,6 +471,10 @@ enum PassType {
    * When reading this pass, it is converted to majorant transmittance */
   PASS_VOLUME_MAJORANT,
   PASS_VOLUME_MAJORANT_SAMPLE_COUNT,
+  /* hdCycles: rays traced for the pixel, summed over its samples: all rays, and the rays of
+   * bounces after the camera ray (KERNEL_FEATURE_RAY_COUNT). */
+  PASS_RAY_COUNT,
+  PASS_INDIRECT_RAY_COUNT,
   PASS_CATEGORY_DATA_END = 63,
 
   /* Denoising passes */
@@ -472,6 +501,65 @@ enum PassType {
 
 #define PASS_ANY (~0)  // NOLINT
 
+/* Light path expressions (KERNEL_FEATURE_LPE).
+ *
+ * The host compiles all PASS_LPE expressions into one DFA (scene/film_lpe.cpp) and folds every
+ * event into one transition: `next = lpe_transition[state * film.lpe_num_classes + class]`, with
+ * `class = (kind * film.lpe_num_tags + tag) * film.lpe_num_labels + label`. A path starts in
+ * film.lpe_start after its camera event. The tag of an object or light is
+ * `lpe_tag_class[lightgroup]`, 0 for LIGHTGROUP_NONE and for tags no expression names. The
+ * label is the LpeLabel of the scatter event while an expression names a label (lpe_num_labels
+ * is LPE_LABEL_NUM then), else 0. After a terminal event the rules of the state are
+ * `lpe_rule[lpe_rule_range[state].x + i]` for `i < lpe_rule_range[state].y`, each one the
+ * absolute pass offset and LpeRuleFlag. */
+#define LPE_STATE_DEAD 0xFFFFu
+#define LPE_MAX_STATES 0xFFFFu
+#define LPE_MAX_RULES 256
+
+enum LpeEventKind {
+  LPE_EVENT_C = 0, /* Camera. */
+  LPE_EVENT_RD,    /* Reflect diffuse. */
+  LPE_EVENT_RG,    /* Reflect glossy. */
+  LPE_EVENT_TD,    /* Transmit diffuse. */
+  LPE_EVENT_TG,    /* Transmit glossy. */
+  LPE_EVENT_V,     /* Volume scatter. */
+  LPE_EVENT_L,     /* Light, the world and geometry lights. */
+  LPE_EVENT_O,     /* Emissive object. */
+  LPE_EVENT_B,     /* Background: the path left the scene. */
+  LPE_EVENT_A,     /* Albedo. */
+
+  LPE_EVENT_NUM,
+};
+
+/* BSDF labels of light path expressions, Karma's `coat` and `sss`. Coat closures are marked in
+ * ShaderData.lpe_coat_closures, subsurface ones are the BSSRDF closures and the diffuse
+ * transmission at their exit. */
+enum LpeLabel {
+  LPE_LABEL_NONE = 0,
+  LPE_LABEL_COAT, /* Principled and OpenPBR coat, OSL coat closure. */
+  LPE_LABEL_SSS,  /* Subsurface scattering. */
+
+  LPE_LABEL_NUM,
+};
+
+enum LpeRuleFlag {
+  LPE_RULE_NORMAL = (1 << 0),
+  /* `unoccluded;` prefix: the light before shadows. */
+  LPE_RULE_UNOCCLUDED = (1 << 1),
+  /* `holdout;` prefix: the lighting of shadow catchers (Karma's Background holdouts), written
+   * only by the path that shades them (PATH_RAY_SHADOW_CATCHER_HIT): the two flags above shifted
+   * by 2. */
+  LPE_RULE_HOLDOUT = (1 << 2),
+  LPE_RULE_HOLDOUT_UNOCCLUDED = (1 << 3),
+  /* Internal `holdoutcoverage;C`: the throughput of camera paths that hit a holdout, written when
+   * they hit it (the alpha of Karma's `holdout;` render vars). */
+  LPE_RULE_HOLDOUT_COVERAGE = (1 << 4),
+  /* Albedo (A) and background (B) events are written only to expressions that name A or B
+   * (`C<RD>A`, `C.*B`): their flags are also stored shifted by this, and the A and B writes look
+   * there. Others, like `C<RD>.*` or `C.*`, take only light, as in Karma. */
+  LPE_RULE_NAMED_SHIFT = 5,
+};
+
 enum CryptomatteType {
   CRYPT_NONE = 0,
   CRYPT_OBJECT = (1 << 0),
@@ -484,6 +572,8 @@ struct BsdfEval {
   Spectrum diffuse;
   Spectrum glossy;
   Spectrum sum;
+  /* Part of glossy from LPE_LABEL_COAT closures. */
+  Spectrum coat;
 };
 
 enum DenoisingPassFlag {
@@ -764,6 +854,15 @@ enum CurveShapeType {
   CURVE_NUM_SHAPE_TYPES,
 };
 
+/* Shape of point cloud points (PRIMITIVE_POINT). */
+enum PointShapeType {
+  POINT_SPHERE = 0,
+  /* A disc facing the ray. */
+  POINT_DISC = 1,
+  /* A disc facing the vertex normal (ATTR_STD_VERTEX_NORMAL). */
+  POINT_DISC_ORIENTED = 2,
+};
+
 /* Attributes */
 
 enum AttributePrimitive {
@@ -791,6 +890,9 @@ enum AttributeElement {
   ATTR_ELEMENT_IS_MOTION = (1 << 8),
   ATTR_ELEMENT_IS_NORMAL = (1 << 9),
   ATTR_ELEMENT_IS_BYTE = (1 << 10),
+  /* Object attribute of an instance array: one value per row, the first at the offset. Only in
+   * the attribute map: find_attribute() resolves it to the value of the row. */
+  ATTR_ELEMENT_IS_INSTANCED = (1 << 11),
 
   /* Only these combinations are supported by the kernel and can be
    * created on geometry. */
@@ -848,6 +950,10 @@ enum AttributeStandard : int {
   ATTR_STD_POINT_LIFETIME,
 
   ATTR_STD_NUM,
+
+  /* Never requested: the leading attribute map entry of an instance array, offset = first row.
+   * Not ATTR_STD_NUM + n: ShaderManager::get_attribute_id() gives those to named attributes. */
+  ATTR_STD_INSTANCE_BASE = 0x7ffffffe,
 
   ATTR_STD_NOT_FOUND = -0x7fffffff
 };
@@ -1065,6 +1171,9 @@ enum ShaderDataObjectFlag : uint {
   SD_OBJECT_GEOMETRY_LIGHT = (1u << 13),
   /* Point intersections are clipped to a per-point shutter interval. */
   SD_OBJECT_HAS_POINT_LIFETIME = (1u << 14),
+  /* Gaussian splats composited by depth peeling for the rays in
+   * KernelBVH::gsplat_peel_visibility, which then do not hit them. */
+  SD_OBJECT_GSPLAT_PEEL = (1u << 15),
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1074,7 +1183,8 @@ enum ShaderDataObjectFlag : uint {
                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
                      SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS |
-                     SD_OBJECT_GEOMETRY_LIGHT | SD_OBJECT_HAS_POINT_LIFETIME)
+                     SD_OBJECT_GEOMETRY_LIGHT | SD_OBJECT_HAS_POINT_LIFETIME |
+                     SD_OBJECT_GSPLAT_PEEL)
 };
 
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
@@ -1102,6 +1212,9 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
   /* Closure data, we store a fixed array of closures */
   int num_closure;
   int num_closure_left;
+  /* Bit i: closure i is a coat (LPE_LABEL_COAT, only while KERNEL_FEATURE_LPE). A separate
+   * mask, because a bitfield in ShaderClosure crashes the OptiX compiler of driver 617. */
+  uint64_t lpe_coat_closures;
 
   /* primitive id if there is one, ~0 otherwise */
   int prim;
@@ -1221,6 +1334,8 @@ struct VolumeStack {
 /* Struct to gather multiple nearby intersections. */
 struct LocalIntersection {
   int num_hits;
+  /* OptiX trace set queries: the local object, hit as well as the set members. */
+  int local_object;
   Intersection hits[LOCAL_MAX_HITS];
   float3 Ng[LOCAL_MAX_HITS];
 };
@@ -1505,14 +1620,10 @@ static_assert_align(KernelData, 16);
 
 /* Kernel data structures. */
 
+/* Kernel object record: all object data except the per row fields of KernelObjectRow. Read with
+ * kernel_object(). */
 struct KernelObject {
-  Transform tfm;
-  Transform itfm;
-
   float pass_id;
-  float random_number;
-  float color[3];
-  float alpha;
   int particle_index;
 
   float dupli_generated[3];
@@ -1523,7 +1634,6 @@ struct KernelObject {
   int numverts;
 
   uint attribute_map_offset;
-  uint motion_offset;
 
   /* Cached offset into attribute arrays, as these are accessed often. */
   int position_offset;
@@ -1549,6 +1659,22 @@ struct KernelObject {
 
       int radiance_spherical_harmonics_rest_offset;
     } gsplat;
+
+    /* Information about point objects (PRIMITIVE_POINT). */
+    struct {
+      int shape; /* PointShapeType. */
+      /* ATTR_STD_VERTEX_NORMAL in attributes_float3, for POINT_DISC_ORIENTED. */
+      int normal_offset;
+    } point;
+
+    /* Information about curve objects. */
+    struct {
+      /* ATTR_STD_VERTEX_NORMAL in attributes_normal for ribbons facing their normals, else
+       * ATTR_STD_NOT_FOUND (ribbons facing the ray). */
+      int normal_offset;
+      /* Ribbons facing the ray shade with the normal of their plane, not rounded normals. */
+      int flat_normals;
+    } curve;
   };
 
   float cryptomatte_object;
@@ -1570,14 +1696,48 @@ struct KernelObject {
   /* TODO: separate array to avoid memory overhead when not used. */
   uint64_t light_set_membership;
   uint receiver_light_set;
+  /* Bit i: the object receives the light filters linked to filter link category i (USD's
+   * filterLink, kernel/svm/light_path.h NODE_LP_filter_link). In the padding before the next
+   * 64-bit member. */
+  uint filter_link_bits;
   uint64_t shadow_set_membership;
   uint blocker_shadow_set;
 
-  /* Shadow color of a light or geometry light object, black is a regular shadow (fills the tail
-   * padding, the struct does not grow). */
+  /* Shadow color of a light or geometry light object, black is a regular shadow. */
   float shadow_color[3];
+
+  /* The object's first row and the index of its first record in the objects table. Embree
+   * attaches the object's geometry at ID 2 * first_class, so the IDs stay dense with instance
+   * arrays; a hit maps back to the row with first_row. */
+  int first_row;
+  int first_class;
 };
 static_assert_align(KernelObject, 16);
+
+/* Per kernel object (row) record: the fields that differ between the rows of an instance array.
+ * One per kernel object id, read with kernel_object_row(). */
+struct KernelObjectRow {
+  Transform tfm;
+  Transform itfm;
+
+  /* Index of the row's KernelObject in the objects table. */
+  uint klass;
+  float random_number;
+  /* Offset into object_motion; the step count is KernelObject::num_tfm_steps. */
+  uint motion_offset;
+  float alpha;
+  float color[3];
+  /* Index of the row's pair of transforms in object_motion_pass, or OBJECT_MOTION_PASS_NONE: the
+   * pass transforms are then the identity, or the row transform with vertex motion (the rows of
+   * an instance array in a final render). */
+  uint motion_pass_offset;
+};
+static_assert_align(KernelObjectRow, 16);
+
+/* Kernel object accessors, by kernel object id (row). `kernel_object_row()` reads the row record,
+ * `kernel_object()` the object record of the row (shared by the rows of an instance array). */
+#define kernel_object_row(object) kernel_data_fetch(object_rows, (object))
+#define kernel_object(object) kernel_data_fetch(objects, kernel_object_row(object).klass)
 
 struct KernelCurve {
   int shader_id;

@@ -214,7 +214,9 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals 
     }
   }
   else if (INTEGRATOR_STATE(state, path, bounce) == 1 && (path_flag & PATH_RAY_REFLECT)) {
-    if (kernel_data.film.pass_denoising_specular_motion != PASS_UNUSED) {
+    if (kernel_data.film.pass_denoising_specular_motion != PASS_UNUSED &&
+        !(path_flag & PATH_RAY_SPECULAR_MOTION_DONE))
+    {
       const float3 reflector_P = INTEGRATOR_STATE(state, ray, P);
       const float3 reflector_N = INTEGRATOR_STATE(state, path, mis_origin_n);
 
@@ -224,6 +226,9 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals 
                             denoising_specular_motion.x);
       film_write_pass_float(buffer + kernel_data.film.pass_denoising_specular_motion + 1,
                             denoising_specular_motion.y);
+      /* Only the first surface of the reflection: transparent ones go on at bounce 1, and the
+       * state's ray P is no longer the reflector behind them. */
+      INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_SPECULAR_MOTION_DONE;
     }
 
     if (kernel_data.film.pass_denoising_specular_hit_distance != PASS_UNUSED) {
@@ -410,8 +415,10 @@ ccl_device_forceinline void film_write_denoising_features_background(KernelGloba
   if (kernel_data.film.pass_denoising_backward_motion != PASS_UNUSED &&
       !(path_flag & PATH_RAY_SINGLE_PASS_DONE))
   {
-    const float4 speed = camera_motion_vector_direction(
-        kg, INTEGRATOR_STATE(state, ray, P), INTEGRATOR_STATE(state, ray, D));
+    const float4 speed = camera_motion_vector_shutter(
+        kg,
+        camera_motion_vector_direction(
+            kg, INTEGRATOR_STATE(state, ray, P), INTEGRATOR_STATE(state, ray, D)));
     const float3 backward_motion = make_float3(speed.x, speed.y, 0.0f);
     film_write_pass_float3(buffer + kernel_data.film.pass_denoising_backward_motion,
                            backward_motion);

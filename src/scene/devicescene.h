@@ -40,10 +40,12 @@ class DeviceScene {
 
   /* objects */
   device_vector<KernelObject> objects;
+  device_vector<KernelObjectRow> object_rows;
   device_vector<Transform> object_motion_pass;
   device_vector<DecomposedTransform> object_motion;
   device_vector<uint> object_flag;
   device_vector<uint> object_prim_offset;
+  device_vector<uint2> object_trace_sets;
 
   /* cameras */
   device_vector<DecomposedTransform> camera_motion;
@@ -76,6 +78,12 @@ class DeviceScene {
 
   /* particles */
   device_vector<KernelParticle> particles;
+
+  /* light path expressions */
+  device_vector<uint> lpe_transition;
+  device_vector<uint2> lpe_rule_range;
+  device_vector<int2> lpe_rule;
+  device_vector<uint> lpe_tag_class;
 
   /* shaders */
   device_vector<int> svm_nodes;

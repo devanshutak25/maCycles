@@ -64,6 +64,8 @@ class CUDADevice : public GPUDevice {
   /* All memory types. */
   void mem_alloc(device_memory &mem) override;
   void mem_copy_to(device_memory &mem) override;
+  bool mem_copy_to_range_supported(device_memory &mem) override;
+  void mem_copy_to_range(device_memory &mem, size_t offset, size_t size) override;
   void mem_move_to_host(device_memory &mem) override;
   void mem_copy_from(
       device_memory &mem, const size_t y, size_t w, const size_t h, size_t elem) override;
@@ -89,6 +91,8 @@ class CUDADevice : public GPUDevice {
   void free_device(void *device_pointer) override;
 
   /* Shared memory. */
+  void *host_alloc(const MemoryType type, const size_t size) override;
+  void host_free(const MemoryType type, void *host_pointer, const size_t size) override;
   bool shared_alloc(void *&shared_pointer, const size_t size) override;
   void shared_free(void *shared_pointer, const size_t size) override;
   void *shared_to_device_pointer(const void *shared_pointer) override;

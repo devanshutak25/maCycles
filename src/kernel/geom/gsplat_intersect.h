@@ -78,23 +78,25 @@ ccl_device_forceinline GSplatIsectParams gsplat_intersect_get_params(
   return params;
 }
 
-/* Intersect ray against Gaussian splat.
- * Performs stochastic alpha test described in [sun2025]. */
-ccl_device_forceinline bool gsplat_intersect_test(KernelGlobals kg,
-                                                  const float3 ray_P,
-                                                  const float3 ray_D,
-                                                  const float ray_tmin,
-                                                  const float ray_tmax,
-                                                  const int object,
-                                                  const int prim,
-                                                  const float time,
-                                                  const int primitive_type,
-                                                  ccl_private float &r_t)
+/* Response of a Gaussian splat along the ray: the distance of the maximum response and the
+ * particle opacity there. False when the ray misses the splat or the maximum is outside of the ray
+ * range. */
+ccl_device_forceinline bool gsplat_intersect_response(KernelGlobals kg,
+                                                      const float3 ray_P,
+                                                      const float3 ray_D,
+                                                      const float ray_tmin,
+                                                      const float ray_tmax,
+                                                      const int object,
+                                                      const int prim,
+                                                      const float time,
+                                                      const int primitive_type,
+                                                      ccl_private float &r_t,
+                                                      ccl_private float &r_opacity)
 {
   if (!point_is_alive(kg, object, prim, time)) {
     return false;
   }
-  const int position_offset = kernel_data_fetch(objects, object).position_offset;
+  const int position_offset = kernel_object(object).position_offset;
   const float4 point = (primitive_type & PRIMITIVE_MOTION) ?
                            motion_gsplat_point(kg, object, prim, time) :
                            kernel_data_fetch(points, position_offset + prim);
@@ -102,11 +104,24 @@ ccl_device_forceinline bool gsplat_intersect_test(KernelGlobals kg,
   /* Intersect with the bounding sphere.
    * Equivalent to IsNegligible() check in Algorithm 1 of [sun2025].
    *
-   * Disable backface culling so that we can intersect splats with the ray origin which is inside
-   * of the bounding sphere. */
-  float sphere_t;
-  if (!point_intersect_test<false>(point, ray_P, ray_D, ray_tmin, ray_tmax, &sphere_t)) {
-    return false;
+   * Test the overlap of the ray range with the sphere, not a crossing of its surface: the range
+   * can lie entirely inside the sphere (a ray that starts inside it and is short, like the
+   * segments of depth peeling). */
+  {
+    const float3 center = make_float3(point);
+    const float rd2 = 1.0f / dot(ray_D, ray_D);
+    const float3 c0 = center - ray_P;
+    const float projC0 = dot(c0, ray_D) * rd2;
+    const float3 perp = c0 - projC0 * ray_D;
+    const float l2 = dot(perp, perp);
+    const float r2 = point.w * point.w;
+    if (!(l2 <= r2)) {
+      return false;
+    }
+    const float td = sqrtf((r2 - l2) * rd2);
+    if (!(projC0 - td <= ray_tmax && projC0 + td >= ray_tmin)) {
+      return false;
+    }
   }
 
   const GSplatIsectParams params = gsplat_intersect_get_params(
@@ -135,10 +150,15 @@ ccl_device_forceinline bool gsplat_intersect_test(KernelGlobals kg,
     return false;
   }
 
-  /* Calculate intersection point. */
-  const float3 x = ray_P + t * ray_D;
+  /* A ray that leaves a surface of splats (a shadow or bounce ray of a lit splat) starts at the
+   * maximum response of the splats overlapping there: skip splats whose maximum is less than one
+   * standard deviation from the ray origin, or a layer of flat splats shadows and lights itself. */
+  if (t * len(d_g) < 1.0f) {
+    return false;
+  }
 
 #    if 0
+  const float3 x = ray_P + t * ray_D;
   const float3 x_minus_mu = x - mu;
   /* Naive implementation calculating covariance matrix. [3dgrt2024] Eq. (2).
    * Note that for the particle response evaluation we actually need an inverse of the covariance
@@ -171,7 +191,44 @@ ccl_device_forceinline bool gsplat_intersect_test(KernelGlobals kg,
 
   /* Particle response.
    * [sun2025] Algorithm 1 (line 12). */
-  const float particle_opacity = params.opacity * fast_expf(-1.0f / 2.0f * e);
+  r_opacity = params.opacity * fast_expf(-1.0f / 2.0f * e);
+  r_t = t;
+
+  return true;
+}
+
+/* Intersect ray against Gaussian splat.
+ * Performs stochastic alpha test described in [sun2025]. */
+ccl_device_forceinline bool gsplat_intersect_test(KernelGlobals kg,
+                                                  const float3 ray_P,
+                                                  const float3 ray_D,
+                                                  const float ray_tmin,
+                                                  const float ray_tmax,
+                                                  const int object,
+                                                  const int prim,
+                                                  const float time,
+                                                  const int primitive_type,
+                                                  ccl_private float &r_t)
+{
+  float t;
+  float particle_opacity;
+  if (!gsplat_intersect_response(kg,
+                                 ray_P,
+                                 ray_D,
+                                 ray_tmin,
+                                 ray_tmax,
+                                 object,
+                                 prim,
+                                 time,
+                                 primitive_type,
+                                 t,
+                                 particle_opacity))
+  {
+    return false;
+  }
+
+  /* Calculate intersection point. */
+  const float3 x = ray_P + t * ray_D;
 
   /* Approach similar to [sun2025] who uses stateless trigonometric hash function as a source of
    * RNG: hash the intersection point to a [0 .. 1] floating point. */

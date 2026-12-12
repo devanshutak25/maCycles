@@ -169,6 +169,14 @@ static float3 output_estimate_emission(ShaderOutput *output, bool &is_constant)
       estimate *= node->get_float(strength_in->socket_type);
     }
 
+    if (is_openpbr) {
+      /* Linked, the weight is at most 1: the unweighted estimate bounds it. */
+      ShaderInput *weight_in = node->input("Emission Weight");
+      if (!weight_in->link) {
+        estimate *= saturatef(node->get_float(weight_in->socket_type));
+      }
+    }
+
     return estimate;
   }
   if (node->type == LightFalloffNode::get_node_type() ||
@@ -947,11 +955,6 @@ uint64_t ShaderManager::get_graph_kernel_features(ShaderGraph *graph)
     }
   }
 
-  /* Graph might have generated volume nodes when expanding certain nodes, check again here. */
-  if (graph->has_volume_connected()) {
-    kernel_features |= KERNEL_FEATURE_VOLUME;
-  }
-
   return kernel_features;
 }
 
@@ -1003,9 +1006,26 @@ float3 ShaderManager::rec709_to_scene_linear(const float3 c)
 string ShaderManager::get_cryptomatte_materials(Scene *scene)
 {
   string manifest = "{";
+  /* Only the shaders of the objects Cryptomatte can hit: lights and the world write none, so
+   * their shaders and the unused built-in default_* shaders have no ID to look up. */
+  unordered_set<const Node *> used;
+  for (const Object *object : scene->objects) {
+    const Geometry *geom = object->get_geometry();
+    if (!geom || geom->is_light()) {
+      continue;
+    }
+    for (const Node *shader : geom->get_used_shaders()) {
+      used.insert(shader);
+    }
+    if (geom->get_used_shaders().empty()) {
+      /* The fallback of Mesh::pack_shaders, Hair::pack_curves and PointCloud::pack. */
+      used.insert(geom->primitive_type() & PRIMITIVE_GSPLAT ? scene->default_gsplat :
+                                                               scene->default_surface);
+    }
+  }
   unordered_set<ustring> materials;
   for (Shader *shader : scene->shaders) {
-    if (materials.contains(shader->name)) {
+    if (!used.contains(shader) || materials.contains(shader->name)) {
       continue;
     }
     materials.insert(shader->name);
@@ -1013,8 +1033,11 @@ string ShaderManager::get_cryptomatte_materials(Scene *scene)
         shader->name.c_str(), shader->name.length(), 0);
     manifest += string_printf("\"%s\":\"%08x\",", shader->name.c_str(), cryptomatte_id);
   }
-  manifest[manifest.size() - 1] = '}';
-  return manifest;
+  /* Drop the trailing comma; an empty list must still be valid JSON. */
+  if (manifest.back() == ',') {
+    manifest.pop_back();
+  }
+  return manifest + "}";
 }
 
 void ShaderManager::tag_update(Scene * /*scene*/, uint32_t /*flag*/)

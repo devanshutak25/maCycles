@@ -84,7 +84,7 @@ ccl_device_inline AttributeDescriptor attribute_not_found()
 
 ccl_device_inline uint object_attribute_map_offset(KernelGlobals kg, const int object)
 {
-  return kernel_data_fetch(objects, object).attribute_map_offset;
+  return kernel_object(object).attribute_map_offset;
 }
 
 ccl_device bool find_attr_offset(const ccl_global AttributeMap *attributes_map,
@@ -146,6 +146,22 @@ ccl_device_inline AttributeDescriptor find_attribute(const ccl_global AttributeM
   return desc;
 }
 
+/* Lookup in the attribute map of an object, which may be a row of an instance array. */
+ccl_device_inline AttributeDescriptor find_attribute(const ccl_global AttributeMap *attributes_map,
+                                                     const uint attr_offset,
+                                                     const int object,
+                                                     const int prim,
+                                                     const uint64_t id)
+{
+  AttributeDescriptor desc = find_attribute(attributes_map, attr_offset, prim, id);
+  if (desc.element & ATTR_ELEMENT_IS_INSTANCED) {
+    /* One value per row: the map's leading entry holds the first row of the array. */
+    desc.element = (AttributeElement)(desc.element & ~ATTR_ELEMENT_IS_INSTANCED);
+    desc.offset += object - attributes_map[attr_offset].offset;
+  }
+  return desc;
+}
+
 ccl_device_inline AttributeDescriptor find_attribute(KernelGlobals kg,
                                                      const int object,
                                                      const int prim,
@@ -155,8 +171,11 @@ ccl_device_inline AttributeDescriptor find_attribute(KernelGlobals kg,
     return attribute_not_found();
   }
 
-  return find_attribute(
-      &kernel_data_fetch(attributes_map, 0), object_attribute_map_offset(kg, object), prim, id);
+  return find_attribute(&kernel_data_fetch(attributes_map, 0),
+                        object_attribute_map_offset(kg, object),
+                        object,
+                        prim,
+                        id);
 }
 
 ccl_device_inline AttributeDescriptor find_attribute(KernelGlobals kg,

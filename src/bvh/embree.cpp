@@ -18,6 +18,8 @@
 
 #ifdef WITH_EMBREE
 
+#  include <atomic>
+
 #  include <embree4/rtcore_geometry.h>
 
 #  include "bvh/embree.h"
@@ -38,7 +40,7 @@ static_assert(Object::MAX_MOTION_STEPS <= RTC_MAX_TIME_STEP_COUNT,
 static_assert(Object::MAX_MOTION_STEPS == Geometry::MAX_MOTION_STEPS,
               "Object and Geometry max motion steps inconsistent");
 
-static size_t unaccounted_mem = 0;
+static std::atomic<size_t> unaccounted_mem = 0;
 
 static bool rtc_memory_monitor_func(void *userPtr, const ssize_t bytes, const bool /*unused*/)
 {
@@ -54,10 +56,10 @@ static bool rtc_memory_monitor_func(void *userPtr, const ssize_t bytes, const bo
   else {
     /* A stats pointer may not yet be available. Keep track of the memory usage for later. */
     if (bytes >= 0) {
-      atomic_add_and_fetch_z(&unaccounted_mem, bytes);
+      unaccounted_mem.fetch_add(size_t(bytes));
     }
     else {
-      atomic_sub_and_fetch_z(&unaccounted_mem, -bytes);
+      unaccounted_mem.fetch_sub(size_t(-bytes));
     }
   }
   return true;
@@ -160,11 +162,17 @@ void BVHEmbree::build(Progress &progress,
         ++i;
         continue;
       }
-      if (!ob->get_geometry()->is_instanced()) {
-        add_object(ob, i);
+      /* Geometry ID by the object's first KernelObject record (one per object, also for an
+       * instance array), see kernel_embree_get_hit_object(). */
+      const int index = ob->class_index;
+      if (ob->is_instance_array()) {
+        add_instance_array(ob, index);
+      }
+      else if (!ob->get_geometry()->is_instanced()) {
+        add_object(ob, index);
       }
       else {
-        add_instance(ob, i);
+        add_instance(ob, index);
       }
     }
     else {
@@ -316,6 +324,50 @@ void BVHEmbree::add_instance(Object *ob, const int i)
   rtcReleaseGeometry(geom_id);
 }
 
+/* One geometry for all rows of an instance array: the kernel adds the array index (instPrimID) to
+ * the first row. Rows without motion. */
+void BVHEmbree::add_instance_array(Object *ob, const int i)
+{
+#  ifdef RTC_GEOMETRY_INSTANCE_ARRAY
+  BVHEmbree *instance_bvh = static_cast<BVHEmbree *>(ob->get_geometry()->bvh.get());
+  assert(instance_bvh != nullptr);
+  assert(!ob->use_motion());
+
+  RTCGeometry geom_id = rtcNewGeometry(rtc_device, RTC_GEOMETRY_TYPE_INSTANCE_ARRAY);
+  /* One scene for all rows, so no scene index buffer. */
+  rtcSetGeometryInstancedScene(geom_id, instance_bvh->scene);
+  /* Embree reads the transforms during traversal. Copy them: Hydra can replace or free the
+   * object's array while a render with this BVH still runs. */
+  const array<Transform> &tfm = ob->get_instance_tfm();
+  void *rtc_tfm = rtcSetNewGeometryBuffer(geom_id,
+                                          RTC_BUFFER_TYPE_TRANSFORM,
+                                          0,
+                                          RTC_FORMAT_FLOAT3X4_ROW_MAJOR,
+                                          sizeof(Transform),
+                                          tfm.size());
+  memcpy(rtc_tfm, tfm.data(), sizeof(Transform) * tfm.size());
+
+  rtcSetGeometryUserData(geom_id,
+#    if RTC_VERSION >= 40400
+                         (void *)rtcGetSceneTraversable(instance_bvh->scene)
+#    else
+                         (void *)instance_bvh->scene
+#    endif
+  );
+
+  rtcSetGeometryMask(geom_id, ob->visibility_for_tracing());
+  rtcSetGeometryEnableFilterFunctionFromArguments(geom_id, true);
+
+  rtcCommitGeometry(geom_id);
+  rtcAttachGeometryByID(scene, geom_id, i * 2);
+  rtcReleaseGeometry(geom_id);
+#  else
+  (void)ob;
+  (void)i;
+  assert(!"Embree without instance arrays");
+#  endif
+}
+
 void BVHEmbree::add_triangles(const Object *ob, const Mesh *mesh, const int i)
 {
   const Attribute *attr_P = nullptr;
@@ -337,7 +389,11 @@ void BVHEmbree::add_triangles(const Object *ob, const Mesh *mesh, const int i)
   rtcSetGeometryTimeStepCount(geom_id, num_motion_steps);
 
   const int *triangles = mesh->get_triangles().data();
-  if (!rtc_device_is_sycl) {
+  /* Without a copy, Embree traverses the Mesh arrays directly (the compact Triangle4i and the
+   * motion blur Triangle4iMB leaves only store vertex offsets).
+   * See BVHParams::copy_mesh_buffers. */
+  const bool copy_buffers = rtc_device_is_sycl || params.copy_mesh_buffers;
+  if (!copy_buffers) {
     rtcSetSharedGeometryBuffer(geom_id,
                                RTC_BUFFER_TYPE_INDEX,
                                0,
@@ -399,14 +455,16 @@ void BVHEmbree::set_tri_vertex_buffer(RTCGeometry geom_id, const Mesh *mesh, con
   }
   const size_t num_verts = mesh->num_verts();
 
+  const bool copy_buffers = rtc_device_is_sycl || params.copy_mesh_buffers;
+
   for (int t = 0; t < num_motion_steps; ++t) {
     const packed_float3 *verts = attr_P->data_at_time_step<packed_float3>(t, num_motion_steps);
 
-    if (update) {
-      rtcUpdateGeometryBuffer(geom_id, RTC_BUFFER_TYPE_VERTEX, t);
-    }
-    else {
-      if (!rtc_device_is_sycl) {
+    if (!copy_buffers) {
+      if (update) {
+        rtcUpdateGeometryBuffer(geom_id, RTC_BUFFER_TYPE_VERTEX, t);
+      }
+      else {
         rtcSetSharedGeometryBuffer(geom_id,
                                    RTC_BUFFER_TYPE_VERTEX,
                                    t,
@@ -416,41 +474,50 @@ void BVHEmbree::set_tri_vertex_buffer(RTCGeometry geom_id, const Mesh *mesh, con
                                    sizeof(packed_float3),
                                    num_verts);
       }
-      else {
-        /* NOTE(sirgienko): If the Embree device is a SYCL device, then Embree execution will
-         * happen on GPU, and we cannot use standard host pointers at this point. So instead
-         * of making a shared geometry buffer - a new Embree buffer will be created and data
-         * will be copied. */
-        /* As float3 is packed on GPU side, we map it to packed_float3. */
-        /* There is no need for additional padding in rtcSetNewGeometryBuffer since Embree 3.6:
-         * "Fixed automatic vertex buffer padding when using rtcSetNewGeometry API function". */
-        packed_float3 *verts_buffer = nullptr;
+      continue;
+    }
+
+    packed_float3 *verts_buffer = nullptr;
+    if (update) {
+      /* Refit keeps the vertex count (a topology change rebuilds), so the buffer is reused. */
+      verts_buffer = (packed_float3 *)rtcGetGeometryBufferData(geom_id, RTC_BUFFER_TYPE_VERTEX, t);
+    }
+    else {
+      /* NOTE(sirgienko): If the Embree device is a SYCL device, then Embree execution will
+       * happen on GPU, and we cannot use standard host pointers at this point. So instead
+       * of making a shared geometry buffer - a new Embree buffer will be created and data
+       * will be copied. */
+      /* As float3 is packed on GPU side, we map it to packed_float3. */
+      /* There is no need for additional padding in rtcSetNewGeometryBuffer since Embree 3.6:
+       * "Fixed automatic vertex buffer padding when using rtcSetNewGeometry API function". */
 #  if RTC_VERSION >= 40400
-        rtcSetNewGeometryBufferHostDevice(
+      rtcSetNewGeometryBufferHostDevice(
 #  else
-        verts_buffer = (packed_float3 *)rtcSetNewGeometryBuffer(
+      verts_buffer = (packed_float3 *)rtcSetNewGeometryBuffer(
 #  endif
-            geom_id,
-            RTC_BUFFER_TYPE_VERTEX,
-            t,
-            RTC_FORMAT_FLOAT3,
-            sizeof(packed_float3),
-            num_verts
+          geom_id,
+          RTC_BUFFER_TYPE_VERTEX,
+          t,
+          RTC_FORMAT_FLOAT3,
+          sizeof(packed_float3),
+          num_verts
 #  if RTC_VERSION >= 40400
-            ,
-            (void **)(&verts_buffer),
-            nullptr
+          ,
+          (void **)(&verts_buffer),
+          nullptr
 #  endif
-        );
-        assert(verts_buffer);
-        if (verts_buffer) {
-          for (size_t i = (size_t)0; i < num_verts; ++i) {
-            verts_buffer[i].x = verts[i].x;
-            verts_buffer[i].y = verts[i].y;
-            verts_buffer[i].z = verts[i].z;
-          }
-        }
+      );
+    }
+    assert(verts_buffer);
+    if (verts_buffer) {
+      for (size_t i = (size_t)0; i < num_verts; ++i) {
+        verts_buffer[i].x = verts[i].x;
+        verts_buffer[i].y = verts[i].y;
+        verts_buffer[i].z = verts[i].z;
       }
+    }
+    if (update) {
+      rtcUpdateGeometryBuffer(geom_id, RTC_BUFFER_TYPE_VERTEX, t);
     }
   }
 }
@@ -494,6 +561,12 @@ void pack_motion_verts(const size_t num_curves,
   }
 }
 
+/* The kernel's curve_ribbon_normal_offset() is ray-facing ribbons on oneAPI GPUs. */
+static bool embree_curve_oriented(const Hair *hair, const bool is_sycl)
+{
+  return !is_sycl && hair->traced_oriented();
+}
+
 void BVHEmbree::set_curve_vertex_buffer(RTCGeometry geom_id, const Hair *hair, const bool update)
 {
   const Attribute *attr_P = hair->attributes.find(ATTR_STD_POSITION);
@@ -513,6 +586,10 @@ void BVHEmbree::set_curve_vertex_buffer(RTCGeometry geom_id, const Hair *hair, c
   /* Catmull-Rom splines need extra CVs at the beginning and end of each curve. */
   size_t num_keys_embree = num_keys;
   num_keys_embree += num_curves * 2;
+
+  const Attribute *attr_N = embree_curve_oriented(hair, rtc_device_is_sycl) ?
+                                hair->attributes.find(ATTR_STD_VERTEX_NORMAL) :
+                                nullptr;
 
   /* Copy the CV data to Embree */
   for (int t = 0; t < num_motion_steps; ++t) {
@@ -555,7 +632,58 @@ void BVHEmbree::set_curve_vertex_buffer(RTCGeometry geom_id, const Hair *hair, c
     if (update) {
       rtcUpdateGeometryBuffer(geom_id, RTC_BUFFER_TYPE_VERTEX, t);
     }
+
+    if (attr_N) {
+      /* shortcut: the same normals in every motion step, like the kernel's shading; give normals
+       * motion steps if moving oriented ribbons look wrong. */
+      packed_float3 *rtc_normals = nullptr;
+      if (update) {
+        rtc_normals = (packed_float3 *)rtcGetGeometryBufferData(geom_id, RTC_BUFFER_TYPE_NORMAL, t);
+      }
+      else {
+#  if RTC_VERSION >= 40400
+        rtcSetNewGeometryBufferHostDevice(
+#  else
+        rtc_normals = (packed_float3 *)rtcSetNewGeometryBuffer(
+#  endif
+            geom_id,
+            RTC_BUFFER_TYPE_NORMAL,
+            t,
+            RTC_FORMAT_FLOAT3,
+            sizeof(packed_float3),
+            num_keys_embree
+#  if RTC_VERSION >= 40400
+            ,
+            (void **)(&rtc_normals),
+            nullptr
+#  endif
+        );
+      }
+      assert(rtc_normals);
+      if (rtc_normals) {
+        /* The same extra end keys as the vertices (pack_motion_verts). */
+        const packed_normal *normals = attr_N->data<packed_normal>();
+        for (size_t j = 0; j < num_curves; ++j) {
+          const Hair::Curve c = hair->get_curve(j);
+          for (int k = 0; k < c.num_keys; ++k) {
+            rtc_normals[k + 1] = normals[c.first_key + k].decode();
+          }
+          rtc_normals[0] = rtc_normals[1];
+          rtc_normals[c.num_keys + 1] = rtc_normals[c.num_keys];
+          rtc_normals += c.num_keys + 2;
+        }
+      }
+      if (update) {
+        rtcUpdateGeometryBuffer(geom_id, RTC_BUFFER_TYPE_NORMAL, t);
+      }
+    }
   }
+}
+
+/* The kernel's point_shape() is spheres on oneAPI GPUs. */
+static PointShapeType embree_point_shape(const PointCloud *pointcloud, const bool is_sycl)
+{
+  return is_sycl ? POINT_SPHERE : pointcloud->traced_point_shape();
 }
 
 void BVHEmbree::set_point_vertex_buffer(RTCGeometry geom_id,
@@ -570,6 +698,10 @@ void BVHEmbree::set_point_vertex_buffer(RTCGeometry geom_id,
   }
 
   const size_t num_points = pointcloud->num_points();
+  const Attribute *attr_N = (embree_point_shape(pointcloud, rtc_device_is_sycl) ==
+                             POINT_DISC_ORIENTED) ?
+                                pointcloud->attributes.find(ATTR_STD_VERTEX_NORMAL) :
+                                nullptr;
 
   /* Copy the point data to Embree. */
   for (int t = 0; t < num_motion_steps; ++t) {
@@ -610,6 +742,41 @@ void BVHEmbree::set_point_vertex_buffer(RTCGeometry geom_id,
     if (update) {
       rtcUpdateGeometryBuffer(geom_id, RTC_BUFFER_TYPE_VERTEX, t);
     }
+
+    if (attr_N) {
+      /* shortcut: the same normals in every motion step, like the kernel's shading; give normals
+       * motion steps if moving oriented discs look wrong. */
+      packed_float3 *rtc_normals = nullptr;
+      if (update) {
+        rtc_normals = (packed_float3 *)rtcGetGeometryBufferData(geom_id, RTC_BUFFER_TYPE_NORMAL, t);
+      }
+      else {
+#  if RTC_VERSION >= 40400
+        rtcSetNewGeometryBufferHostDevice(
+#  else
+        rtc_normals = (packed_float3 *)rtcSetNewGeometryBuffer(
+#  endif
+            geom_id,
+            RTC_BUFFER_TYPE_NORMAL,
+            t,
+            RTC_FORMAT_FLOAT3,
+            sizeof(packed_float3),
+            num_points
+#  if RTC_VERSION >= 40400
+            ,
+            (void **)(&rtc_normals),
+            nullptr
+#  endif
+        );
+      }
+      assert(rtc_normals);
+      if (rtc_normals) {
+        std::copy_n(attr_N->data<packed_float3>(), num_points, rtc_normals);
+      }
+      if (update) {
+        rtcUpdateGeometryBuffer(geom_id, RTC_BUFFER_TYPE_NORMAL, t);
+      }
+    }
   }
 }
 
@@ -625,7 +792,15 @@ void BVHEmbree::add_points(const Object *ob, const PointCloud *pointcloud, const
     }
   }
 
-  const enum RTCGeometryType type = RTC_GEOMETRY_TYPE_SPHERE_POINT;
+  const PointShapeType shape = embree_point_shape(pointcloud, rtc_device_is_sycl);
+  if (shape != pointcloud->traced_point_shape()) {
+    static std::once_flag warned;
+    std::call_once(warned, [] { LOG_WARNING << "Disc points render as spheres on oneAPI GPUs"; });
+  }
+  const enum RTCGeometryType type = (shape == POINT_DISC_ORIENTED) ?
+                                        RTC_GEOMETRY_TYPE_ORIENTED_DISC_POINT :
+                                    (shape == POINT_DISC) ? RTC_GEOMETRY_TYPE_DISC_POINT :
+                                                            RTC_GEOMETRY_TYPE_SPHERE_POINT;
 
   RTCGeometry geom_id = rtcNewGeometry(rtc_device, type);
 
@@ -657,12 +832,25 @@ static void gsplat_bounds_func(const RTCBoundsFunctionArguments *args)
     }
   }
 
+  RTCBounds *bounds_o = args->bounds_o;
+  if (num_motion_steps == 1) {
+    const BoundBox bounds = pointcloud->gsplat_bounds(args->primID);
+    bounds_o->lower_x = bounds.min.x;
+    bounds_o->lower_y = bounds.min.y;
+    bounds_o->lower_z = bounds.min.z;
+    bounds_o->upper_x = bounds.max.x;
+    bounds_o->upper_y = bounds.max.y;
+    bounds_o->upper_z = bounds.max.z;
+    return;
+  }
+
+  /* shortcut: spheres for the motion steps (the scales and rotations of every step would be
+   * needed); use ellipsoids if moving flat splats are slow. */
   const packed_float3 point = attr_P->data_at_time_step<packed_float3>(
       args->timeStep, num_motion_steps)[args->primID];
   const float radius = attr_R->data_at_time_step<float>(args->timeStep,
                                                         num_motion_steps)[args->primID];
 
-  RTCBounds *bounds_o = args->bounds_o;
   bounds_o->lower_x = point.x - radius;
   bounds_o->lower_y = point.y - radius;
   bounds_o->lower_z = point.z - radius;
@@ -718,8 +906,15 @@ void BVHEmbree::add_curves(const Object *ob, const Hair *hair, const int i)
     num_segments += c.num_segments();
   }
 
+  const bool oriented = embree_curve_oriented(hair, rtc_device_is_sycl);
+  if (oriented != hair->traced_oriented()) {
+    static std::once_flag warned;
+    std::call_once(warned, [] { LOG_WARNING << "Oriented ribbons face the ray on oneAPI GPUs"; });
+  }
   const enum RTCGeometryType type = (hair->curve_shape == CURVE_THICK_LINEAR ?
                                          RTC_GEOMETRY_TYPE_ROUND_LINEAR_CURVE :
+                                     oriented ?
+                                         RTC_GEOMETRY_TYPE_NORMAL_ORIENTED_CATMULL_ROM_CURVE :
                                      hair->curve_shape == CURVE_RIBBON ?
                                          RTC_GEOMETRY_TYPE_FLAT_CATMULL_ROM_CURVE :
                                          RTC_GEOMETRY_TYPE_ROUND_CATMULL_ROM_CURVE);
@@ -779,6 +974,10 @@ void BVHEmbree::refit(Progress &progress)
   /* Update all vertex buffers, then tell Embree to rebuild/-fit the BVHs. */
   unsigned geom_id = 0;
   for (Object *ob : objects) {
+    if (params.top_level) {
+      /* As in build(). */
+      geom_id = ob->class_index * 2;
+    }
     if (!params.top_level || (ob->is_traceable() && !ob->get_geometry()->is_instanced())) {
       Geometry *geom = ob->get_geometry();
 

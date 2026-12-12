@@ -134,6 +134,16 @@ class PathTrace {
    * buffers and will be copied to all devices of the path trace. */
   void copy_from_render_buffers(RenderBuffers *render_buffers);
 
+  /* Host copy of the render buffers of the current big tile, with the number of samples rendered
+   * into them in `params.samples`, as in a full-frame file. Returns null when a render work was
+   * canceled since the buffers were initialized, as their pixels can have different numbers of
+   * samples. */
+  unique_ptr<RenderBuffers> copy_render_tile_to_host();
+
+  /* Upload these buffers to the devices at the next render work instead of zeroing the render
+   * buffers, to continue a render from them. See RenderScheduler::resume(). */
+  void set_resume_render_buffers(unique_ptr<RenderBuffers> buffers);
+
   /* Copy render buffers of the big tile from the device to host.
    * Return true if all copies are successful. */
   bool copy_render_tile_from_device();
@@ -154,10 +164,16 @@ class PathTrace {
    *
    * hdCycles: with `use_effective_params` the noisy passes are read at the resolution they are
    * rendered at (`get_effective_render_tile_params()`), lower than the tile's with the denoiser
-   * upscale. Denoised passes always have the tile's resolution. */
+   * upscale, and the denoised passes at the denoised resolution
+   * (`get_effective_denoised_render_tile_params()`), lower than the tile's with a Pixel Size or
+   * a start resolution divider. */
   bool get_render_tile_pixels(const PassAccessor &pass_accessor,
                               const PassAccessor::Destination &destination,
                               bool use_effective_params = false);
+  /* hdCycles: several passes in one sweep over the buffers, the same pixels as one call per pass
+   * (PassAccessor's batch version). Not for the effective resolution. */
+  bool get_render_tile_pixels(const vector<const PassAccessor *> &accessors,
+                              const vector<PassAccessor::Destination> &destinations);
 
   /* Set pass data for baking. */
   bool set_render_tile_pixels(PassAccessor &pass_accessor, const PassAccessor::Source &source);
@@ -181,6 +197,8 @@ class PathTrace {
   const BufferParams &get_render_tile_params() const;
   /* hdCycles: the same at the resolution the noisy passes are rendered at. */
   const BufferParams &get_effective_render_tile_params() const;
+  /* hdCycles: the same at the resolution of the denoised passes. */
+  const BufferParams &get_effective_denoised_render_tile_params() const;
 
   /* Generate full multi-line report of the rendering process, including rendering parameters,
    * times, and so on. */
@@ -273,6 +291,9 @@ class PathTrace {
   /* CPU device for creating temporary render buffers on the CPU side. */
   unique_ptr<Device> cpu_device_;
 
+  /* Render buffers to continue rendering from, see set_resume_render_buffers(). */
+  unique_ptr<RenderBuffers> resume_render_buffers_;
+
   Film *film_;
   DeviceScene *device_scene_;
 
@@ -355,6 +376,9 @@ class PathTrace {
 
     /* Indicates whether rendering is requested to be canceled by `cancel()`. */
     bool is_requested = false;
+    /* A render work was canceled before it finished since the render buffers were zeroed or
+     * resumed. Works after it (like the tile write after a cancel) do not make them whole. */
+    bool last_work_canceled = false;
 
     /* Synchronization between thread which does `render_samples()` and thread which does
      * `cancel()`. */

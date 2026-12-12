@@ -8,6 +8,7 @@
 #include "session/buffers.h"
 
 #include "util/log.h"
+#include "util/tbb.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -160,8 +161,8 @@ bool PassAccessor::get_render_tile_pixels(const RenderBuffers *render_buffers,
     DCHECK_EQ(destination.num_components, 4) << "Motion pass must have 4 components";
     get_pass_motion(render_buffers, buffer_params, destination);
   }
-  else if (type == PASS_CRYPTOMATTE) {
-    /* Cryptomatte pass. */
+  else if (type == PASS_CRYPTOMATTE || type == PASS_DEEP) {
+    /* Cryptomatte pass, and deep slots read the same way (film/deep_passes.h). */
     DCHECK_EQ(destination.num_components, 4) << "Cryptomatte pass must have 4 components";
     get_pass_cryptomatte(render_buffers, buffer_params, destination);
   }
@@ -179,12 +180,14 @@ bool PassAccessor::get_render_tile_pixels(const RenderBuffers *render_buffers,
       /* Shadow catcher pass. */
       get_pass_shadow_catcher(render_buffers, buffer_params, destination);
     }
-    else if ((pass_info.divide_type != PASS_NONE || pass_info.direct_type != PASS_NONE ||
-              pass_info.indirect_type != PASS_NONE) &&
-             mode != PassMode::DENOISED)
+    else if (((pass_info.divide_type != PASS_NONE || pass_info.direct_type != PASS_NONE ||
+               pass_info.indirect_type != PASS_NONE) &&
+              mode != PassMode::DENOISED) ||
+             (pass_info.divide_type != PASS_NONE && mode == PassMode::DENOISED))
     {
       /* RGB lighting passes that need to divide out color and/or sum direct and indirect.
-       * These can also optionally write alpha like the combined pass. */
+       * These can also optionally write alpha like the combined pass. hdCycles: a denoised one
+       * is denoised with the color, and divided here. */
       get_pass_light_path(render_buffers, buffer_params, destination);
       num_written_components = 4;
     }
@@ -194,9 +197,9 @@ bool PassAccessor::get_render_tile_pixels(const RenderBuffers *render_buffers,
       if (pass_info.num_components == 3) {
         get_pass_float3(render_buffers, buffer_params, destination);
 
-        /* Use alpha for colors passes. */
+        /* Use alpha for colors passes. hdCycles: and light path expressions, as Karma does. */
         if (type == PASS_DIFFUSE_COLOR || type == PASS_GLOSSY_COLOR ||
-            type == PASS_TRANSMISSION_COLOR)
+            type == PASS_TRANSMISSION_COLOR || type == PASS_LPE)
         {
           num_written_components = destination.num_components;
         }
@@ -225,6 +228,44 @@ bool PassAccessor::get_render_tile_pixels(const RenderBuffers *render_buffers,
   return true;
 }
 
+bool PassAccessor::get_render_tile_pixels(const vector<const PassAccessor *> &accessors,
+                                          const vector<Destination> &destinations,
+                                          const RenderBuffers *render_buffers)
+{
+  if (render_buffers == nullptr || render_buffers->buffer.data() == nullptr) {
+    return false;
+  }
+  const BufferParams &params = render_buffers->params;
+  /* Rows cannot be split off a window: the padding covers width x height pixels. */
+  if (accessors.size() < 2 || params.window_x != 0 || params.window_y != 0 ||
+      params.window_width != params.width || params.window_height != params.height)
+  {
+    bool success = true;
+    for (size_t i = 0; i < accessors.size(); i++) {
+      success &= accessors[i]->get_render_tile_pixels(render_buffers, params, destinations[i]);
+    }
+    return success;
+  }
+
+  /* About 1 MB of the buffers per block: a row of 100 LPE AOVs at 640x480 is 0.8 MB. */
+  const size_t row_size = size_t(params.stride) * params.pass_stride * sizeof(float);
+  const int block_rows = int(
+      std::max<size_t>(1, (size_t(1) << 20) / std::max<size_t>(row_size, 1)));
+  const int num_blocks = int(divide_up(params.height, block_rows));
+  parallel_for(0, num_blocks, [&](const int block) {
+    BufferParams block_params = params;
+    block_params.window_y = block * block_rows;
+    block_params.height = block_params.window_height = min(block_rows,
+                                                           params.height - block_params.window_y);
+    for (size_t i = 0; i < accessors.size(); i++) {
+      Destination destination = destinations[i];
+      destination.offset += block_params.window_y * params.width;
+      accessors[i]->get_render_tile_pixels(render_buffers, block_params, destination);
+    }
+  });
+  return true;
+}
+
 void PassAccessor::init_kernel_film_convert(KernelFilmConvert *kfilm_convert,
                                             const BufferParams &buffer_params,
                                             const Destination &destination) const
@@ -245,7 +286,9 @@ void PassAccessor::init_kernel_film_convert(KernelFilmConvert *kfilm_convert,
   if (pass_info.direct_type != PASS_NONE && mode != PassMode::DENOISED) {
     kfilm_convert->pass_offset = buffer_params.get_pass_offset(pass_info.direct_type);
   }
-  kfilm_convert->pass_indirect = buffer_params.get_pass_offset(pass_info.indirect_type);
+  kfilm_convert->pass_indirect = (mode != PassMode::DENOISED) ?
+                                     buffer_params.get_pass_offset(pass_info.indirect_type) :
+                                     PASS_UNUSED;
   kfilm_convert->pass_divide = buffer_params.get_pass_offset(pass_info.divide_type);
 
   kfilm_convert->pass_combined = buffer_params.get_pass_offset(PASS_COMBINED);

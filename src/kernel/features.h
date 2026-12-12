@@ -39,6 +39,10 @@ CCL_NAMESPACE_BEGIN
 #define KERNEL_FEATURE_HAIR (KERNEL_FEATURE_HAIR_RIBBON | KERNEL_FEATURE_HAIR_THICK)
 #define KERNEL_FEATURE_OBJECT_MOTION (1ULL << 15ULL)
 
+/* The OptiX top level is split into chunks of instances under a root (a three-level graph), for
+ * scenes with too many instances for one top level build (device/optix/device_impl.cpp). */
+#define KERNEL_FEATURE_TOP_LEVEL_SPLIT (1ULL << 43ULL)
+
 /* Denotes whether baking functionality is needed. */
 #define KERNEL_FEATURE_BAKING (1ULL << 16ULL)
 
@@ -79,6 +83,9 @@ CCL_NAMESPACE_BEGIN
 /* Use denoising kernels and output denoising passes. */
 #define KERNEL_FEATURE_DENOISING (1ULL << 30ULL)
 
+/* hdCycles: ray count passes (PASS_RAY_COUNT, PASS_INDIRECT_RAY_COUNT). */
+#define KERNEL_FEATURE_RAY_COUNT (1ULL << 45ULL)
+
 /* Light tree. */
 #define KERNEL_FEATURE_LIGHT_TREE (1ULL << 31ULL)
 
@@ -96,6 +103,21 @@ CCL_NAMESPACE_BEGIN
 
 /* Lights with a shadow distance, only blockers within it cast shadows. */
 #define KERNEL_FEATURE_SHADOW_DISTANCE (1ULL << 36ULL)
+
+/* Light path expression passes (PASS_LPE). */
+#define KERNEL_FEATURE_LPE (1ULL << 37ULL)
+
+/* Light path expression passes with the `unoccluded;` prefix: blocked shadow rays still write
+ * them (film/lpe.h). */
+#define KERNEL_FEATURE_LPE_UNOCCLUDED (1ULL << 38ULL)
+
+/* Light path expression passes with the `holdout;` prefix: Matte holdouts hit by the camera are
+ * shaded for them (PATH_RAY_LPE_HOLDOUT). */
+#define KERNEL_FEATURE_LPE_HOLDOUT (1ULL << 40ULL)
+
+/* Deep output: camera layers in per-pixel slots of the render buffer (PASS_DEEP,
+ * film/deep_passes.h). hdCycles: bit 44, after the session 59 lanes (39-43). */
+#define KERNEL_FEATURE_DEEP (1ULL << 44ULL)
 
 /* Shader node feature mask, to specialize shader evaluation for kernels. */
 
@@ -171,6 +193,12 @@ CCL_NAMESPACE_BEGIN
 /* Kernels with OSL support are built separately in OptiX and don't need SVM. */
 #    undef __SVM__
 #  endif
+#endif
+/* Trace sets widen local intersection to a group of objects. Only Embree (CPU) and OptiX filter
+ * by set; elsewhere the masks are not passed (a CPU on BVH2: dropped at run time, see
+ * bvh_trace_set_mask) and local queries keep their old behavior. */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_OPTIX__)
+#  define __TRACE_SETS__
 #endif
 #ifndef __KERNEL_GPU__
 #  if defined(WITH_PATH_GUIDING)

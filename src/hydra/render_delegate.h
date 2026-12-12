@@ -12,6 +12,7 @@
 #include <pxr/imaging/hgi/hgi.h>
 
 #include <atomic>
+#include <climits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -78,12 +79,18 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((previewAdaptiveMinSamples, "cycles:preview_adaptive_min_samples")) \
     ((useAnimatedSeed, "cycles:use_animated_seed")) \
     ((denoisingInputPasses, "cycles:denoising_input_passes")) \
+    ((denoisingTemporal, "cycles:denoising_temporal")) \
+    ((denoisingDlssFinal, "cycles:denoising_dlss_final")) \
+    ((denoisingDlssFinalUpscale, "cycles:denoising_dlss_final_upscale")) \
+    ((denoisingDlssFinalUpscaleFilter, "cycles:denoising_dlss_final_upscale_filter")) \
     ((previewDenoisingInputPasses, "cycles:preview_denoising_input_passes")) \
     ((previewDenoisingPrefilter, "cycles:preview_denoising_prefilter")) \
     ((previewDenoisingQuality, "cycles:preview_denoising_quality")) \
     ((previewDenoisingUpscaleQuality, "cycles:preview_denoising_upscale_quality")) \
     ((houdiniViewport, "houdini:viewport")) \
     (resolution) \
+    (dataWindowNDC) \
+    (viewerMouseClick) \
     (pixelAspectRatio) \
     (aspectRatioConformPolicy) \
     (renderMode) \
@@ -100,6 +107,9 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((materialOverride, "cycles:material_override")) \
     ((dofApertureSize, "cycles:camera:aperture_size")) \
     ((dofFocusDistance, "cycles:camera:focal_distance")) \
+    ((fakeCaustics, "cycles:fake_caustics")) \
+    ((overrideLighting, "cycles:override_lighting")) \
+    ((lightingMode, "lighting_mode")) \
     ((shutterOpen, "shutter:open")) \
     ((shutterClose, "shutter:close"))
 // clang-format on
@@ -107,6 +117,7 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
 
 struct SceneLock;
+class HdCyclesSceneIndexObserver;
 
 class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
  public:
@@ -146,8 +157,11 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
                                        const PXR_NS::SdfPath &id) override;
   void DestroyInstancer(PXR_NS::HdInstancer *instancer) override;
 
+  /* A handle rprim (HdCyclesHandleRprim) when the scene index observer owns geometry. */
   PXR_NS::HdRprim *CreateRprim(const PXR_NS::TfToken &typeId,
                                const PXR_NS::SdfPath &rprimId) override;
+  /* The Cycles mesh, curves, points or volume prim. */
+  PXR_NS::HdRprim *CreateGeometry(const PXR_NS::TfToken &typeId, const PXR_NS::SdfPath &rprimId);
   void DestroyRprim(PXR_NS::HdRprim *rPrim) override;
 
   PXR_NS::HdSprim *CreateSprim(const PXR_NS::TfToken &typeId,
@@ -162,12 +176,33 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
 
   void CommitResources(PXR_NS::HdChangeTracker *tracker) override;
 
+  /* Observes it with HdCyclesSceneIndexObserver unless HD_CYCLES_SCENE_INDEX_OBSERVER is 0. */
+  void SetTerminalSceneIndex(const PXR_NS::HdSceneIndexBaseRefPtr &terminalSceneIndex) override;
+
   void Update() override;
+
+  /* Null when HD_CYCLES_SCENE_INDEX_OBSERVER is 0. */
+  const HdCyclesSceneIndexObserver *GetSceneIndexObserver() const
+  {
+    return _observer.get();
+  }
+  HdCyclesSceneIndexObserver *GetSceneIndexObserver()
+  {
+    return _observer.get();
+  }
 
   /* Mark the prims that HdCyclesSession::RequestResync asked for dirty, so that the next sync
    * syncs them. Scene indices must not send notices during a sync: called after setting changes,
    * after a sync (CommitResources) and after the render pass. */
   void SendResync();
+  /* Sync every light again (DeferSync), for settings their sync reads: Override Lighting, the
+   * light mix weights. */
+  void ResyncLights();
+  /* The light mix of every viewport delegate, from any thread: on / off (enable 1 / 0, -1 keeps
+   * it) and the weights string (nullptr keeps them), like the display options set them. For the
+   * Cycles Light Mixer panel (HdCyclesSetViewportLightMix), as Houdini's Python cannot set display
+   * options. Returns the number of viewport delegates. */
+  static int SetViewportLightMix(int enable, const char *weights);
 
   PXR_NS::TfToken GetMaterialBindingPurpose() const override;
 
@@ -181,6 +216,9 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
 
   PXR_NS::VtValue GetRenderSetting(const PXR_NS::TfToken &key) const override;
 
+  // The render settings as text, which a checkpoint must match to resume (HdCyclesSession)
+  std::string GetCheckpointSettings() const;
+
   PXR_NS::HdCommandDescriptors GetCommandDescriptors() const override;
   bool InvokeCommand(const PXR_NS::TfToken &command, const PXR_NS::HdCommandArgs &args) override;
 
@@ -189,6 +227,8 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   /* HDCYCLES_DISPLAY_DRIVER=0 when the delegate was created: no Cycles display driver. */
   bool _displayDriverDisabled = false;
   std::unique_ptr<HdCyclesSession> _renderParam;
+  /* After _renderParam: its prims finalize with the session. */
+  std::unique_ptr<HdCyclesSceneIndexObserver> _observer;
   /* The resync scene index of the render index, once the render pass is created. */
   HdCyclesResyncSceneIndexPtr GetResyncSceneIndex();
 
@@ -226,6 +266,10 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   /* Set the Cycles settings that have a Karma fallback (GetKarmaFallbacks) using the Karma or
    * Cycles setting `key`, from Karma's settings while the Cycles setting is not authored. */
   void ApplyKarmaFallbacks(const PXR_NS::TfToken &key);
+  /* Set the session's Karma Render Curves As and Render Points As render settings, the default
+   * of curves and points without their own. An authored Cycles Curve Shape wins over Karma's
+   * Render Curves As, as for the scene's shape. */
+  void UpdateKarmaObjectStyles();
   /* Cycles settings in the settings map that were set from Karma's. */
   PXR_NS::TfToken::Set _karmaFallbacks;
 
@@ -235,6 +279,14 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   mutable std::vector<std::string> _checkedTextures;
   mutable std::string _missingTexture;
   mutable std::atomic<bool> _abortReported = false;
+
+  /* The scene counts of the render report (GetRenderStats), counted once per final render:
+   * the ConvergedResets() of the render counted, and the counts. */
+  mutable std::mutex _sceneCountsMutex;
+  mutable unsigned int _sceneCountsResets = UINT_MAX;
+  mutable PXR_NS::VtDictionary _objectCounts;
+  mutable PXR_NS::VtDictionary _lightTypes;
+  mutable PXR_NS::VtDictionary _geometryCounts;
 
   /* houdini:cop_texture_changed arrived: the next CommitResources converts the op: images
    * again. */

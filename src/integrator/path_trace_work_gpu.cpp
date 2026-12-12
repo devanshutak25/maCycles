@@ -1293,10 +1293,20 @@ bool PathTraceWorkGPU::copy_render_buffers_from_device()
     return false;
   }
 
-  queue_->copy_from_device(buffers_->buffer);
-
-  /* Synchronize so that the CPU-side buffer is available at the exit of this function. */
-  return queue_->synchronize();
+  /* hdCycles: in chunks of about 16 MB. One copy of a large buffer (310 MB: 100 LPE AOVs at
+   * 640x480) to pageable host memory took 26 ms and 265 ms in turns with CUDA on Windows, chunks
+   * 25 ms every time. */
+  if (!queue_->synchronize()) {
+    return false;
+  }
+  device_vector<float> &buffer = buffers_->buffer;
+  const size_t row_size = buffer.data_width * sizeof(float);
+  const size_t num_rows = max(buffer.data_height, size_t(1));
+  const size_t chunk_rows = max(size_t(16 << 20) / max(row_size, size_t(1)), size_t(1));
+  for (size_t y = 0; y < num_rows; y += chunk_rows) {
+    buffer.copy_from_device(y, buffer.data_width, min(chunk_rows, num_rows - y));
+  }
+  return !device_->have_error();
 }
 
 bool PathTraceWorkGPU::copy_render_buffers_to_device()
@@ -1359,7 +1369,11 @@ bool PathTraceWorkGPU::kernel_creates_shadow_paths(DeviceKernel kernel)
           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE ||
           kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME ||
           kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING ||
-          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT);
+          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT ||
+          /* AO pass rays of depth-peeled Gaussian splats (gsplat_peel_ao()). */
+          (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST &&
+           (device_scene_->data.kernel_features & KERNEL_FEATURE_AO_PASS) &&
+           device_scene_->data.bvh.gsplat_peel_visibility != 0));
 }
 
 bool PathTraceWorkGPU::kernel_creates_ao_paths(DeviceKernel kernel)

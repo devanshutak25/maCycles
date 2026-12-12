@@ -68,6 +68,7 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("volume_scatter", PASS_VOLUME_SCATTER);
     pass_type_enum.insert("volume_transmit", PASS_VOLUME_TRANSMIT);
     pass_type_enum.insert("visible_lights", PASS_VISIBLE_LIGHTS);
+    pass_type_enum.insert("lpe", PASS_LPE);
 
     /* Data passes. */
     pass_type_enum.insert("depth", PASS_DEPTH);
@@ -80,6 +81,7 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("motion", PASS_MOTION);
     pass_type_enum.insert("motion_weight", PASS_MOTION_WEIGHT);
     pass_type_enum.insert("cryptomatte", PASS_CRYPTOMATTE);
+    pass_type_enum.insert("deep", PASS_DEEP);
     pass_type_enum.insert("aov_color", PASS_AOV_COLOR);
     pass_type_enum.insert("aov_value", PASS_AOV_VALUE);
     pass_type_enum.insert("adaptive_aux_buffer", PASS_ADAPTIVE_AUX_BUFFER);
@@ -101,6 +103,8 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("volume_majorant", PASS_VOLUME_MAJORANT);
     pass_type_enum.insert("volume_majorant_sample_count", PASS_VOLUME_MAJORANT_SAMPLE_COUNT);
     pass_type_enum.insert("render_time", PASS_RENDER_TIME);
+    pass_type_enum.insert("ray_count", PASS_RAY_COUNT);
+    pass_type_enum.insert("indirect_ray_count", PASS_INDIRECT_RAY_COUNT);
 
     pass_type_enum.insert("shadow_catcher", PASS_SHADOW_CATCHER);
     pass_type_enum.insert("shadow_catcher_sample_count", PASS_SHADOW_CATCHER_SAMPLE_COUNT);
@@ -145,6 +149,7 @@ NODE_DEFINE(Pass)
   SOCKET_STRING(name, "Name", ustring());
   SOCKET_BOOLEAN(include_albedo, "Include Albedo", false);
   SOCKET_STRING(lightgroup, "Light Group", ustring());
+  SOCKET_STRING(lpe, "LPE", ustring());
 
   return type;
 }
@@ -221,6 +226,7 @@ PassInfo Pass::get_info(const PassType type,
     case PASS_EMISSION:
     case PASS_BACKGROUND:
     case PASS_VISIBLE_LIGHTS:
+    case PASS_LPE:
       pass_info.num_components = 3;
       pass_info.use_exposure = true;
       pass_info.support_denoise = true; /* hdCycles: see is_denoised_on_request(). */
@@ -327,6 +333,7 @@ PassInfo Pass::get_info(const PassType type,
       break;
 
     case PASS_CRYPTOMATTE:
+    case PASS_DEEP:
       pass_info.num_components = 4;
       break;
 
@@ -378,6 +385,13 @@ PassInfo Pass::get_info(const PassType type,
       pass_info.use_exposure = false;
       pass_info.use_filter = false;
       pass_info.scale = 1000.0f / float(time_fast_frequency());
+      break;
+    case PASS_RAY_COUNT:
+    case PASS_INDIRECT_RAY_COUNT:
+      /* A sum over the pixel's samples, like Karma's `accumulate` filter. */
+      pass_info.num_components = 1;
+      pass_info.use_exposure = false;
+      pass_info.use_filter = false;
       break;
 
     case PASS_AOV_COLOR:
@@ -435,6 +449,7 @@ bool Pass::is_denoised_on_request(const PassType type, const bool is_lightgroup)
     case PASS_EMISSION:
     case PASS_BACKGROUND:
     case PASS_VISIBLE_LIGHTS:
+    case PASS_LPE:
     case PASS_DIFFUSE:
     case PASS_DIFFUSE_DIRECT:
     case PASS_DIFFUSE_INDIRECT:
@@ -480,11 +495,12 @@ const Pass *Pass::find(const unique_ptr_vector<Pass> &passes, const string &name
 const Pass *Pass::find(const unique_ptr_vector<Pass> &passes,
                        PassType type,
                        PassMode mode,
-                       const ustring &lightgroup)
+                       const ustring &lightgroup,
+                       const ustring &lpe)
 {
   for (const Pass *pass : passes) {
     if (pass->get_type() != type || pass->get_mode() != mode ||
-        pass->get_lightgroup() != lightgroup)
+        pass->get_lightgroup() != lightgroup || pass->get_lpe() != lpe)
     {
       continue;
     }

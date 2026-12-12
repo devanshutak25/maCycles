@@ -145,6 +145,44 @@ void device_memory::device_copy_to()
   }
 }
 
+bool device_memory::device_copy_to_ranges(const vector<DeviceMemoryRange> &ranges)
+{
+  if (ranges.empty()) {
+    return true;
+  }
+  if (need_realloc_ || !host_pointer || !device_pointer || device_size < memory_size() ||
+      !device->mem_copy_to_range_supported(*this))
+  {
+    return false;
+  }
+  const size_t bytes = memory_size();
+  size_t end = 0;
+  for (const DeviceMemoryRange &range : ranges) {
+    if (range.size == 0 || range.offset < end || range.offset > bytes ||
+        range.size > bytes - range.offset)
+    {
+      assert(!"Invalid device memory copy range");
+      return false;
+    }
+    end = range.offset + range.size;
+  }
+  /* Each range is one synchronous copy of about 10 us on current GPUs, the time of copying about
+   * 128 KiB in one piece: when the ranges cost more, copy the whole host buffer, which holds the
+   * current data everywhere. */
+  constexpr size_t bytes_per_range = 128 * 1024;
+  if (ranges.size() > 1 && ranges.size() * bytes_per_range >= bytes) {
+    device->mem_copy_to(*this);
+    return true;
+  }
+  for (const DeviceMemoryRange &range : ranges) {
+    device->mem_copy_to_range(*this, range.offset, range.size);
+    if (device->have_error()) {
+      break;
+    }
+  }
+  return true;
+}
+
 void device_memory::device_move_to_host()
 {
   if (host_pointer) {

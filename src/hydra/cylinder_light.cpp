@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2026 Blender Foundation
+/* SPDX-FileCopyrightText: 2026 Devanshu Tak
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -36,6 +36,7 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
     ((useMis, "inputs:cycles:light:use_mis"))
     ((lightgroup, "inputs:cycles:light:lightgroup"))
     ((karmaLpeTag, "inputs:karma:light:lpetag"))
+    ((karmaContributesCaustics, "inputs:karma:light:contributescaustics"))
 );
 // clang-format on
 
@@ -145,9 +146,10 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
     float3 strength = make_float3(color[0], color[1], color[2]) *
                       exp2f(GetTypedValue<float>(lightDs, HdLightTokens->exposure, 0.0f)) *
                       GetTypedValue<float>(lightDs, HdLightTokens->intensity, 1.0f);
-    strength = ApplyLightFilterColor(
-        strength,
-        ReadLightFilters(sceneDelegate, lightDs, GetId(), HdPrimTypeTokens->cylinderLight));
+    std::vector<HdCyclesLightFilter> filters = ReadLightFilters(
+        sceneDelegate, lightDs, GetId(), HdPrimTypeTokens->cylinderLight);
+    LinkLightFilters(session, _object->name.string(), filters);
+    strength = ApplyLightFilterColor(strength, filters);
     if (GetTypedValue<bool>(lightDs, HdLightTokens->normalize, false)) {
       /* The world space area of the side. */
       const Transform &tfm = _object->get_tfm();
@@ -163,12 +165,14 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
     if (auto ds = HdVisibilitySchema::GetFromParent(primDs).GetVisibility()) {
       visible = ds->GetTypedValue(0.0f);
     }
-    visible &= !_instances.IsEmpty();
+    /* Override Lighting turns every light source off. */
+    visible &= !_instances.IsEmpty() && session->GetOverrideLighting() == 0;
 
     unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
     EmissionNode *emission = graph->create_node<EmissionNode>();
     emission->set_color(visible ? strength : zero_float3());
     emission->set_strength(1.0f);
+    BuildCylinderLightFilterNodes(graph.get(), filters, emission);
     /* Only the outside emits: Cycles emission is two-sided and the inside shows through the open
      * ends (+36% light from a short wide tube). */
     GeometryNode *geometry = graph->create_node<GeometryNode>();
@@ -193,6 +197,12 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
                         GetId().GetString() + "\nmultiplier");
         break;
       }
+    }
+    if (!GetKarmaLightValue<bool>(lightDs, _tokens->karmaContributesCaustics, true)) {
+      MaterialWarning("Light " + GetId().GetString() +
+                          ": Karma Contributes to Caustics off is not supported: the light "
+                          "lights caustic paths",
+                      GetId().GetString() + "\ncontributescaustics");
     }
 
     /* Like the other lights: invisible to the camera unless asked to, and it casts no shadows
@@ -221,7 +231,7 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
               GetTypedValue<bool>(
                   lightDs,
                   _tokens->visibleInPrimaryRay,
-                  GetTypedValue<bool>(lightDs, _tokens->karmaRenderLightGeo, false))))
+                  GetKarmaLightValue<bool>(lightDs, _tokens->karmaRenderLightGeo, false))))
       {
         visibility |= PATH_RAY_VISIBILITY_CAMERA;
       }
@@ -231,10 +241,10 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
      * light. Not while the camera sees it: the tube is a mesh, which would render as a catcher.
      * shortcut: a camera-visible cylinder light is missing from the Shadow Catcher pass. */
     _object->set_is_shadow_catcher(!(visibility & PATH_RAY_VISIBILITY_CAMERA));
-    /* Without a light group, Karma's LPE tag: its per-light AOVs are light groups. */
+    /* Without a light group, Karma's LPE tag: light path expressions name tags as light groups. */
     std::string lightgroup = GetTypedValue<std::string>(lightDs, _tokens->lightgroup, "");
     if (lightgroup.empty()) {
-      lightgroup = GetTypedValue<std::string>(lightDs, _tokens->karmaLpeTag, "");
+      lightgroup = GetKarmaLightValue<std::string>(lightDs, _tokens->karmaLpeTag, "");
     }
     _object->set_lightgroup(lightgroup.empty() ? ustring() : ustring(lightgroup));
     /* The tube has no Cast Shadow: Shadow Enable off is a white shadow color. */

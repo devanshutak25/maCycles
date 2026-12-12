@@ -15,7 +15,9 @@
 CCL_NAMESPACE_BEGIN
 
 OptiXDenoiser::OptiXDenoiser(Device *denoiser_device, const DenoiseParams &params)
-    : DenoiserGPU(denoiser_device, params), state_(denoiser_device, "__denoiser_state", true)
+    : DenoiserGPU(denoiser_device, params),
+      state_(denoiser_device, "__denoiser_state", true),
+      guide_scratch_(denoiser_device, "__denoiser_guide_scratch", true)
 {
 }
 
@@ -47,12 +49,70 @@ bool OptiXDenoiser::denoise_buffer(const BufferParams &buffer_params,
   OptiXDevice *const optix_device = static_cast<OptiXDevice *>(denoiser_device_);
   const CUDAContextScope scope(optix_device);
 
-  return DenoiserGPU::denoise_buffer(buffer_params,
-                                     denoised_buffer_params,
-                                     render_buffers,
-                                     num_samples,
-                                     allow_inplace_modification,
-                                     pixel_jitter);
+  /* hdCycles: temporal denoising of a frame sequence, with the denoised beauty of the frame
+   * before as the previous output. Blender's DenoiserPipeline passes its own previous output in
+   * the render buffer instead. */
+  history_prev_ = -1;
+  history_store_ = -1;
+  if (!params_.temporally_stable ||
+      buffer_params.get_pass_offset(PASS_DENOISING_PREVIOUS) != PASS_UNUSED)
+  {
+    return DenoiserGPU::denoise_buffer(buffer_params,
+                                       denoised_buffer_params,
+                                       render_buffers,
+                                       num_samples,
+                                       allow_inplace_modification,
+                                       pixel_jitter);
+  }
+
+  const int2 size = make_int2(denoised_buffer_params.width, denoised_buffer_params.height);
+  /* No frame (a render denoised from the tile files): no history. */
+  const bool have_frame = params_.frame != INT_MIN;
+  for (int i = 0; i < 2 && have_frame; i++) {
+    const History &slot = history_[i];
+    if (slot.frame == params_.frame - 1 && slot.history_id == params_.history_id &&
+        slot.size == size)
+    {
+      history_prev_ = i;
+    }
+  }
+  /* The temporal model needs the flow (the motion pass) and works at the render size. Without the
+   * frame before (the first frame, a cut, a frame gap or a new size) this is the spatial denoise,
+   * whose result starts the history. */
+  const bool use_temporal = history_prev_ != -1 &&
+                            buffer_params.get_pass_offset(PASS_MOTION) != PASS_UNUSED &&
+                            params_.passes != DENOISER_PASS_NONE &&
+                            params_.upscale_factor == 1.0f;
+  if (!use_temporal) {
+    history_prev_ = -1;
+  }
+  if (have_frame) {
+    history_store_ = history_prev_ == 0 ? 1 : 0;
+    History &store = history_[history_store_];
+    store.frame = INT_MIN;
+    store.pixels.alloc_to_device(size_t(size.x) * size.y * 3);
+  }
+  LOG_DEBUG << "OptiX denoiser frame " << params_.frame
+            << (use_temporal ? ": temporal" : ": no previous frame, spatial");
+
+  /* Without the history the context sees the spatial denoiser's parameters. */
+  params_.temporally_stable = use_temporal;
+  const bool result = DenoiserGPU::denoise_buffer(buffer_params,
+                                                  denoised_buffer_params,
+                                                  render_buffers,
+                                                  num_samples,
+                                                  allow_inplace_modification,
+                                                  pixel_jitter);
+  params_.temporally_stable = true;
+
+  /* Cleared by denoise_run() when it could not store the beauty. */
+  if (result && history_store_ != -1) {
+    History &store = history_[history_store_];
+    store.frame = params_.frame;
+    store.history_id = params_.history_id;
+    store.size = size;
+  }
+  return result;
 }
 
 bool OptiXDenoiser::denoise_create_if_needed(DenoiseContext &context)
@@ -197,7 +257,15 @@ bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass
   }
 
   /* Previous output. */
-  if (use_pass_motion_ && context.prev_output.offset != PASS_UNUSED) {
+  if (use_pass_motion_ && history_prev_ != -1) {
+    prev_output_layer.data = history_[history_prev_].pixels.device_pointer;
+    prev_output_layer.width = context.denoised_buffer_params.width;
+    prev_output_layer.height = context.denoised_buffer_params.height;
+    prev_output_layer.rowStrideInBytes = sizeof(float) * 3 * context.denoised_buffer_params.width;
+    prev_output_layer.pixelStrideInBytes = sizeof(float) * 3;
+    prev_output_layer.format = OPTIX_PIXEL_FORMAT_FLOAT3;
+  }
+  else if (use_pass_motion_ && context.prev_output.offset != PASS_UNUSED) {
     const int64_t pass_stride_in_bytes = context.prev_output.pass_stride * sizeof(float);
 
     prev_output_layer.data = context.prev_output.device_pointer +
@@ -264,6 +332,62 @@ bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass
 
   /* Finally run denoising. */
   OptixDenoiserParams params = {}; /* All parameters are disabled/zero. */
+  /* hdCycles: the previous output is valid (OptiX ignores it at 0). */
+  params.temporalModeUsePreviousLayers = use_pass_motion_ && prev_output_layer.data != 0;
+
+  /* hdCycles: the history holds the beauty. Other passes of a temporal frame (light groups,
+   * shadow catcher) get the first frame's inputs: their own noisy image, no previous layers. */
+  const bool beauty = pass.type == PASS_COMBINED && !pass.is_lightgroup;
+  if (use_pass_motion_ && history_prev_ != -1 && !beauty) {
+    prev_output_layer = color_layer;
+    params.temporalModeUsePreviousLayers = 0;
+  }
+
+  /* hdCycles: the temporal models' internal guide layers (OptiX 8: required in temporal modes),
+   * the beauty's kept with the history. A previous one not written by a temporal invoke is zero
+   * and not used. */
+  const size_t guide_pixel_size = sizes_.internalGuideLayerPixelSizeInBytes;
+  if (use_pass_motion_ && guide_pixel_size > 0) {
+    const BufferParams &denoised = context.denoised_buffer_params;
+    const size_t guide_size = guide_pixel_size * denoised.width * denoised.height;
+    const CUstream stream = static_cast<OptiXDeviceQueue *>(denoiser_queue_.get())->stream();
+    device_ptr prev_guide, output_guide;
+    if (beauty && history_prev_ != -1 && history_store_ != -1) {
+      History &prev = history_[history_prev_];
+      History &store = history_[history_store_];
+      if (!prev.guide_valid || prev.guide.memory_size() != guide_size) {
+        prev.guide.alloc_to_device(guide_size);
+        cuda_device_assert(denoiser_device_,
+                           cuMemsetD8Async(prev.guide.device_pointer, 0, guide_size, stream));
+        params.temporalModeUsePreviousLayers = 0;
+      }
+      store.guide.alloc_to_device(guide_size);
+      store.guide_valid = true;
+      prev_guide = prev.guide.device_pointer;
+      output_guide = store.guide.device_pointer;
+    }
+    else {
+      guide_scratch_.alloc_to_device(guide_size * 2);
+      cuda_device_assert(denoiser_device_,
+                         cuMemsetD8Async(guide_scratch_.device_pointer, 0, guide_size, stream));
+      params.temporalModeUsePreviousLayers = 0;
+      prev_guide = guide_scratch_.device_pointer;
+      output_guide = guide_scratch_.device_pointer + guide_size;
+    }
+    for (auto [layer, data] : {std::pair(&guide_layers.previousOutputInternalGuideLayer, prev_guide),
+                               std::pair(&guide_layers.outputInternalGuideLayer, output_guide)})
+    {
+      layer->data = data;
+      layer->width = denoised.width;
+      layer->height = denoised.height;
+      layer->pixelStrideInBytes = guide_pixel_size;
+      layer->rowStrideInBytes = guide_pixel_size * denoised.width;
+      layer->format = OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER;
+    }
+  }
+  else if (history_store_ != -1 && beauty) {
+    history_[history_store_].guide_valid = false;
+  }
 
   optix_device_assert(denoiser_device_,
                       optixUtilDenoiserInvokeTiled(
@@ -280,6 +404,50 @@ bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass
                           sizes_.overlapWindowSizeInPixels,
                           configured_size_.x,
                           configured_size_.y));
+
+  /* hdCycles: the denoised beauty (before the sample scaling of the postprocess) is the next
+   * frame's previous output. One 12 byte row per pixel: the buffer has no row padding. */
+  if (history_store_ != -1 && pass.type == PASS_COMBINED && !pass.is_lightgroup) {
+    const BufferParams &denoised = context.denoised_buffer_params;
+    if (denoised.stride != denoised.width) {
+      history_store_ = -1;
+      return true;
+    }
+    History &store = history_[history_store_];
+    CUDA_MEMCPY2D copy = {};
+    copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    copy.srcDevice = output_layer.data;
+    copy.srcPitch = output_layer.pixelStrideInBytes;
+    copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    copy.dstDevice = store.pixels.device_pointer;
+    copy.dstPitch = sizeof(float) * 3;
+    copy.WidthInBytes = sizeof(float) * 3;
+    copy.Height = size_t(denoised.width) * denoised.height;
+    cuda_device_assert(
+        denoiser_device_,
+        cuMemcpy2DAsync(&copy, static_cast<OptiXDeviceQueue *>(denoiser_queue_.get())->stream()));
+
+    /* The spatial denoiser works on the image upside down (denoise_filter_color_flip_y). */
+    if (!context.denoise_params.temporally_stable) {
+      const int zero = 0;
+      const int pass_stride = 3;
+      const DeviceKernelArguments args(&store.pixels.device_pointer,
+                                       &zero,
+                                       &zero,
+                                       &denoised.width,
+                                       &denoised.height,
+                                       &zero,
+                                       &denoised.width,
+                                       &pass_stride,
+                                       &zero,
+                                       &pass_stride);
+      if (!denoiser_queue_->enqueue(
+              DEVICE_KERNEL_FILTER_COLOR_FLIP_Y, denoised.width * denoised.height / 2, args))
+      {
+        return false;
+      }
+    }
+  }
 
   return true;
 }

@@ -282,12 +282,14 @@ ccl_device_inline bool integrate_shadow_color(KernelGlobals kg,
   return true;
 }
 
-/* The shadow color of a blocked light: its only contribution. */
+/* The shadow color of a blocked light: its only contribution, but for `unoccluded;` light path
+ * expressions. */
 ccl_device_inline void integrate_shadow_color_occluded(KernelGlobals kg,
                                                        IntegratorShadowState state,
                                                        ccl_global float *ccl_restrict
                                                            render_buffer)
 {
+  film_write_direct_light_unoccluded(kg, state, render_buffer, true);
   if (integrate_shadow_color(kg, state, true)) {
     film_write_direct_light(kg, state, render_buffer);
   }
@@ -300,8 +302,11 @@ ccl_device void integrator_shade_shadow(KernelGlobals kg,
 {
   PROFILING_INIT(kg, PROFILING_SHADE_SHADOW_SETUP);
 
-  /* An opaque hit with a shadow color (integrator_intersect_shadow), skip the transparency. */
-  if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_COLOR) {
+  /* An opaque hit with a shadow color or `unoccluded;` light path expressions
+   * (integrator_intersect_shadow), skip the transparency. */
+  if (kernel_data.kernel_features &
+      (KERNEL_FEATURE_SHADOW_COLOR | KERNEL_FEATURE_LPE_UNOCCLUDED))
+  {
     const Spectrum throughput = INTEGRATOR_STATE(state, shadow_path, throughput);
     if (is_zero(throughput)) {
       integrate_shadow_color_occluded(kg, state, render_buffer);
@@ -336,6 +341,7 @@ ccl_device void integrator_shade_shadow(KernelGlobals kg,
 
   /* Path guiding learns the light without its shadow color. */
   guiding_record_direct_light(kg, state);
+  film_write_direct_light_unoccluded(kg, state, render_buffer, false);
   integrate_shadow_color(kg, state, false);
   film_write_direct_light(kg, state, render_buffer);
   integrator_shadow_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);

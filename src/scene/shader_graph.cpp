@@ -317,14 +317,19 @@ void ShaderGraph::disconnect(ShaderInput *to)
   to->disconnect();
 }
 
-void ShaderGraph::relink(ShaderInput *from, ShaderInput *to)
+void ShaderGraph::relink(ShaderInput *from, ShaderInput *to, const bool copy)
 {
   ShaderOutput *out = from->link;
   if (out) {
     disconnect(from);
     connect(out, to);
   }
-  to->parent->copy_value(to->socket_type, *(from->parent), from->socket_type);
+  if (copy) {
+    to->parent->copy_value(to->socket_type, *(from->parent), from->socket_type);
+  }
+  else {
+    to->parent->set_value(to->socket_type, *(from->parent), from->socket_type);
+  }
 }
 
 void ShaderGraph::relink(ShaderOutput *from, ShaderOutput *to)
@@ -1243,7 +1248,18 @@ void ShaderGraph::transform_multi_closure(ShaderNode *node, ShaderOutput *weight
 
 bool ShaderGraph::has_volume_connected()
 {
-  return output()->input("Volume")->link;
+  const bool has_volume = output()->input("Volume")->link;
+
+  if (!finalized && !has_volume) {
+    /* Check if nodes might expand and create a connected volume. */
+    for (ShaderNode *node : nodes) {
+      if (node->has_implicit_volume()) {
+        return true;
+      }
+    }
+  }
+
+  return has_volume;
 }
 
 int ShaderGraph::get_num_closures()
@@ -1274,8 +1290,9 @@ int ShaderGraph::get_num_closures()
        * Transmission: 2
        * Specular: 2
        * Subsurface: 2
-       * Diffuse: 1. */
-      num_closures += 12;
+       * Diffuse: 1.
+       * Specular haze (OpenPBR 1.2): metal 2, specular 2, transmission reflection 2. */
+      num_closures += 12 + (static_cast<OpenPBRBsdfNode *>(node)->has_specular_haze() ? 6 : 0);
     }
     else if (CLOSURE_IS_VOLUME(closure_type)) {
       /* Volume closures are allocated separate to surface closures, and the max size is affected

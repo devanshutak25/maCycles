@@ -189,6 +189,10 @@ ccl_device void shadow_linking_shade(KernelGlobals kg, IntegratorState state)
   /* Branch off shadow kernel. */
   IntegratorShadowState shadow_state = integrate_direct_light_shadow_init_common(
       kg, state, &ray, light_eval, light_group, 0, is_constant_light_shader);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, light_link_receiver) = INTEGRATOR_STATE(
+        state, path, mis_ray_object);
+  }
 
   if (!is_constant_light_shader) {
     integrator_state_write_shadow_light_isect(shadow_state, &isect);
@@ -224,6 +228,26 @@ ccl_device void shadow_linking_shade(KernelGlobals kg, IntegratorState state)
           &diffuse_weight, &glossy_weight, klight->diffuse_fac, klight->glossy_fac);
       INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, pass_diffuse_weight) = diffuse_weight;
       INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, pass_glossy_weight) = glossy_weight;
+    }
+  }
+
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LPE) {
+    /* A light hit of the main path: its bounce event is already in the path state. */
+    const LpeEventKind kind = (isect.type == PRIMITIVE_LAMP) ?
+                                  LPE_EVENT_L :
+                                  lpe_light_kind(kg, LIGHT_TRIANGLE, isect.object);
+    lpe_shadow_single(state,
+                      shadow_state,
+                      lpe_next(kg, INTEGRATOR_STATE(state, path, lpe_state), kind, light_group),
+                      lpe_light_multiplier(kg,
+                                           state,
+                                           (isect.type == PRIMITIVE_LAMP) ?
+                                               &kernel_data_fetch(lights, isect.prim) :
+                                               nullptr));
+    /* A ray of the path, not a light sample: the light a blocker stops is in the `unoccluded;`
+     * passes through the light samples alone (lpe_unoccluded_init). */
+    if (kernel_data.kernel_features & KERNEL_FEATURE_LPE_UNOCCLUDED) {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, lpe_unoccluded_weight) = 0.0f;
     }
   }
 

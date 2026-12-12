@@ -26,6 +26,7 @@
 #  include "util/tbb.h"
 #  include "util/time.h"
 
+#  include <atomic>
 #  include <cstdlib>
 
 #  define __KERNEL_OPTIX__
@@ -113,6 +114,7 @@ OptiXDevice::~OptiXDevice()
   const CUDAContextScope scope(this);
 
   bvh_build_temp_mem.reset();
+  tlas_cache.reset();
   free_bvh_memory_delayed();
 
   sbt_data.free();
@@ -435,6 +437,11 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     pipeline_options.usesMotionBlur = true;
     /* Motion blur can insert motion transforms into the traversal graph.
      * It is no longer a two-level graph then, so need to set flags to allow any configuration. */
+    pipeline_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
+  }
+  /* A split top level is a three-level graph: root, chunk and object instances. */
+  top_level_split = (kernel_features & KERNEL_FEATURE_TOP_LEVEL_SPLIT) != 0;
+  if (top_level_split) {
     pipeline_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
   }
 
@@ -903,7 +910,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 
     /* Set stack size depending on pipeline options. */
     optix_assert(optixPipelineSetStackSize(
-        pipelines[PIP_SHADE], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
+        pipelines[PIP_SHADE], 0, dss, css, max_traversable_graph_depth()));
   }
 
   { /* Create intersection-only pipeline. */
@@ -962,7 +969,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
         link_options.maxTraceDepth * trace_css;
 
     optix_assert(optixPipelineSetStackSize(
-        pipelines[PIP_INTERSECT], 0, 0, css, pipeline_options.usesMotionBlur ? 3 : 2));
+        pipelines[PIP_INTERSECT], 0, 0, css, max_traversable_graph_depth()));
   }
 
   return !have_error();
@@ -1284,7 +1291,7 @@ bool OptiXDevice::load_osl_kernels()
     }
 
     optix_assert(optixPipelineSetStackSize(
-        pipelines[PIP_SHADE], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
+        pipelines[PIP_SHADE], 0, dss, css, max_traversable_graph_depth()));
   }
 
   /* Copy colorsystem data from OSL to the device. */
@@ -1344,7 +1351,8 @@ OSLGlobals *OptiXDevice::get_cpu_osl_memory()
 bool OptiXDevice::build_optix_bvh(BVHOptiX *bvh,
                                   OptixBuildOperation operation,
                                   const OptixBuildInput &build_input,
-                                  const uint16_t num_motion_steps)
+                                  const uint16_t num_motion_steps,
+                                  device_vector<OptixInstance> *free_instances)
 {
   /* Allocate and build acceleration structures only one at a time per device, to prevent
    * parallel builds from running out of memory (since both original and compacted acceleration
@@ -1457,6 +1465,11 @@ bool OptiXDevice::build_optix_bvh(BVHOptiX *bvh,
 
   /* Wait for all operations to finish. */
   cuda_assert(cuStreamSynchronize(nullptr));
+
+  /* The build copied the instances into the structure. */
+  if (free_instances) {
+    free_instances->free();
+  }
 
   /* Compact acceleration structure to save memory (do not do this in viewport for faster builds).
    */
@@ -1807,10 +1820,17 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
                                                                                num_motion_steps);
         const float *radius = attr_R->data_at_time_step<float>(step, num_motion_steps);
 
+        const bool gsplat_ellipsoids = num_motion_steps == 1 &&
+                                       (pointcloud->primitive_type() & PRIMITIVE_GSPLAT);
         for (size_t i = 0; i < num_points; ++i) {
           const PointCloud::Point point = pointcloud->get_point(i);
           BoundBox bounds = BoundBox::empty;
-          point.bounds_grow(points, radius, bounds);
+          if (gsplat_ellipsoids) {
+            bounds = pointcloud->gsplat_bounds(i);
+          }
+          else {
+            point.bounds_grow(points, radius, bounds);
+          }
 
           const size_t index = step * num_points + i;
           aabb_data[index].minX = bounds.min.x;
@@ -1851,252 +1871,598 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
     }
   }
   else {
-    unsigned int num_instances = 0;
-    unsigned int max_num_instances = 0xFFFFFFFF;
-
-    bvh_optix->as_data->free();
-    bvh_optix->traversable_handle = 0;
-    bvh_optix->motion_transform_data->free();
-
+    /* The instance ID is the kernel object index, so the limits are the largest ID plus one and
+     * the instance count of one structure (both 2^28 on current GPUs). */
+    unsigned int max_instance_id = 0xFFFFFFFF;
+    unsigned int max_instances = 0xFFFFFFFF;
     optixDeviceContextGetProperty(context,
                                   OPTIX_DEVICE_PROPERTY_LIMIT_MAX_INSTANCE_ID,
-                                  &max_num_instances,
-                                  sizeof(max_num_instances));
-    /* Do not count first bit, which is used to distinguish instanced and non-instanced objects. */
-    max_num_instances >>= 1;
-    if (bvh->objects.size() > max_num_instances) {
-      progress.set_error(
-          "Failed to build OptiX acceleration structure because there are too many instances");
+                                  &max_instance_id,
+                                  sizeof(max_instance_id));
+    optixDeviceContextGetProperty(context,
+                                  OPTIX_DEVICE_PROPERTY_LIMIT_MAX_INSTANCES_PER_IAS,
+                                  &max_instances,
+                                  sizeof(max_instances));
+    size_t max_rows = std::min(size_t(max_instance_id) + 1, size_t(max_instances));
+    /* Bit 31 of the local query payload p4 marks a trace set mask (kernel/device/optix/bvh.h). */
+    max_rows = std::min(max_rows, size_t(0x80000000u));
+    /* One instance per kernel object: instance arrays have one per row. */
+    size_t num_rows = 0;
+    for (const Object *ob : bvh->objects) {
+      num_rows += ob->num_rows();
+    }
+    if (num_rows > max_rows) {
+      progress.set_error(string_printf(
+          "Failed to build OptiX acceleration structure: %zu instances, the device supports %zu",
+          num_rows,
+          max_rows));
       return;
     }
 
-    /* Fill instance descriptions. */
-    device_vector<OptixInstance> instances(this, "optix tlas instances", MEM_READ_ONLY);
-    instances.alloc(bvh->objects.size());
-
-    /* Calculate total motion transform size and allocate memory for them. */
-    size_t motion_transform_offset = 0;
-    array<uint8_t> motion_transform_host;
-    if (pipeline_options.usesMotionBlur) {
-      size_t total_motion_transform_size = 0;
-      for (Object *const ob : bvh->objects) {
-        if (ob->is_traceable() && ob->use_motion()) {
-          total_motion_transform_size = align_up(total_motion_transform_size,
-                                                 OPTIX_TRANSFORM_BYTE_ALIGNMENT);
-          const size_t motion_keys = max(ob->get_motion().size(), (size_t)2) - 2;
-          total_motion_transform_size = total_motion_transform_size +
-                                        sizeof(OptixSRTMotionTransform) +
-                                        motion_keys * sizeof(OptixSRTData);
-        }
-      }
-
-      assert(bvh_optix->motion_transform_data->device == this);
-      bvh_optix->motion_transform_data->alloc_to_device(total_motion_transform_size);
-      /* Fill all motion transforms on the host and upload them with a single copy, instead of
-       * one small synchronous copy per object. */
-      motion_transform_host.resize(total_motion_transform_size);
+    /* From the second build of the same structure on (interactive updates), keep the instance and
+     * motion transform buffers, and when the objects keep their instance slots, child structures
+     * and motion sizes, rewrite and upload only the instances of the changed objects. A one-time
+     * render keeps nothing. CYCLES_FULL_TOP_LEVEL_BUILD writes every instance as before, as a
+     * reference, and CYCLES_VERIFY_TOP_LEVEL compares a partial rewrite with a full one.
+     * Above max_kept_rows instances (80 bytes each on host and device) nothing is kept either:
+     * every update writes all instances, as a one-time render does. CYCLES_TOP_LEVEL_KEEP_MAX_ROWS
+     * overrides the limit (tests). */
+    static const bool full_top_level = getenv("CYCLES_FULL_TOP_LEVEL_BUILD") != nullptr;
+    static const size_t max_kept_rows = [] {
+      const char *str = getenv("CYCLES_TOP_LEVEL_KEEP_MAX_ROWS");
+      return str ? size_t(atoll(str)) : size_t(16000000);
+    }();
+    const bool above_kept_rows = num_rows > max_kept_rows;
+    /* A split top level writes all instances every time too (only a chunk is on the device). */
+    const bool keep = !full_top_level && !above_kept_rows && !top_level_split &&
+                      tlas_last_built == bvh_optix;
+    if (above_kept_rows && tlas_last_built == bvh_optix) {
+      LOG_DEBUG << "OptiX top level: " << num_rows << " instances above the kept limit "
+                << max_kept_rows << ", writing all of them.";
     }
+    tlas_last_built = bvh_optix;
 
-    /* Assign instance slots and motion transform offsets in object order, then fill them in
-     * parallel: each object only writes its own instance and motion transform. */
-    struct InstanceSlot {
-      Object *ob;
-      OptixTraversableHandle handle;
-      size_t motion_transform_offset;
-    };
-    vector<InstanceSlot> slots;
-    slots.reserve(bvh->objects.size());
-    for (Object *ob : bvh->objects) {
-      /* Skip non-traceable objects. */
-      if (!ob->is_traceable()) {
-        continue;
+    /* A failed partial update (device error) writes every instance again below. */
+    size_t rewritten = 0;
+    const bool incremental = keep && update_top_level_instances(bvh_optix, rewritten);
+
+    if (!incremental) {
+      bvh_optix->motion_transform_data->free();
+      tlas_cache = make_unique<TopLevelCache>();
+      TopLevelCache &cache = *tlas_cache;
+      cache.owner = bvh_optix;
+      cache.motion_blur = pipeline_options.usesMotionBlur != 0;
+      assign_top_level_slots(bvh_optix, cache);
+
+      if (!cache.motion_host.empty()) {
+        assert(bvh_optix->motion_transform_data->device == this);
+        bvh_optix->motion_transform_data->alloc_to_device(cache.motion_host.size());
+      }
+      cache.motion_pointer = bvh_optix->motion_transform_data->device_pointer;
+
+      /* Fill in parallel: each object only writes its own instances and motion transform. */
+      parallel_for(blocked_range<size_t>(0, cache.slots.size(), 64),
+                   [&](const blocked_range<size_t> &r) {
+                     for (size_t slot_index = r.begin(); slot_index != r.end(); slot_index++) {
+                       fill_top_level_instance(cache, slot_index);
+                     }
+                   });
+
+      const CUDAContextScope scope(this);
+
+      /* Get traversable handles to motion transforms. The data is uploaded below, before the
+       * acceleration structure build reads it. */
+      for (size_t slot_index = 0; slot_index < cache.slots.size(); slot_index++) {
+        convert_top_level_motion_handle(cache, slot_index);
       }
 
-      BVHOptiX *const blas = static_cast<BVHOptiX *>(ob->get_geometry()->bvh.get());
-      const OptixTraversableHandle handle = blas->traversable_handle;
-      if (handle == 0) {
-        continue;
+      /* Upload motion transforms. */
+      if (!cache.motion_host.empty()) {
+        cuda_assert(cuMemcpyHtoD(
+            cache.motion_pointer, cache.motion_host.data(), cache.motion_host.size()));
+      }
+      if (!keep) {
+        cache.motion_host.clear();
       }
 
-      size_t offset = SIZE_MAX;
-      if (pipeline_options.usesMotionBlur && ob->use_motion()) {
-        const size_t motion_keys = max(ob->get_motion().size(), (size_t)2) - 2;
-        const size_t motion_transform_size = sizeof(OptixSRTMotionTransform) +
-                                             motion_keys * sizeof(OptixSRTData);
-        offset = align_up(motion_transform_offset, OPTIX_TRANSFORM_BYTE_ALIGNMENT);
-        motion_transform_offset = offset + motion_transform_size;
-        assert(motion_transform_offset <= motion_transform_host.size());
-      }
-      slots.push_back({ob, handle, offset});
-    }
-    num_instances = (unsigned int)slots.size();
-
-    parallel_for(blocked_range<size_t>(0, slots.size(), 64), [&](const blocked_range<size_t> &r) {
-      for (size_t slot_index = r.begin(); slot_index != r.end(); slot_index++) {
-        const InstanceSlot &slot = slots[slot_index];
-        Object *ob = slot.ob;
-        const OptixTraversableHandle handle = slot.handle;
-        OptixInstance &instance = instances[slot_index];
-        memset(&instance, 0, sizeof(instance));
-
-        /* Clear transform to identity matrix. */
-        instance.transform[0] = 1.0f;
-        instance.transform[5] = 1.0f;
-        instance.transform[10] = 1.0f;
-
-        /* Set user instance ID to object index. */
-        instance.instanceId = ob->get_device_index();
-
-        /* Add some of the object visibility bits to the mask.
-         * __prim_visibility contains the combined visibility bits of all instances, so is not
-         * reliable if they differ between instances. But the OptiX visibility mask can only
-         * contain 8 bits, so have to trade-off here and select just a few important ones.
-         */
-        instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
-
-        /* Have to have at least one bit in the mask, or else instance would always be culled. */
-        if (0 == instance.visibilityMask) {
-          instance.visibilityMask = 0xFF;
-        }
-
-        if (ob->get_geometry()->is_hair()) {
-          const Hair *hair = static_cast<const Hair *>(ob->get_geometry());
-          if (hair->curve_shape == CURVE_RIBBON) {
-            instance.sbtOffset = PG_HITD_CURVE_RIBBON - PG_HITD;
-
-            /* Also skip curve ribbons in local trace calls. */
-            instance.visibilityMask |= 4;
-          }
-          else if (hair->curve_shape == CURVE_THICK_LINEAR) {
-            instance.sbtOffset = PG_HITD_CURVE_LINEAR - PG_HITD;
-            if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
-              instance.sbtOffset = PG_HITD_CURVE_LINEAR_MOTION - PG_HITD;
-            }
-          }
-          else {
-            if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
-              /* Select between motion blur and non-motion blur built-in intersection module. */
-              instance.sbtOffset = PG_HITD_MOTION - PG_HITD;
-            }
-          }
-        }
-        else if (ob->get_geometry()->is_pointcloud()) {
-          /* Use the hit group that has an intersection program for point clouds. */
-          instance.sbtOffset = PG_HITD_POINTCLOUD - PG_HITD;
-
-          /* Also skip point clouds in local trace calls. */
-          instance.visibilityMask |= 4;
-        }
-        {
-          /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick
-           * curves, since it needs to filter out end-caps there).
-           *
-           * It is enabled where necessary (visibility mask exceeds 8 bits or the other any-hit
-           * programs like __anyhit__kernel_optix_shadow_all_hit) via
-           * OPTIX_RAY_FLAG_ENFORCE_ANYHIT.
-           */
-          instance.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
-        }
-
-        /* Insert motion traversable if object has motion. */
-        if (slot.motion_transform_offset != SIZE_MAX) {
-          /* Fill host side memory for motion transform with transform data. */
-          OptixSRTMotionTransform *motion_transform = reinterpret_cast<OptixSRTMotionTransform *>(
-              motion_transform_host.data() + slot.motion_transform_offset);
-          motion_transform->child = handle;
-          motion_transform->motionOptions.numKeys = ob->get_motion().size();
-          motion_transform->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
-          motion_transform->motionOptions.timeBegin = 0.0f;
-          motion_transform->motionOptions.timeEnd = 1.0f;
-
-          OptixSRTData *const srt_data = motion_transform->srtData;
-          array<DecomposedTransform> decomp(ob->get_motion().size());
-          transform_motion_decompose(
-              decomp.data(), ob->get_motion().data(), ob->get_motion().size());
-
-          for (size_t i = 0; i < ob->get_motion().size(); ++i) {
-            /* Scale. */
-            srt_data[i].sx = decomp[i].y.w; /* scale.x.x */
-            srt_data[i].sy = decomp[i].z.w; /* scale.y.y */
-            srt_data[i].sz = decomp[i].w.w; /* scale.z.z */
-
-            /* Shear. */
-            srt_data[i].a = decomp[i].z.x; /* scale.x.y */
-            srt_data[i].b = decomp[i].z.y; /* scale.x.z */
-            srt_data[i].c = decomp[i].w.x; /* scale.y.z */
-            assert(decomp[i].z.z == 0.0f); /* scale.y.x */
-            assert(decomp[i].w.y == 0.0f); /* scale.z.x */
-            assert(decomp[i].w.z == 0.0f); /* scale.z.y */
-
-            /* Pivot point. */
-            srt_data[i].pvx = 0.0f;
-            srt_data[i].pvy = 0.0f;
-            srt_data[i].pvz = 0.0f;
-
-            /* Rotation. */
-            srt_data[i].qx = decomp[i].x.x;
-            srt_data[i].qy = decomp[i].x.y;
-            srt_data[i].qz = decomp[i].x.z;
-            srt_data[i].qw = decomp[i].x.w;
-
-            /* Translation. */
-            srt_data[i].tx = decomp[i].y.x;
-            srt_data[i].ty = decomp[i].y.y;
-            srt_data[i].tz = decomp[i].y.z;
-          }
-        }
-        else {
-          instance.traversableHandle = handle;
-
-          if (ob->get_geometry()->is_instanced()) {
-            /* Set transform matrix. */
-            memcpy(instance.transform, &ob->get_tfm(), sizeof(instance.transform));
-          }
-        }
-      }
-    });
-
-    const CUDAContextScope scope(this);
-
-    /* Get traversable handles to motion transforms. The data is uploaded below, before the
-     * acceleration structure build reads it. */
-    for (size_t slot_index = 0; slot_index < slots.size(); slot_index++) {
-      if (slots[slot_index].motion_transform_offset != SIZE_MAX) {
-        optixConvertPointerToTraversableHandle(context,
-                                               bvh_optix->motion_transform_data->device_pointer +
-                                                   slots[slot_index].motion_transform_offset,
-                                               OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM,
-                                               &instances[slot_index].traversableHandle);
+      /* Upload instance descriptions (a split top level uploads them one chunk at a time). */
+      if (!top_level_split) {
+        cache.instances->copy_to_device();
       }
     }
 
-    /* Upload motion transforms. */
-    if (motion_transform_offset > 0) {
-      cuda_assert(cuMemcpyHtoD(bvh_optix->motion_transform_data->device_pointer,
-                               motion_transform_host.data(),
-                               motion_transform_offset));
-    }
-    motion_transform_host.clear();
+    TopLevelCache &cache = *tlas_cache;
+    cache.complete = false;
+    bvh_optix->as_data->free();
+    bvh_optix->chunk_data.clear();
+    bvh_optix->traversable_handle = 0;
 
-    /* Upload instance descriptions. */
-    instances.resize(num_instances);
-    instances.copy_to_device();
+    /* Split top level: build the chunks first, then the root over them. */
+    device_vector<OptixInstance> roots(this, "optix tlas roots", MEM_READ_ONLY);
+    const bool split_ok = !top_level_split || build_top_level_chunks(bvh_optix, cache, roots);
+    device_vector<OptixInstance> &instances = top_level_split ? roots : *cache.instances;
 
     /* Build top-level acceleration structure (TLAS) */
     OptixBuildInput build_input = {};
     build_input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
     build_input.instanceArray.instances = instances.device_pointer;
-    build_input.instanceArray.numInstances = num_instances;
+    build_input.instanceArray.numInstances = (unsigned int)instances.size();
 
-    if (!build_optix_bvh(bvh_optix, OPTIX_BUILD_OPERATION_BUILD, build_input, 0)) {
+    /* Instances that are not kept are freed before the compaction, which would otherwise hold
+     * them together with the original and the compacted structure (the device memory peak). */
+    if (!split_ok || !build_optix_bvh(bvh_optix,
+                                      OPTIX_BUILD_OPERATION_BUILD,
+                                      build_input,
+                                      0,
+                                      keep ? nullptr : &instances))
+    {
       progress.set_error("Failed to build OptiX acceleration structure");
     }
     tlas_handle = bvh_optix->traversable_handle;
+    cache.complete = !have_error() && !progress.get_error();
+
+    if (incremental) {
+      LOG_DEBUG << "OptiX top level: rewrote " << rewritten << " of " << cache.num_instances
+                << " instances.";
+      static const bool verify = getenv("CYCLES_VERIFY_TOP_LEVEL") != nullptr;
+      string difference;
+      if (verify && cache.complete && !verify_top_level_instances(bvh_optix, difference)) {
+        progress.set_error("Top level verification failed: " + difference);
+        cache.complete = false;
+      }
+    }
+    if (!keep || !cache.complete) {
+      /* The instances are copied into the structure by the build. */
+      tlas_cache.reset();
+    }
   }
+}
+
+bool OptiXDevice::build_top_level_chunks(BVHOptiX *bvh_optix,
+                                         const TopLevelCache &cache,
+                                         device_vector<OptixInstance> &roots)
+{
+  /* Build one structure per chunk of consecutive instances, uploading only that chunk's
+   * instances, and compact it before the next one, so the device memory peak is the compacted
+   * chunks plus one chunk build instead of one build over all instances. The root holds one
+   * instance per chunk. CYCLES_TOP_LEVEL_CHUNK_ROWS overrides the chunk size (tests). */
+  static const size_t chunk_rows = [] {
+    const char *str = getenv("CYCLES_TOP_LEVEL_CHUNK_ROWS");
+    return std::max(str ? size_t(atoll(str)) : size_t(4000000), size_t(1));
+  }();
+  const size_t num_instances = cache.num_instances;
+  const size_t num_chunks = divide_up(num_instances, chunk_rows);
+  const OptixInstance *instances = cache.instances->data();
+
+  device_only_memory<char> chunk_instances(this, "optix tlas chunk instances", false);
+  chunk_instances.alloc_to_device(std::min(chunk_rows, num_instances) * sizeof(OptixInstance));
+  if (num_instances && !chunk_instances.device_pointer) {
+    return false;
+  }
+
+  OptixInstance *root = roots.alloc(num_chunks);
+  unique_ptr<device_only_memory<char>> root_data = std::move(bvh_optix->as_data);
+  /* Chunks are never updated (a split top level is always rebuilt), so build them to trace fast
+   * and compact them in the viewport too: ~160 instead of ~187 bytes per instance. */
+  const int bvh_type = bvh_optix->params.bvh_type;
+  bvh_optix->params.bvh_type = BVH_TYPE_STATIC;
+  bool ok = true;
+  for (size_t chunk = 0; chunk < num_chunks && ok; chunk++) {
+    const size_t first = chunk * chunk_rows;
+    const size_t count = std::min(chunk_rows, num_instances - first);
+    {
+      const CUDAContextScope scope(this);
+      cuda_assert(cuMemcpyHtoD(
+          chunk_instances.device_pointer, instances + first, count * sizeof(OptixInstance)));
+    }
+
+    OptixBuildInput build_input = {};
+    build_input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    build_input.instanceArray.instances = chunk_instances.device_pointer;
+    build_input.instanceArray.numInstances = (unsigned int)count;
+    bvh_optix->as_data = make_unique<device_only_memory<char>>(this, "optix tlas chunk", false);
+    ok = build_optix_bvh(bvh_optix, OPTIX_BUILD_OPERATION_BUILD, build_input, 0);
+    bvh_optix->chunk_data.push_back(std::move(bvh_optix->as_data));
+
+    /* Identity transform, no flags and SBT offset 0 (OptiX adds the offsets of all levels), and
+     * every visibility bit of the chunk, the object instances below filter by their own. */
+    OptixInstance &chunk_instance = root[chunk];
+    memset(&chunk_instance, 0, sizeof(chunk_instance));
+    chunk_instance.transform[0] = 1.0f;
+    chunk_instance.transform[5] = 1.0f;
+    chunk_instance.transform[10] = 1.0f;
+    chunk_instance.traversableHandle = bvh_optix->traversable_handle;
+    for (size_t i = first; i < first + count; i++) {
+      chunk_instance.visibilityMask |= instances[i].visibilityMask;
+    }
+  }
+  bvh_optix->params.bvh_type = bvh_type;
+  bvh_optix->as_data = std::move(root_data);
+  bvh_optix->traversable_handle = 0;
+  chunk_instances.free();
+  if (!ok) {
+    return false;
+  }
+
+  LOG_DEBUG << "OptiX top level: split " << num_instances << " instances into " << num_chunks
+            << " chunks of up to " << chunk_rows << ".";
+  roots.copy_to_device();
+  return !have_error();
+}
+
+OptixTraversableHandle OptiXDevice::top_level_child_handle(const Object *ob) const
+{
+  /* Non-traceable objects have no instance. */
+  if (!ob->is_traceable()) {
+    return 0;
+  }
+  const BVHOptiX *const blas = static_cast<const BVHOptiX *>(ob->get_geometry()->bvh.get());
+  return blas ? blas->traversable_handle : 0;
+}
+
+size_t OptiXDevice::top_level_motion_transform_size(const Object *ob) const
+{
+  if (!pipeline_options.usesMotionBlur || !ob->use_motion()) {
+    return 0;
+  }
+  const size_t motion_keys = max(ob->get_motion().size(), (size_t)2) - 2;
+  return sizeof(OptixSRTMotionTransform) + motion_keys * sizeof(OptixSRTData);
+}
+
+void OptiXDevice::assign_top_level_slots(BVHOptiX *bvh_optix, TopLevelCache &cache)
+{
+  /* Assign instance slots and motion transform offsets in object order. */
+  const vector<Object *> &objects = bvh_optix->objects;
+  cache.slots.clear();
+  cache.slots.reserve(objects.size());
+  cache.object_slot.assign(objects.size(), -1);
+  size_t num_instances = 0;
+  size_t motion_transform_offset = 0;
+  for (size_t object_index = 0; object_index < objects.size(); object_index++) {
+    Object *ob = objects[object_index];
+    const OptixTraversableHandle handle = top_level_child_handle(ob);
+    if (handle == 0) {
+      continue;
+    }
+    TopLevelSlot slot;
+    slot.ob = ob;
+    slot.handle = handle;
+    slot.generation = ob->update_generation;
+    slot.index = ob->get_device_index();
+    slot.rows = ob->num_rows();
+    slot.first_instance = num_instances;
+    slot.motion_transform_size = top_level_motion_transform_size(ob);
+    if (slot.motion_transform_size) {
+      slot.motion_transform_offset = align_up(motion_transform_offset,
+                                              OPTIX_TRANSFORM_BYTE_ALIGNMENT);
+      motion_transform_offset = slot.motion_transform_offset + slot.motion_transform_size;
+    }
+    cache.object_slot[object_index] = int(cache.slots.size());
+    cache.slots.push_back(slot);
+    num_instances += slot.rows;
+  }
+  cache.num_instances = num_instances;
+  /* Fill all motion transforms on the host and upload them with a single copy, instead of one
+   * small synchronous copy per object. Zeroed: the padding is never written. */
+  cache.motion_host.resize(motion_transform_offset);
+  if (motion_transform_offset) {
+    memset(cache.motion_host.data(), 0, motion_transform_offset);
+  }
+  cache.instances = make_unique<device_vector<OptixInstance>>(
+      this, "optix tlas instances", MEM_READ_ONLY);
+  cache.instances->alloc(num_instances);
+}
+
+void OptiXDevice::fill_top_level_instance(TopLevelCache &cache, const size_t slot_index)
+{
+  TopLevelSlot &slot = cache.slots[slot_index];
+  Object *ob = slot.ob;
+  const OptixTraversableHandle handle = slot.handle;
+  OptixInstance &instance = (*cache.instances)[slot.first_instance];
+  memset(&instance, 0, sizeof(instance));
+
+  /* Clear transform to identity matrix. */
+  instance.transform[0] = 1.0f;
+  instance.transform[5] = 1.0f;
+  instance.transform[10] = 1.0f;
+
+  /* Set user instance ID to object index. */
+  instance.instanceId = ob->get_device_index();
+
+  /* Add some of the object visibility bits to the mask.
+   * __prim_visibility contains the combined visibility bits of all instances, so is not
+   * reliable if they differ between instances. But the OptiX visibility mask can only
+   * contain 8 bits, so have to trade-off here and select just a few important ones.
+   */
+  instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
+
+  /* Have to have at least one bit in the mask, or else instance would always be culled. */
+  if (0 == instance.visibilityMask) {
+    instance.visibilityMask = 0xFF;
+  }
+
+  if (ob->get_geometry()->is_hair()) {
+    const Hair *hair = static_cast<const Hair *>(ob->get_geometry());
+    if (hair->curve_shape == CURVE_RIBBON) {
+      instance.sbtOffset = PG_HITD_CURVE_RIBBON - PG_HITD;
+
+      /* Also skip curve ribbons in local trace calls. */
+      instance.visibilityMask |= 4;
+    }
+    else if (hair->curve_shape == CURVE_THICK_LINEAR) {
+      instance.sbtOffset = PG_HITD_CURVE_LINEAR - PG_HITD;
+      if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
+        instance.sbtOffset = PG_HITD_CURVE_LINEAR_MOTION - PG_HITD;
+      }
+    }
+    else {
+      if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
+        /* Select between motion blur and non-motion blur built-in intersection module. */
+        instance.sbtOffset = PG_HITD_MOTION - PG_HITD;
+      }
+    }
+  }
+  else if (ob->get_geometry()->is_pointcloud()) {
+    /* Use the hit group that has an intersection program for point clouds. */
+    instance.sbtOffset = PG_HITD_POINTCLOUD - PG_HITD;
+
+    /* Also skip point clouds in local trace calls. */
+    instance.visibilityMask |= 4;
+  }
+  {
+    /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick
+     * curves, since it needs to filter out end-caps there).
+     *
+     * It is enabled where necessary (visibility mask exceeds 8 bits or the other any-hit
+     * programs like __anyhit__kernel_optix_shadow_all_hit) via
+     * OPTIX_RAY_FLAG_ENFORCE_ANYHIT.
+     */
+    instance.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
+  }
+
+  /* Insert motion traversable if object has motion. */
+  if (slot.motion_transform_offset != SIZE_MAX) {
+    /* Fill host side memory for motion transform with transform data. */
+    OptixSRTMotionTransform *motion_transform = reinterpret_cast<OptixSRTMotionTransform *>(
+        cache.motion_host.data() + slot.motion_transform_offset);
+    motion_transform->child = handle;
+    motion_transform->motionOptions.numKeys = ob->get_motion().size();
+    motion_transform->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
+    motion_transform->motionOptions.timeBegin = 0.0f;
+    motion_transform->motionOptions.timeEnd = 1.0f;
+
+    OptixSRTData *const srt_data = motion_transform->srtData;
+    array<DecomposedTransform> decomp(ob->get_motion().size());
+    transform_motion_decompose(
+        decomp.data(), ob->get_motion().data(), ob->get_motion().size());
+
+    for (size_t i = 0; i < ob->get_motion().size(); ++i) {
+      /* Scale. */
+      srt_data[i].sx = decomp[i].y.w; /* scale.x.x */
+      srt_data[i].sy = decomp[i].z.w; /* scale.y.y */
+      srt_data[i].sz = decomp[i].w.w; /* scale.z.z */
+
+      /* Shear. */
+      srt_data[i].a = decomp[i].z.x; /* scale.x.y */
+      srt_data[i].b = decomp[i].z.y; /* scale.x.z */
+      srt_data[i].c = decomp[i].w.x; /* scale.y.z */
+      assert(decomp[i].z.z == 0.0f); /* scale.y.x */
+      assert(decomp[i].w.y == 0.0f); /* scale.z.x */
+      assert(decomp[i].w.z == 0.0f); /* scale.z.y */
+
+      /* Pivot point. */
+      srt_data[i].pvx = 0.0f;
+      srt_data[i].pvy = 0.0f;
+      srt_data[i].pvz = 0.0f;
+
+      /* Rotation. */
+      srt_data[i].qx = decomp[i].x.x;
+      srt_data[i].qy = decomp[i].x.y;
+      srt_data[i].qz = decomp[i].x.z;
+      srt_data[i].qw = decomp[i].x.w;
+
+      /* Translation. */
+      srt_data[i].tx = decomp[i].y.x;
+      srt_data[i].ty = decomp[i].y.y;
+      srt_data[i].tz = decomp[i].y.z;
+    }
+  }
+  else {
+    instance.traversableHandle = handle;
+
+    if (ob->get_geometry()->is_instanced()) {
+      /* Set transform matrix. */
+      memcpy(instance.transform, &ob->get_tfm(), sizeof(instance.transform));
+    }
+  }
+
+  if (ob->is_instance_array()) {
+    /* The rows share all but the transform and the object index, and have no motion. */
+    assert(slot.motion_transform_offset == SIZE_MAX);
+    const OptixInstance base = instance;
+    const array<Transform> &tfm = ob->get_instance_tfm();
+    parallel_for(blocked_range<size_t>(0, tfm.size(), 4096), [&](const blocked_range<size_t> &rows) {
+      for (size_t k = rows.begin(); k != rows.end(); k++) {
+        OptixInstance &row = (*cache.instances)[slot.first_instance + k];
+        row = base;
+        row.instanceId = ob->get_device_index(k);
+        memcpy(row.transform, &tfm[k], sizeof(row.transform));
+      }
+    });
+  }
+}
+
+void OptiXDevice::convert_top_level_motion_handle(TopLevelCache &cache, const size_t slot_index)
+{
+  const TopLevelSlot &slot = cache.slots[slot_index];
+  if (slot.motion_transform_offset != SIZE_MAX) {
+    optixConvertPointerToTraversableHandle(context,
+                                           cache.motion_pointer + slot.motion_transform_offset,
+                                           OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM,
+                                           &(*cache.instances)[slot.first_instance]
+                                                .traversableHandle);
+  }
+}
+
+bool OptiXDevice::update_top_level_instances(BVHOptiX *bvh_optix, size_t &rewritten)
+{
+  rewritten = 0;
+  const vector<Object *> &objects = bvh_optix->objects;
+  if (!tlas_cache || tlas_cache->owner != bvh_optix || !tlas_cache->complete ||
+      tlas_cache->motion_blur != (pipeline_options.usesMotionBlur != 0) ||
+      tlas_cache->object_slot.size() != objects.size() ||
+      tlas_cache->motion_pointer != bvh_optix->motion_transform_data->device_pointer)
+  {
+    return false;
+  }
+  TopLevelCache &cache = *tlas_cache;
+
+  /* Every object must keep its slot (instance or not, object, index, rows) and motion transform
+   * size; a changed object is one written by the object manager since the last build, or whose
+   * geometry or child structure changed. Anything else takes the full path. */
+  std::atomic<bool> layout_changed{false};
+  vector<uint8_t> changed(cache.slots.size(), 0);
+  parallel_for(blocked_range<size_t>(0, objects.size(), 1024), [&](const blocked_range<size_t> &r) {
+    for (size_t object_index = r.begin(); object_index != r.end(); object_index++) {
+      if (layout_changed) {
+        return;
+      }
+      const Object *ob = objects[object_index];
+      const int slot_index = cache.object_slot[object_index];
+      const OptixTraversableHandle handle = top_level_child_handle(ob);
+      if ((handle != 0) != (slot_index >= 0)) {
+        layout_changed = true;
+        return;
+      }
+      if (slot_index < 0) {
+        continue;
+      }
+      const TopLevelSlot &slot = cache.slots[slot_index];
+      if (slot.ob != ob || slot.index != ob->get_device_index() || slot.rows != ob->num_rows() ||
+          slot.motion_transform_size != top_level_motion_transform_size(ob))
+      {
+        layout_changed = true;
+        return;
+      }
+      if (slot.handle != handle || slot.generation != ob->update_generation ||
+          ob->is_modified() || ob->get_geometry()->is_modified())
+      {
+        changed[slot_index] = 1;
+      }
+    }
+  });
+  if (layout_changed) {
+    return false;
+  }
+
+  vector<size_t> slots;
+  for (size_t slot_index = 0; slot_index < changed.size(); slot_index++) {
+    if (changed[slot_index]) {
+      slots.push_back(slot_index);
+    }
+  }
+  if (slots.empty()) {
+    return true;
+  }
+
+  /* Rewrite the changed slots. A motion transform keeps its size and device address, so its
+   * traversable handle is converted again to the same value. */
+  parallel_for(blocked_range<size_t>(0, slots.size(), 64), [&](const blocked_range<size_t> &r) {
+    for (size_t i = r.begin(); i != r.end(); i++) {
+      TopLevelSlot &slot = cache.slots[slots[i]];
+      slot.handle = top_level_child_handle(slot.ob);
+      slot.generation = slot.ob->update_generation;
+      fill_top_level_instance(cache, slots[i]);
+    }
+  });
+
+  const CUDAContextScope scope(this);
+  bool motion_changed = false;
+  vector<DeviceMemoryRange> ranges;
+  for (const size_t slot_index : slots) {
+    const TopLevelSlot &slot = cache.slots[slot_index];
+    convert_top_level_motion_handle(cache, slot_index);
+    motion_changed |= slot.motion_transform_offset != SIZE_MAX;
+    rewritten += slot.rows;
+    const DeviceMemoryRange range{slot.first_instance * sizeof(OptixInstance),
+                                  slot.rows * sizeof(OptixInstance)};
+    if (!ranges.empty() && ranges.back().offset + ranges.back().size == range.offset) {
+      ranges.back().size += range.size;
+    }
+    else {
+      ranges.push_back(range);
+    }
+  }
+  /* The motion transforms are small next to the instances: copy them in one piece. */
+  if (motion_changed) {
+    cuda_assert(
+        cuMemcpyHtoD(cache.motion_pointer, cache.motion_host.data(), cache.motion_host.size()));
+  }
+  if (!cache.instances->copy_to_device_ranges(ranges)) {
+    cache.instances->copy_to_device();
+  }
+  return !have_error();
+}
+
+bool OptiXDevice::verify_top_level_instances(BVHOptiX *bvh_optix, string &difference)
+{
+  /* Write every instance again in a new cache with the same motion buffer, and compare it with
+   * the kept host data and with the device copies. */
+  const TopLevelCache &cache = *tlas_cache;
+  TopLevelCache full;
+  full.owner = bvh_optix;
+  full.motion_blur = pipeline_options.usesMotionBlur != 0;
+  assign_top_level_slots(bvh_optix, full);
+  full.motion_pointer = cache.motion_pointer;
+  for (size_t slot_index = 0; slot_index < full.slots.size(); slot_index++) {
+    fill_top_level_instance(full, slot_index);
+  }
+  const CUDAContextScope scope(this);
+  for (size_t slot_index = 0; slot_index < full.slots.size(); slot_index++) {
+    convert_top_level_motion_handle(full, slot_index);
+  }
+  if (full.num_instances != cache.num_instances || full.motion_host.size() != cache.motion_host.size()) {
+    difference = "instance or motion transform count";
+    return false;
+  }
+  const size_t instance_bytes = cache.num_instances * sizeof(OptixInstance);
+  vector<uint8_t> device_instances(instance_bytes);
+  vector<uint8_t> device_motion(cache.motion_host.size());
+  if (instance_bytes) {
+    cuda_assert(cuMemcpyDtoH(device_instances.data(), cache.instances->device_pointer, instance_bytes));
+  }
+  if (!device_motion.empty()) {
+    cuda_assert(cuMemcpyDtoH(device_motion.data(), cache.motion_pointer, device_motion.size()));
+  }
+  for (size_t i = 0; i < cache.num_instances; i++) {
+    const void *a = full.instances->data() + i;
+    if (memcmp(a, cache.instances->data() + i, sizeof(OptixInstance)) != 0 ||
+        memcmp(a, device_instances.data() + i * sizeof(OptixInstance), sizeof(OptixInstance)) != 0)
+    {
+      difference = string_printf("instance %zu on %s", i, info.description.c_str());
+      return false;
+    }
+  }
+  if (!full.motion_host.empty() &&
+      (memcmp(full.motion_host.data(), cache.motion_host.data(), full.motion_host.size()) != 0 ||
+       memcmp(full.motion_host.data(), device_motion.data(), full.motion_host.size()) != 0))
+  {
+    difference = "motion transforms on " + info.description;
+    return false;
+  }
+  return true;
 }
 
 void OptiXDevice::release_bvh(BVH *bvh)
 {
+  if (bvh->params.top_level) {
+    if (tlas_cache && tlas_cache->owner == bvh) {
+      tlas_cache.reset();
+    }
+    if (tlas_last_built == bvh) {
+      tlas_last_built = nullptr;
+    }
+  }
   thread_scoped_lock lock(delayed_free_bvh_mutex);
   /* Do delayed free of BVH memory, since geometry holding BVH might be deleted
    * while GPU is still rendering. */
@@ -2104,6 +2470,10 @@ void OptiXDevice::release_bvh(BVH *bvh)
 
   delayed_free_bvh_memory.emplace_back(std::move(bvh_optix->as_data));
   delayed_free_bvh_memory.emplace_back(std::move(bvh_optix->motion_transform_data));
+  for (unique_ptr<device_only_memory<char>> &chunk : bvh_optix->chunk_data) {
+    delayed_free_bvh_memory.emplace_back(std::move(chunk));
+  }
+  bvh_optix->chunk_data.clear();
   bvh_optix->traversable_handle = 0;
 }
 

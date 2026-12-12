@@ -273,7 +273,10 @@ ccl_device Spectrum fresnel_conductor(const float cosi, const complex<Spectrum> 
       cosi, 1.0f, {ior.re.y, ior.im.y}, -1.0f, R_s_y, R_p_y, nullptr, nullptr);
   fresnel_conductor_polarized(
       cosi, 1.0f, {ior.re.z, ior.im.z}, -1.0f, R_s_z, R_p_z, nullptr, nullptr);
-  return (make_float3(R_s_x, R_s_y, R_s_z) + make_float3(R_p_x, R_p_y, R_p_z)) * 0.5f;
+  const Spectrum F = (make_float3(R_s_x, R_s_y, R_s_z) + make_float3(R_p_x, R_p_y, R_p_z)) * 0.5f;
+  /* n = 1, k = 0 (e.g. artistic_ior of a zero reflectivity) reflects nothing, but the equations
+   * above only reach 0 up to rounding (fast math on GPU), which the color passes divide by. */
+  return select((ior.re == 1.0f) & (ior.im == 0.0f), zero_spectrum(), F);
 }
 
 /* Approximates the average single-scattering Fresnel for a physical conductor. */
@@ -284,6 +287,21 @@ ccl_device_inline Spectrum fresnel_conductor_Fss(const complex<Spectrum> ior)
   const Spectrum F0 = fresnel_conductor(1.0f, ior);
   const Spectrum F82 = fresnel_conductor(1.0f / 7.0f, ior);
   return saturate(fresnel_f82_Fss(F0, fresnel_f82_B(F0, F82)));
+}
+
+/* Complex IOR of a conductor from its normal incidence reflectivity and edge color, as
+ * MaterialX's artistic_ior (Gulbrandsen 2014, "Artist Friendly Metallic Fresnel"). */
+ccl_device_inline complex<Spectrum> fresnel_artistic_ior(const Spectrum reflectivity,
+                                                         const Spectrum edge_color)
+{
+  const Spectrum one = one_spectrum();
+  const Spectrum r = clamp(reflectivity, zero_spectrum(), make_spectrum(0.99f));
+  const Spectrum r_sqrt = sqrt(r);
+  const Spectrum n_min = (one - r) / (one + r);
+  const Spectrum n_max = (one + r_sqrt) / (one - r_sqrt);
+  const Spectrum n = mix(n_max, n_min, edge_color);
+  const Spectrum k2 = (sqr(n + one) * r - sqr(n - one)) / (one - r);
+  return {n, sqrt(max(k2, zero_spectrum()))};
 }
 
 ccl_device float ior_from_F0(const float f0)

@@ -97,7 +97,7 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
 }
 
 ccl_device_forceinline bool integrate_surface_holdout(KernelGlobals kg,
-                                                      ConstIntegratorState state,
+                                                      IntegratorState state,
                                                       ccl_private ShaderData *sd,
                                                       ccl_global float *ccl_restrict render_buffer)
 {
@@ -112,11 +112,97 @@ ccl_device_forceinline bool integrate_surface_holdout(KernelGlobals kg,
     const float transparent = average(holdout_weight * throughput);
     film_write_holdout(kg, state, path_flag, transparent, render_buffer);
     if (isequal(holdout_weight, one_spectrum())) {
+      /* hdCycles: Karma shades Matte holdouts for the `holdout;` light path expressions. The path
+       * goes on for them only: it leaves the camera's passes (data, denoising) and holdouts. */
+      if ((kernel_data.kernel_features & KERNEL_FEATURE_LPE_HOLDOUT) &&
+          (sd->object_flag & SD_OBJECT_HOLDOUT_MASK))
+      {
+        INTEGRATOR_STATE_WRITE(state, path, flag) = (path_flag | PATH_RAY_LPE_HOLDOUT) &
+                                                    ~(PATH_RAY_TRANSPARENT_BACKGROUND |
+                                                      PATH_RAY_DENOISING_FEATURES);
+        film_write_lpe_holdout_coverage(
+            kg, state, film_pass_pixel_render_buffer(kg, state, render_buffer));
+        return true;
+      }
       return false;
     }
   }
 
   return true;
+}
+
+/* Deep output: a hit the camera sees directly or through transparency (bounce 0) takes a slot for
+ * the throughput reaching it, its holdout part included, and the light its path brings back. A
+ * transparent continuation gives back what it carries on (integrate_surface). A shadow catcher is
+ * a black sample at its depth (Karma's for Background holdouts), with the coverage of its shadows
+ * in the beauty's alpha, which the host gives it (deep_output.cpp); its light stays out. */
+ccl_device_forceinline void integrate_surface_deep(KernelGlobals kg,
+                                                   IntegratorState state,
+                                                   const ccl_private ShaderData *sd,
+                                                   ccl_global float *ccl_restrict render_buffer)
+{
+  if (INTEGRATOR_STATE(state, path, bounce) != 0 ||
+      (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_LPE_HOLDOUT))
+  {
+    return;
+  }
+  int slot = DEEP_SLOT_NONE;
+  const bool holdout = (sd->runtime_flag & SR_HOLDOUT) ||
+                       (sd->object_flag & SD_OBJECT_HOLDOUT_MASK);
+  if (sd->object_flag & SD_OBJECT_SHADOW_CATCHER) {
+    /* Once, by the main path, not the one split off for the shadow catcher pass. */
+    if (!(INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS)) {
+      ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+      const float z = camera_z_depth(kg, sd->P);
+      const float throughput = average(INTEGRATOR_STATE(state, path, throughput));
+      if (z > 0.0f && throughput > 0.0f) {
+        film_deep_add(kg,
+                      buffer,
+                      film_deep_slot(kg, buffer, film_deep_key(kg, sd->object, z, false, true)),
+                      0.0f,
+                      throughput,
+                      z,
+                      0.0f,
+                      object_cryptomatte_id(kg, sd->object));
+      }
+    }
+  }
+  else if (!(holdout && kernel_data.film.deep_exclude_holdouts)) {
+    slot = film_write_deep_hit(kg,
+                               film_pass_pixel_render_buffer(kg, state, render_buffer),
+                               sd->object,
+                               object_cryptomatte_id(kg, sd->object),
+                               camera_z_depth(kg, sd->P),
+                               average(INTEGRATOR_STATE(state, path, throughput)));
+  }
+  INTEGRATOR_STATE_WRITE(state, path, deep_slot) = slot;
+}
+
+/* Deep output at a volume boundary the camera sees (bounce 0): it takes no slot, but Russian
+ * roulette changes the throughput going on (from `before` to `after`, 0 when the path ends). The
+ * difference is coverage of the volume segment it ends (its slot is still the path's) or begins
+ * (the slot of the volume segment starting at this depth, film/deep_passes.h), so the coverages
+ * still add up to the beauty's alpha. */
+ccl_device_forceinline void integrate_surface_deep_volume_boundary(
+    KernelGlobals kg,
+    IntegratorState state,
+    const ccl_private ShaderData *sd,
+    const float before,
+    const float after,
+    ccl_global float *ccl_restrict render_buffer)
+{
+  if (before == after) {
+    return;
+  }
+  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const int slot = INTEGRATOR_STATE(state, path, deep_slot);
+  if (slot != DEEP_SLOT_NONE) {
+    film_write_deep_continue(kg, slot, after - before, buffer);
+  }
+  else {
+    const float z = camera_z_depth(kg, sd->P);
+    film_write_deep_hit(kg, buffer, OBJECT_NONE, 0.0f, z, before - after, z, true);
+  }
 }
 
 ccl_device_forceinline void integrate_surface_emission(KernelGlobals kg,
@@ -141,7 +227,7 @@ ccl_device_forceinline void integrate_surface_emission(KernelGlobals kg,
    * light sources. */
   if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING) {
     if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA) &&
-        kernel_data_fetch(objects, sd->object).shadow_set_membership != LIGHT_LINK_MASK_ALL)
+        kernel_object(sd->object).shadow_set_membership != LIGHT_LINK_MASK_ALL)
     {
       return;
     }
@@ -203,7 +289,7 @@ ccl_device int integrate_surface_ray_portal(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= pc->weight / pick_pdf;
 
   const int label = LABEL_TRANSMIT | LABEL_RAY_PORTAL;
-  path_state_next(kg, state, label, sd->runtime_flag);
+  path_state_next(kg, state, label, sd->runtime_flag, false);
 
   return label;
 }
@@ -303,6 +389,11 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
   /* Write Light-group, +1 as light-group is int but we need to encode into a uint8_t. */
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, lightgroup) = light_group + 1;
 
+  if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, deep_slot) = INTEGRATOR_STATE(
+        state, path, deep_slot);
+  }
+
 #if defined(__PATH_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, unlit_throughput) = unlit_throughput;
@@ -331,7 +422,8 @@ ccl_device
     ShaderEvalResult integrate_surface_direct_light(KernelGlobals kg,
                                                     IntegratorState state,
                                                     ccl_private ShaderData *sd,
-                                                    const ccl_private RNGState *rng_state)
+                                                    const ccl_private RNGState *rng_state,
+                                                    const bool subsurface_exit)
 {
   /* Test if there is a light or BSDF that needs direct light. */
   if (!(kernel_data.integrator.use_direct_light && (sd->runtime_flag & SR_BSDF_HAS_EVAL))) {
@@ -475,8 +567,12 @@ ccl_device
       ls.group,
       mnee_vertex_count,
       is_constant_light_shader);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, light_link_receiver) = sd->object;
+  }
   light_sample_shadow_color_init(kg, shadow_state, ls.object, mis_weight);
   light_sample_shadow_distance_init(kg, shadow_state, &ls, mis_weight);
+  lpe_unoccluded_init(kg, shadow_state, lpe_light_kind(kg, ls.type, ls.object), mis_weight);
 
   if (is_transmission) {
 #ifdef __VOLUME__
@@ -506,6 +602,21 @@ ccl_device
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, pass_glossy_weight) = pass_glossy_weight;
   }
 
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LPE) {
+    /* The exit of subsurface scattering is one diffuse transmission with its entry. */
+    lpe_surface_nee(kg,
+                    state,
+                    shadow_state,
+                    &bsdf_eval,
+                    is_transmission || subsurface_exit,
+                    subsurface_exit,
+                    object_lightgroup(kg, sd->object),
+                    mnee_vertex_count,
+                    lpe_light_kind(kg, ls.type, ls.object),
+                    ls.group,
+                    path_state_rng_1D(kg, rng_state, PRNG_SURFACE_LPE_NEE));
+  }
+
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, visibility) = INTEGRATOR_STATE(
       state, path, visibility);
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, flag) = shadow_flag;
@@ -518,7 +629,8 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     KernelGlobals kg,
     IntegratorState state,
     ccl_private ShaderData *sd,
-    const ccl_private RNGState *rng_state)
+    const ccl_private RNGState *rng_state,
+    const bool subsurface_exit)
 {
   /* Sample BSDF or BSSRDF. */
   if (!(sd->runtime_flag & (SR_BSDF | SR_BSSRDF))) {
@@ -643,6 +755,17 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
         &bsdf_eval);
   }
 
+  /* Light path expression event. Transparent bounces are no event. */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_LPE) && !(label & LABEL_TRANSPARENT)) {
+    lpe_surface_bounce(kg,
+                       state,
+                       &bsdf_eval,
+                       subsurface_exit || dot(bsdf_wo, sd->N) < 0.0f,
+                       subsurface_exit,
+                       object_lightgroup(kg, sd->object),
+                       path_state_rng_1D(kg, rng_state, PRNG_SURFACE_LPE));
+  }
+
   /* Update path state */
   if (!(label & LABEL_TRANSPARENT)) {
     const float min_ray_pdf = INTEGRATOR_STATE(state, path, min_ray_pdf);
@@ -657,7 +780,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 #endif
   }
 
-  path_state_next(kg, state, label, sd->runtime_flag);
+  path_state_next(kg,
+                  state,
+                  label,
+                  sd->runtime_flag,
+                  CLOSURE_IS_REFRACTION(sc->type) || CLOSURE_IS_GLASS(sc->type));
 
   guiding_record_surface_bounce(kg,
                                 state,
@@ -784,6 +911,10 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, flag) = shadow_flag;
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, bounce) = bounce;
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, transparent_bounce) = transparent_bounce;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, deep_slot) = INTEGRATOR_STATE(
+        state, path, deep_slot);
+  }
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, volume_bounds_bounce) = INTEGRATOR_STATE(
       state, path, volume_bounds_bounce);
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, throughput) = throughput;
@@ -832,6 +963,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
       return LABEL_CACHE_MISS;
     }
 
+    if (path_flag & PATH_RAY_THIN_WALL) {
+      surface_shader_thin_wall(&sd);
+    }
+
 #ifdef __SPECTRAL__
     if (sd.runtime_flag & SR_BSDF_HAS_DISPERSION) {
       update_path_throughput_for_dispersion(kg, state, sd.rand_wavelength);
@@ -854,6 +989,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
       /* Filter closures. */
       surface_shader_prepare_closures(kg, state, &sd, path_visibility);
 
+      if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+        integrate_surface_deep(kg, state, &sd, render_buffer);
+      }
+
       /* Evaluate holdout. */
       if (!integrate_surface_holdout(kg, state, &sd, render_buffer)) {
         return LABEL_NONE;
@@ -873,15 +1012,24 @@ ccl_device int integrate_surface(KernelGlobals kg,
         return LABEL_NONE;
       }
 
-      /* Write render passes. */
+      /* Write render passes, not on a Matte holdout shaded for light path expressions. */
+      const uint32_t pass_path_flag = (kernel_data.kernel_features & KERNEL_FEATURE_LPE_HOLDOUT) ?
+                                          INTEGRATOR_STATE(state, path, flag) :
+                                          path_flag;
 #ifdef __PASSES__
       PROFILING_EVENT(PROFILING_SHADE_SURFACE_PASSES);
-      film_write_data_passes(kg, state, path_flag, &sd, render_buffer);
+      film_write_data_passes(kg, state, pass_path_flag, &sd, render_buffer);
 #endif
 
 #ifdef __DENOISING_FEATURES__
-      film_write_denoising_features_surface(kg, state, path_flag, &sd, render_buffer);
+      film_write_denoising_features_surface(kg, state, pass_path_flag, &sd, render_buffer);
 #endif
+
+      /* Light path expression albedo events. The exit of subsurface scattering has none: the
+       * entry wrote them. */
+      if (kernel_data.kernel_features & KERNEL_FEATURE_LPE) {
+        film_write_lpe_surface_albedo(kg, state, &sd, render_buffer);
+      }
     }
 
     /* Load random number state. */
@@ -896,8 +1044,9 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #endif
     /* Direct light. */
     PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
+    const bool subsurface_exit = (path_flag & PATH_RAY_SUBSURFACE) != 0;
     const ShaderEvalResult result = integrate_surface_direct_light<node_feature_mask>(
-        kg, state, &sd, &rng_state);
+        kg, state, &sd, &rng_state, subsurface_exit);
     if (result == SHADER_EVAL_CACHE_MISS) {
       return LABEL_CACHE_MISS;
     }
@@ -911,12 +1060,28 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #endif
 
     PROFILING_EVENT(PROFILING_SHADE_SURFACE_INDIRECT_LIGHT);
-    continue_path_label = integrate_surface_bsdf_bssrdf_bounce(kg, state, &sd, &rng_state);
+    continue_path_label = integrate_surface_bsdf_bssrdf_bounce(
+        kg, state, &sd, &rng_state, subsurface_exit);
 #ifdef __VOLUME__
   }
   else {
+    const bool deep_boundary = (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) &&
+                               INTEGRATOR_STATE(state, path, bounce) == 0;
+    const float deep_before = deep_boundary ? average(INTEGRATOR_STATE(state, path, throughput)) :
+                                              0.0f;
     if (integrate_surface_terminate(state, path_flag)) {
+      if (deep_boundary) {
+        integrate_surface_deep_volume_boundary(kg, state, &sd, deep_before, 0.0f, render_buffer);
+      }
       return LABEL_NONE;
+    }
+    if (deep_boundary) {
+      integrate_surface_deep_volume_boundary(kg,
+                                             state,
+                                             &sd,
+                                             deep_before,
+                                             average(INTEGRATOR_STATE(state, path, throughput)),
+                                             render_buffer);
     }
 
 #  ifdef __DENOISING_FEATURES__
@@ -935,6 +1100,21 @@ ccl_device int integrate_surface(KernelGlobals kg,
 
   if (continue_path_label & LABEL_TRANSMIT) {
     dielectric_stack_enter_exit(kg, state, &sd, continue_path_label);
+  }
+
+  /* Deep output: what the camera sees through a transparent hit is the next layer, which the
+   * throughput carried on is coverage of. */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_DEEP) &&
+      (continue_path_label & LABEL_TRANSPARENT) && INTEGRATOR_STATE(state, path, bounce) == 0)
+  {
+    /* A volume boundary gave its share already (integrate_surface_deep_volume_boundary). */
+    if (!(sd.shader_flag & SD_HAS_ONLY_VOLUME)) {
+      film_write_deep_continue(kg,
+                               INTEGRATOR_STATE(state, path, deep_slot),
+                               average(INTEGRATOR_STATE(state, path, throughput)),
+                               film_pass_pixel_render_buffer(kg, state, render_buffer));
+    }
+    INTEGRATOR_STATE_WRITE(state, path, deep_slot) = DEEP_SLOT_NONE;
   }
 
   return continue_path_label;
@@ -985,6 +1165,10 @@ ccl_device_forceinline void integrator_shade_surface(KernelGlobals kg,
   if (continue_path_label == LABEL_NONE) {
     integrator_path_terminate(kg, state, render_buffer, current_kernel);
     return;
+  }
+  if (continue_path_label & LABEL_SUBSURFACE_SCATTER) {
+    /* The random walk can end the path, without the render buffer (intersect_subsurface.h). */
+    write_ray_count(kg, state, render_buffer);
   }
 
 #ifdef __SHADOW_LINKING__

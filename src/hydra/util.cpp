@@ -36,13 +36,26 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+static thread_local const HdSceneIndexBase *t_sceneIndex = nullptr;
+
+ScopedSceneIndex::ScopedSceneIndex(const HdSceneIndexBase *sceneIndex)
+    : _previous(std::exchange(t_sceneIndex, sceneIndex))
+{
+}
+
+ScopedSceneIndex::~ScopedSceneIndex()
+{
+  t_sceneIndex = _previous;
+}
 
 HdSceneIndexPrim GetPrim(HdSceneDelegate *delegate, const SdfPath &id)
 {
   if (!delegate) {
-    return {};
+    return t_sceneIndex ? t_sceneIndex->GetPrim(id) : HdSceneIndexPrim();
   }
   HdSceneIndexBaseRefPtr si = delegate->GetRenderIndex().GetTerminalSceneIndex();
   if (!si) {
@@ -595,25 +608,150 @@ unsigned int KarmaRenderVisibility(const std::string &pattern)
   return visibility;
 }
 
-int VelocityBlurMode(const VtValue &value)
+/* Index of a Karma menu setting from the index (geometry settings) or its label (render
+ * settings), -1 when empty or unknown. */
+static int KarmaMenuIndex(const VtValue &value, const std::initializer_list<const char *> labels)
 {
   if (value.IsHolding<TfToken>() || value.IsHolding<std::string>()) {
     const std::string label = value.IsHolding<TfToken>() ?
                                   value.UncheckedGet<TfToken>().GetString() :
                                   value.UncheckedGet<std::string>();
-    return label == "No Velocity Blur"  ? 0 :
-           label == "Velocity Blur"     ? 1 :
-           label == "Acceleration Blur" ? 2 :
-                                          -1;
+    const auto it = std::find(labels.begin(), labels.end(), label);
+    return it == labels.end() ? -1 : int(it - labels.begin());
   }
-  const int mode = VtValue::Cast<int>(value).GetWithDefault(-1);
-  return mode >= 0 && mode <= 2 ? mode : -1;
+  const int index = VtValue::Cast<int>(value).GetWithDefault(-1);
+  return index >= 0 && index < int(labels.size()) ? index : -1;
+}
+
+int VelocityBlurMode(const VtValue &value)
+{
+  return KarmaMenuIndex(value, {"No Velocity Blur", "Velocity Blur", "Acceleration Blur"});
+}
+
+/* Once per prim and setting (MaterialWarning keys), or once per process without a prim. */
+static void KarmaObjectWarning(const SdfPath &id, const char *setting, const std::string &message)
+{
+  if (id.IsEmpty()) {
+    MaterialWarning(message);
+  }
+  else {
+    MaterialWarning("Object " + id.GetString() + ": " + message,
+                    id.GetString() + "\n" + setting);
+  }
+}
+
+static int KarmaCurveStyle(const VtValue &value)
+{
+  return KarmaMenuIndex(
+      value, {"Flat Ribbons", "Rounded Curves", "Oriented Ribbons", "USD Default Behaviour"});
+}
+
+int KarmaCurveShape(const VtValue &value)
+{
+  const int style = KarmaCurveStyle(value);
+  return style == 0 ? CURVE_RIBBON : style > 0 ? CURVE_THICK : -1;
+}
+
+bool KarmaFlatRibbons(const VtValue &value)
+{
+  return KarmaCurveStyle(value) == 0;
+}
+
+int KarmaCurveShape(const VtValue &value, const bool hasNormals, bool &oriented)
+{
+  const int style = KarmaCurveStyle(value);
+  oriented = style == 2 || (style == 3 && hasNormals);
+  return (style == 0 || oriented) ? CURVE_RIBBON : style > 0 ? CURVE_THICK : -1;
+}
+
+PointShapeType KarmaPointShape(const VtValue &value, const bool hasNormals, const SdfPath &id)
+{
+  const int style = KarmaMenuIndex(value, {"Discs", "Spheres", "Oriented Discs"});
+  if (style == 2 && !hasNormals) {
+    KarmaObjectWarning(id,
+                       "point_style",
+                       "Karma Render Points As Oriented Discs needs normals: rendered as discs "
+                       "facing the ray");
+  }
+  return style == 0 ? POINT_DISC :
+         style == 2 ? (hasNormals ? POINT_DISC_ORIENTED : POINT_DISC) :
+                      POINT_SPHERE;
+}
+
+float KarmaWidthScale(const HdPrimvarsSchema &primvars)
+{
+  static const TfToken widthScale("karma:object:width_scale");
+  return std::max(
+      VtValue::Cast<float>(ReadPrimvar(primvars, widthScale)).GetWithDefault(1.0f), 0.0f);
+}
+
+void WarnUnsupportedKarmaSetting(const TfToken &name, const VtValue &value, const SdfPath &id)
+{
+  static const TfToken cullBackface("karma:object:cull_backface");
+  static const TfToken thinWall("karma:object:thinwallatrefractlimit");
+  if (name == cullBackface &&
+           KarmaMenuIndex(value, {"Off", "Cull Backface", "Cull Frontface"}) > 0)
+  {
+    KarmaObjectWarning(id, "cull_backface", "Karma Cull Backface is not supported: ignored");
+  }
+  else if (name == thinWall && !value.IsEmpty() && !id.IsEmpty()) {
+    KarmaObjectWarning(id,
+                       "thinwallatrefractlimit",
+                       "Karma Thinwall at Refract Limit per object is not supported: the render "
+                       "setting applies to all objects");
+  }
+}
+
+unsigned int KarmaTraceSetBits(const VtValue &names)
+{
+  std::vector<std::string> lists;
+  if (names.IsHolding<std::string>()) {
+    lists.push_back(names.UncheckedGet<std::string>());
+  }
+  else if (names.IsHolding<TfToken>()) {
+    lists.push_back(names.UncheckedGet<TfToken>().GetString());
+  }
+  else if (names.IsHolding<VtStringArray>()) {
+    lists.assign(names.UncheckedGet<VtStringArray>().begin(),
+                 names.UncheckedGet<VtStringArray>().end());
+  }
+  else if (names.IsHolding<VtTokenArray>()) {
+    for (const TfToken &list : names.UncheckedGet<VtTokenArray>()) {
+      lists.push_back(list.GetString());
+    }
+  }
+
+  /* Material and rprim syncs run in parallel. The bits of a name stay the same for the process,
+   * so shaders and objects agree whatever syncs first.
+   * shortcut: names are never freed, 31 for the process; free them per session if users run out. */
+  static std::mutex mutex;
+  static std::unordered_map<std::string, unsigned int> bits;
+  unsigned int mask = 0;
+  for (const std::string &list : lists) {
+    for (const std::string &name : TfStringTokenize(list, " \t,")) {
+      if (name == "*") {
+        continue;
+      }
+      const std::lock_guard lock(mutex);
+      auto it = bits.find(name);
+      if (it == bits.end()) {
+        if (bits.size() >= 31) {
+          MaterialWarning("More than 31 Karma trace sets: " + name + " and later sets are ignored",
+                          "karma trace sets");
+          continue;
+        }
+        it = bits.emplace(name, 1u << bits.size()).first;
+      }
+      mask |= it->second;
+    }
+  }
+  return mask;
 }
 
 unsigned int KarmaLightContributions(const HdContainerDataSourceHandle &light)
 {
   static const TfToken contribs("inputs:karma:light:contribs");
-  const std::string pattern = GetTypedValue<std::string>(light, contribs, "*");
+  const std::string pattern = GetKarmaLightValue<std::string>(light, contribs, "*");
   /* Coat is a Cycles glossy closure; SSS has no light ray type in Cycles. */
   static const std::pair<const char *, unsigned int> components[] = {
       {"diffuse", PATH_RAY_VISIBILITY_DIFFUSE},

@@ -14,10 +14,14 @@
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/instancer.h>
+#include <pxr/imaging/hd/sceneIndex.h>
 
+#include <functional>
 #include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+class HdCyclesSceneIndexObserver;
 
 class HdCyclesInstancer final : public PXR_NS::HdInstancer {
  public:
@@ -37,6 +41,10 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
   static const PXR_NS::TfToken &CategoriesPrimvar();
 
   HdCyclesInstancer(PXR_NS::HdSceneDelegate *delegate, const PXR_NS::SdfPath &instancerId);
+  /* An instancer of the scene index observer (`instancers`): no scene delegate, it reads the
+   * observer's scene index and finds its parent instancers there. */
+  HdCyclesInstancer(const HdCyclesSceneIndexObserver *observer,
+                    const PXR_NS::SdfPath &instancerId);
   ~HdCyclesInstancer() override;
 
   void Sync(PXR_NS::HdSceneDelegate *sceneDelegate,
@@ -46,11 +54,13 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
   /* Transforms of the instances of a prototype, through all parent instancers: at each of the
    * motion `times` when the instances move over the shutter, else only at the current frame.
    * With `primvars`, also the per-instance primvars of all these instancers, in the same instance
-   * order. */
+   * order: values only of the names `wanted` accepts (all without it), read from the scene index
+   * now, so unused primvars cost no memory. */
   std::vector<PXR_NS::VtMatrix4dArray> ComputeInstanceTransforms(
       const PXR_NS::SdfPath &prototypeId,
       const std::vector<float> &times,
-      std::vector<Primvar> *primvars = nullptr);
+      std::vector<Primvar> *primvars = nullptr,
+      const std::function<bool(const PXR_NS::TfToken &)> &wanted = nullptr);
 
  private:
   /* Instancer transform and instance transform primvars at one time. */
@@ -64,13 +74,20 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
 
   void SyncPrimvars();
 
+  /* The scene index the instancer reads: the render index's, else the observer's. */
+  const PXR_NS::HdSceneIndexBase *GetSceneIndex() const;
+  /* The instancer `id` of the same owner (render index or observer). */
+  HdCyclesInstancer *FindInstancer(const PXR_NS::SdfPath &id) const;
+
   /* Samples at the motion times when anything moves over the shutter, else at the current
    * frame. Sampled when first needed after a sync, or for other motion times or frame rate. */
   const std::vector<Sample> &GetSamples(const std::vector<float> &times);
 
+  const HdCyclesSceneIndexObserver *_observer = nullptr;
   std::vector<float> _sampleTimes;
   double _sampleFps = 0.0;
   std::vector<Sample> _samples;
+  /* Names of the instance primvars, object settings with their `elements`; no values. */
   std::vector<Primvar> _primvars;
   /* Light linking categories of all instances (point instancers). */
   PXR_NS::VtArray<PXR_NS::TfToken> _categories;

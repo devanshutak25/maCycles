@@ -401,10 +401,19 @@ bool GeometryManager::displace(Device *device, Scene *scene, Mesh *mesh, Progres
 
   for (size_t i = 0; i < scene->objects.size(); i++) {
     if (scene->objects[i]->get_geometry() == mesh) {
-      object_index = i;
+      object_index = scene->objects[i]->get_device_index();
       break;
     }
   }
+
+  /* The shader evaluation reads the object: a mesh no object uses (a Hydra prototype without
+   * instances) renders nowhere, displace it once an object uses it. */
+  if (object_index == OBJECT_NONE) {
+    return false;
+  }
+
+  /* Shader evaluation reads the per row object tables: upload them if still pending. */
+  scene->object_manager->device_upload_row_tables(&scene->dscene);
 
   /* Evaluate shader on device. */
   ShaderEval shader_eval(device, progress);

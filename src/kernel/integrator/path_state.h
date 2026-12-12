@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "kernel/film/deep_passes.h"
 #include "kernel/integrator/state.h"
 
 #include "kernel/sample/pattern.h"
@@ -65,6 +66,15 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
   INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
   INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+    INTEGRATOR_STATE_WRITE(state, path, deep_slot) = DEEP_SLOT_NONE;
+  }
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LPE) {
+    /* The host folds the camera event into the start state. */
+    INTEGRATOR_STATE_WRITE(state, path, lpe_state) = kernel_data.film.lpe_start;
+    INTEGRATOR_STATE_WRITE(state, path, lpe_weight) = one_spectrum();
+    INTEGRATOR_STATE_WRITE(state, path, lpe_kind) = LPE_EVENT_C;
+  }
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_MULTIPLIERS) {
     /* Camera rays see lights unscaled. */
     INTEGRATOR_STATE_WRITE(state, path, light_mult_diffuse_weight) = zero_spectrum();
@@ -86,6 +96,10 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
 #ifdef __MNEE__
   INTEGRATOR_STATE_WRITE(state, path, mnee) = 0;
 #endif
+  if (kernel_data.kernel_features & KERNEL_FEATURE_RAY_COUNT) {
+    INTEGRATOR_STATE_WRITE(state, path, num_rays) = 0;
+    INTEGRATOR_STATE_WRITE(state, path, num_indirect_rays) = 0;
+  }
 
   INTEGRATOR_STATE_WRITE(state, isect, object) = OBJECT_NONE;
   INTEGRATOR_STATE_WRITE(state, isect, prim) = PRIM_NONE;
@@ -118,10 +132,23 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
 #endif
 }
 
+/* Flag for a path reaching a bounce limit. With thin wall at the transmission limit, a limit
+ * reached by a bounce off a refraction or glass closure (including total internal reflection)
+ * lets the path go on with refractive surfaces turned transparent, see
+ * surface_shader_thin_wall(). Hair, translucent and other transmission closures never turn
+ * transparent, so a limit reached on them ends the path as usual. */
+ccl_device_inline uint32_t path_state_limit_flag(KernelGlobals kg, const bool refractive)
+{
+  return (kernel_data.integrator.thin_wall_at_transmission_limit && refractive) ?
+             PATH_RAY_THIN_WALL :
+             PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+}
+
 ccl_device_inline void path_state_next(KernelGlobals kg,
                                        IntegratorState state,
                                        const int label,
-                                       const int runtime_flag)
+                                       const int runtime_flag,
+                                       const bool refractive)
 {
   PathRayVisibility visibility = INTEGRATOR_STATE(state, path, visibility);
   uint32_t flag = INTEGRATOR_STATE(state, path, flag);
@@ -151,9 +178,14 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
     return;
   }
 
+  /* Past a thin wall limit, the first bounce other than transparency is the last one. */
+  if (flag & PATH_RAY_THIN_WALL) {
+    flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+  }
+
   const int bounce = INTEGRATOR_STATE(state, path, bounce) + 1;
   if (bounce >= kernel_data.integrator.max_bounce) {
-    flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+    flag |= path_state_limit_flag(kg, refractive);
   }
 
   visibility = PATH_RAY_VISIBILITY_NONE;
@@ -199,7 +231,7 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
         const int glossy_bounce = INTEGRATOR_STATE(state, path, glossy_bounce) + 1;
         INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = glossy_bounce;
         if (glossy_bounce >= kernel_data.integrator.max_glossy_bounce) {
-          flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+          flag |= path_state_limit_flag(kg, refractive);
         }
       }
     }
@@ -215,7 +247,7 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
       const int transmission_bounce = INTEGRATOR_STATE(state, path, transmission_bounce) + 1;
       INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = transmission_bounce;
       if (transmission_bounce >= kernel_data.integrator.max_transmission_bounce) {
-        flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+        flag |= path_state_limit_flag(kg, refractive);
       }
     }
 

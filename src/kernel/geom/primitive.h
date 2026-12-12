@@ -122,9 +122,10 @@ ccl_device_forceinline float3 primitive_uv(KernelGlobals kg, const ccl_private S
 
 /* PTEX coordinates. */
 
+template<typename T /* float2 or dual2 */>
 ccl_device bool primitive_ptex(KernelGlobals kg,
-                               ccl_private ShaderData *sd,
-                               ccl_private float2 *uv,
+                               const ccl_private ShaderData *sd,
+                               ccl_private T *uv,
                                ccl_private int *face_id)
 {
   /* storing ptex data as attributes is not memory efficient but simple for tests */
@@ -135,11 +136,9 @@ ccl_device bool primitive_ptex(KernelGlobals kg,
     return false;
   }
 
-  const float3 uv3 = primitive_surface_attribute<float3>(kg, sd, desc_uv);
-  const float face_id_f = primitive_surface_attribute<float>(kg, sd, desc_face_id);
-
-  *uv = make_float2(uv3.x, uv3.y);
-  *face_id = (int)face_id_f;
+  /* The UV attribute is float2, the face id is stored as float (exact up to 2^24 faces). */
+  *uv = primitive_surface_attribute<T>(kg, sd, desc_uv);
+  *face_id = (int)primitive_surface_attribute<float>(kg, sd, desc_face_id);
 
   return true;
 }
@@ -212,6 +211,52 @@ ccl_device_inline float3 primitive_motion_position(KernelGlobals kg,
   return triangle_interpolate(sd->u, sd->v, v0, v1, v2);
 }
 
+#ifdef __OBJECT_MOTION__
+/* Motion blur: the hit (pre = post = sd->P on entry, at its shutter time) at the shutter ends,
+ * from the vertex motion's first and last step and the object motion at times 0 and 1. */
+ccl_device_inline void primitive_motion_data_shutter(KernelGlobals kg,
+                                                     const ccl_private ShaderData *sd,
+                                                     ccl_private float3 *motion_pre,
+                                                     ccl_private float3 *motion_post)
+{
+  const int object_flag = sd->object_flag;
+  if (!(object_flag & (SD_OBJECT_MOTION | SD_OBJECT_HAS_VERTEX_MOTION))) {
+    return;
+  }
+
+  if (object_flag & SD_OBJECT_HAS_VERTEX_MOTION) {
+    /* The centre step is stored first, then the others in order (motion_triangle.h). */
+    const ccl_global KernelObject &kobject = kernel_object(sd->object);
+    const int numverts = kobject.numverts;
+    const int numsteps = kobject.num_geom_steps;
+    *motion_pre = primitive_motion_position(
+        kg, sd, kobject.position_offset + (numsteps > 2 ? numverts : 0));
+    *motion_post = primitive_motion_position(
+        kg, sd, kobject.position_offset + (numsteps - 1) * numverts);
+  }
+  else {
+    /* Object motion only: the hit in object space. */
+    object_inverse_position_transform(kg, sd, motion_pre);
+    *motion_post = *motion_pre;
+  }
+
+  if (object_flag & SD_OBJECT_TRANSFORM_APPLIED) {
+    return;
+  }
+  if (object_flag & SD_OBJECT_MOTION) {
+    Transform tfm = object_fetch_transform_motion(kg, sd->object, 0.0f);
+    *motion_pre = transform_point(&tfm, *motion_pre);
+    tfm = object_fetch_transform_motion(kg, sd->object, 1.0f);
+    *motion_post = transform_point(&tfm, *motion_post);
+  }
+  else {
+    const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+    *motion_pre = transform_point(&tfm, *motion_pre);
+    *motion_post = transform_point(&tfm, *motion_post);
+  }
+}
+#endif
+
 ccl_device_forceinline void primitive_motion_data_without_camera(KernelGlobals kg,
                                                                  const ccl_private ShaderData *sd,
                                                                  ccl_private float3 *motion_center,
@@ -247,8 +292,16 @@ ccl_device_forceinline void primitive_motion_data_without_camera(KernelGlobals k
   *motion_pre = *motion_center;
   *motion_post = *motion_center;
 
+#ifdef __OBJECT_MOTION__
+  /* Motion blur: the shutter ends, camera_motion_vector_shutter scales them to one frame. */
+  if (kernel_data.cam.shuttertime > 0.0f) {
+    primitive_motion_data_shutter(kg, sd, motion_pre, motion_post);
+    return;
+  }
+#endif
+
   /* deformation motion */
-  const ccl_global KernelObject &kobject = kernel_data_fetch(objects, sd->object);
+  const ccl_global KernelObject &kobject = kernel_object(sd->object);
   const int pos_offset = kobject.position_offset;
   const int numverts = kobject.numverts;
   const int num_motion_steps = kobject.num_geom_steps;
@@ -268,13 +321,22 @@ ccl_device_forceinline void primitive_motion_data_without_camera(KernelGlobals k
 
   /* object motion. note that depending on the mesh having motion vectors, this
    * transformation was set match the world/object space of motion_pre/post */
-  Transform tfm;
+  const uint motion_pass_offset = kernel_object_row(sd->object).motion_pass_offset;
+  if (motion_pass_offset != OBJECT_MOTION_PASS_NONE) {
+    Transform tfm;
 
-  tfm = object_fetch_motion_pass_transform(kg, sd->object, OBJECT_PASS_MOTION_PRE);
-  *motion_pre = transform_point(&tfm, *motion_pre);
+    tfm = object_fetch_motion_pass_transform(kg, motion_pass_offset, OBJECT_PASS_MOTION_PRE);
+    *motion_pre = transform_point(&tfm, *motion_pre);
 
-  tfm = object_fetch_motion_pass_transform(kg, sd->object, OBJECT_PASS_MOTION_POST);
-  *motion_post = transform_point(&tfm, *motion_post);
+    tfm = object_fetch_motion_pass_transform(kg, motion_pass_offset, OBJECT_PASS_MOTION_POST);
+    *motion_post = transform_point(&tfm, *motion_post);
+  }
+  else if (sd->object_flag & SD_OBJECT_HAS_VERTEX_MOTION) {
+    /* No object motion: the object transform for both, the identity without vertex motion. */
+    const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+    *motion_pre = transform_point(&tfm, *motion_pre);
+    *motion_post = transform_point(&tfm, *motion_post);
+  }
 }
 
 /* Motion vector for motion pass */
@@ -285,7 +347,8 @@ ccl_device_forceinline float4 primitive_motion_vector(KernelGlobals kg,
   float3 motion_center, motion_pre, motion_post;
   primitive_motion_data_without_camera(kg, sd, &motion_center, &motion_pre, &motion_post);
 
-  return camera_motion_vector(kg, motion_center, motion_pre, motion_post);
+  return camera_motion_vector_shutter(
+      kg, camera_motion_vector(kg, motion_center, motion_pre, motion_post));
 }
 
 /* Motion vector for denoising backward motion pass */
@@ -306,6 +369,13 @@ primitive_motion_vector_backward_depth_delta(KernelGlobals kg, const ccl_private
   float4 motion = camera_motion_vector(kg, motion_center, motion_pre, motion_post);
 
   float linear_depth_delta_pre = motion_pre_cam.z - motion_center_cam.z;
+  if (kernel_data.cam.shuttertime > 0.0f) {
+    /* Motion blur: the depth change over the shutter, scaled to one frame. */
+    motion = camera_motion_vector_shutter(kg, motion);
+    tfm = kernel_data.cam.motion_pass_post;
+    linear_depth_delta_pre = (motion_pre_cam.z - transform_point(&tfm, motion_post).z) /
+                             kernel_data.cam.shuttertime;
+  }
 
   return make_float3(motion.x, motion.y, linear_depth_delta_pre);
 }
@@ -350,7 +420,8 @@ ccl_device_forceinline float4 primitive_motion_vector_reflection(KernelGlobals k
   motion_pre = project_reflection(reflector_P, reflector_N, motion_pre);
   motion_post = project_reflection(reflector_P, reflector_N, motion_post);
 
-  return camera_motion_vector(kg, motion_center, motion_pre, motion_post);
+  return camera_motion_vector_shutter(
+      kg, camera_motion_vector(kg, motion_center, motion_pre, motion_post));
 }
 
 CCL_NAMESPACE_END

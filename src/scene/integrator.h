@@ -63,6 +63,12 @@ class Integrator : public Node {
 
   /* Nested dielectric priority of dielectrics without one on their object or shader. */
   NODE_SOCKET_API(int, dielectric_default_priority)
+  /* Past the transmission limit, let paths pass through refractive surfaces instead of
+   * terminating them. */
+  NODE_SOCKET_API(bool, thin_wall_at_transmission_limit)
+  /* Composite Gaussian splats with the default splat shader by depth peeling, noise free and in
+   * their sRGB encoded space, instead of hitting them stochastically. */
+  NODE_SOCKET_API(bool, use_gsplat_peeling)
   NODE_SOCKET_API(float, volume_step_rate)
 
   NODE_SOCKET_API(bool, use_guiding);
@@ -160,6 +166,13 @@ class Integrator : public Node {
   /* hdCycles: DenoiseParams::history_id, the host bumps it at a camera cut. Not a socket: the cut
    * resets the render already, a modified integrator would also update the device. */
   int denoise_history_id = 0;
+  /* hdCycles: DenoiseParams::temporally_stable and frame, the host sets them for OptiX temporal
+   * denoising of frame sequences. Not sockets, like denoise_history_id. */
+  bool denoise_temporal = false;
+  int denoise_frame = INT_MIN;
+  /* hdCycles: sample the pixel filter around the custom pixel jitter instead of a point at it
+   * (DLSS upscale of a final render). Set by the host, not a socket, like denoise_frame. */
+  bool custom_pixel_jitter_filter = false;
 
   bool is_modified() const;
   void clear_modified();

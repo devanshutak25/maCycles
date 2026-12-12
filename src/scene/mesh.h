@@ -168,6 +168,20 @@ class Mesh : public Geometry {
 
   AttributeSet subd_attributes;
 
+  /* The subdivision face corners are in reverse of the authored order, corner 0 kept (Hydra's
+   * left-handed meshes). The dicing then writes Ptex coordinates of the authored faces: u and v
+   * swapped, n-gon sub-faces numbered backwards. Set with the face corners, so a change re-dices. */
+  bool subd_corners_reversed = false;
+
+  /* Hole faces of the subdivision cage (Hydra's hole indices), empty without holes. They stay in
+   * the topology, so OpenSubdiv keeps the limit surface of their neighbours, but are not diced.
+   * Set with the face corners, so a change re-dices. */
+  vector<bool> subd_face_holes;
+  bool is_subd_face_hole(const size_t f) const
+  {
+    return f < subd_face_holes.size() && subd_face_holes[f];
+  }
+
   /* BVH */
   size_t face_offset;
   size_t corner_offset;

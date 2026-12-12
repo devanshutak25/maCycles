@@ -108,7 +108,8 @@ HdDirtyBits HdCyclesCurves::GetInitialDirtyBitsMask() const
 {
   HdDirtyBits bits = HdCyclesGeometry::GetInitialDirtyBitsMask();
   bits |= HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths |
-          HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyTopology;
+          HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals |
+          HdChangeTracker::DirtyTopology;
   return bits;
 }
 
@@ -125,15 +126,41 @@ HdDirtyBits HdCyclesCurves::_PropagateDirtyBits(HdDirtyBits bits) const
 
 void HdCyclesCurves::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
 {
+  /* Normals edits only dirty the normals; PopulatePrimvars reads them (oriented ribbons, shaders). */
+  if (dirtyBits & HdChangeTracker::DirtyNormals) {
+    dirtyBits |= HdChangeTracker::DirtyPrimvar;
+  }
+  /* The curve shape and Karma's Width Scale are constant primvars, whose edits only dirty the
+   * primvars: a new shape builds the curves again, a new scale the radii. */
+  if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
+    const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(
+        GetPrim(sceneDelegate, GetId()).dataSource);
+    bool oriented;
+    bool flat;
+    const bool thick = GetCurveShape(primvars, oriented, flat) == CURVE_THICK;
+    if (thick != (_geom->curve_shape != CURVE_RIBBON) || oriented != _geom->curve_oriented ||
+        flat != _geom->curve_flat_normals)
+    {
+      dirtyBits |= HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPoints |
+                   HdChangeTracker::DirtyWidths;
+    }
+    const float widthScale = KarmaWidthScale(primvars);
+    if (widthScale != _widthScale) {
+      _widthScale = widthScale;
+      dirtyBits |= HdChangeTracker::DirtyWidths;
+    }
+  }
+
   if (HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
     PopulateTopology(sceneDelegate);
   }
 
+  const bool wasCollapsed = _pointsCollapsed;
   if (dirtyBits & HdChangeTracker::DirtyPoints) {
     PopulatePoints(sceneDelegate);
   }
 
-  if (dirtyBits & HdChangeTracker::DirtyWidths) {
+  if ((dirtyBits & HdChangeTracker::DirtyWidths) || _pointsCollapsed != wasCollapsed) {
     PopulateWidths(sceneDelegate);
   }
 
@@ -148,6 +175,15 @@ void HdCyclesCurves::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   }
 
   rebuild = (_geom->position_is_modified()) || (_geom->radius_is_modified());
+  /* Embree copies the normals of oriented ribbons: rebuild their BVH, with the geometry tagged
+   * modified (an attribute edit alone builds no BVH).
+   * shortcut: rebuild on every primvar edit of oriented ribbons; refit if that is slow. */
+  if (_geom->traced_oriented() &&
+      (dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals)))
+  {
+    rebuild = true;
+    _geom->tag_modified();
+  }
 }
 
 /* Curves Info Intercept, Length and Random, like Blender: the key's length along the curve
@@ -207,9 +243,20 @@ void HdCyclesCurves::PopulatePoints(HdSceneDelegate *sceneDelegate)
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   const VtValue value = ReadPrimvar(primvars, HdTokens->points);
+  Attribute *attr_P = _geom->attributes.add(ATTR_STD_POSITION);
 
-  if (!value.IsHolding<VtVec3fArray>()) {
+  /* The key map needs all control points. */
+  _pointsCollapsed = !value.IsHolding<VtVec3fArray>() ||
+                     (_vertexMap.empty() ? value.GetArraySize() < _geom->num_keys() :
+                                           value.GetArraySize() != _numControlPoints);
+  if (_pointsCollapsed) {
     TF_WARN("Invalid points data for %s", GetId().GetText());
+    /* The keys are already allocated and not initialized: collapse the curves, with radius 0 from
+     * PopulateWidths, as round curves of any radius would still show. */
+    attr_P->remove_motion();
+    std::fill_n(
+        attr_P->data_for_write<packed_float3>(), _geom->num_keys(), packed_float3(zero_float3()));
+    _geom->tag_position_modified();
     return;
   }
 
@@ -217,11 +264,7 @@ void HdCyclesCurves::PopulatePoints(HdSceneDelegate *sceneDelegate)
 
   /* Radius has no motion steps, Cycles uses the center one for all. */
   if (!_vertexMap.empty()) {
-    if (points.size() != _numControlPoints) {
-      TF_WARN("Invalid points data for %s", GetId().GetText());
-      return;
-    }
-    SetPositions(_geom->attributes.add(ATTR_STD_POSITION),
+    SetPositions(attr_P,
                  primvars,
                  points,
                  _geom->num_keys(),
@@ -231,12 +274,7 @@ void HdCyclesCurves::PopulatePoints(HdSceneDelegate *sceneDelegate)
     return;
   }
 
-  TF_VERIFY(points.size() >= _geom->num_keys());
-
-  SetPositions(_geom->attributes.add(ATTR_STD_POSITION),
-               primvars,
-               points,
-               std::min(points.size(), _geom->num_keys()));
+  SetPositions(attr_P, primvars, points, _geom->num_keys());
 }
 
 void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
@@ -247,17 +285,24 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
   const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->widths);
   Attribute *attr_R = _geom->attributes.add(ATTR_STD_RADIUS);
 
+  if (_pointsCollapsed) {
+    attr_R->remove_motion();
+    std::fill_n(_geom->get_radius_for_write(), _geom->num_keys(), 0.0f);
+    return;
+  }
   if (!value.IsHolding<VtFloatArray>()) {
     /* Without widths, width 1 like Karma and Storm. */
     if (!value.IsEmpty()) {
       TF_WARN("Invalid widths data for %s", GetId().GetText());
     }
     attr_R->remove_motion();
-    std::fill_n(_geom->get_radius_for_write(), _geom->num_keys(), 0.5f);
+    std::fill_n(_geom->get_radius_for_write(), _geom->num_keys(), 0.5f * _widthScale);
     return;
   }
 
-  /* Radii at the keys: vertex widths follow the curve basis, varying ones are linear. */
+  /* Radii at the keys: vertex widths follow the curve basis, varying ones are linear. Times
+   * Karma's Width Scale. */
+  const float halfScale = 0.5f * _widthScale;
   const auto setRadius = [&](const VtValue &widthsValue, float *radius) {
     if (!widthsValue.IsHolding<VtFloatArray>()) {
       return false;
@@ -271,7 +316,7 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
     const auto &widths = keyValue.UncheckedGet<VtFloatArray>();
 
     if (interpolation == HdInterpolationConstant && !widths.empty()) {
-      std::fill_n(radius, _geom->num_keys(), widths[0] * 0.5f);
+      std::fill_n(radius, _geom->num_keys(), widths[0] * halfScale);
     }
     else if (interpolation == HdInterpolationUniform) {
       if (widths.size() != _geom->num_curves()) {
@@ -279,12 +324,12 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
       }
       for (size_t curve = 0; curve < _geom->num_curves(); ++curve) {
         const Hair::Curve c = _geom->get_curve(curve);
-        std::fill_n(radius + c.first_key, c.num_keys, widths[curve] * 0.5f);
+        std::fill_n(radius + c.first_key, c.num_keys, widths[curve] * halfScale);
       }
     }
     else if (widths.size() == _geom->num_keys()) {
       for (size_t i = 0; i < _geom->num_keys(); ++i) {
-        radius[i] = widths[i] * 0.5f;
+        radius[i] = widths[i] * halfScale;
       }
     }
     else {
@@ -363,7 +408,11 @@ void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       AttributeStandard std = PrimvarStandard(primvars, primvarName, uvName);
-      if (primvarName == HdTokens->normals && interpolation.first == HdInterpolationVertex) {
+      /* Oriented ribbons face their normals, varying ones too. */
+      if (primvarName == HdTokens->normals &&
+          (interpolation.first == HdInterpolationVertex ||
+           (_geom->curve_oriented && interpolation.first == HdInterpolationVarying)))
+      {
         std = ATTR_STD_VERTEX_NORMAL;
       }
       else if (std == ATTR_STD_VERTEX_COLOR && interpolation.first == HdInterpolationConstant) {
@@ -376,8 +425,13 @@ void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       // Skip attributes that are not needed
-      const std::vector<ustring> names = RequestedPrimvarNames(
-          _geom, scene, primvars, primvarName, std);
+      std::vector<ustring> names = RequestedPrimvarNames(_geom, scene, primvars, primvarName, std);
+      const ustring ownName(primvarName.GetString());
+      if (std == ATTR_STD_VERTEX_NORMAL && _geom->curve_oriented &&
+          std::find(names.begin(), names.end(), ownName) == names.end())
+      {
+        names.push_back(ownName);
+      }
       if (names.empty()) {
         continue;
       }
@@ -390,11 +444,17 @@ void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
         value = PrimvarAsFloat2(value); /* Cycles stores UVs as float2. */
       }
 
-      const ustring ownName(primvarName.GetString());
       for (const ustring &name : names) {
         ApplyPrimvars(_geom->attributes, name, value, elem, name == ownName ? std : ATTR_STD_NONE);
       }
     }
+  }
+
+  /* Oriented ribbons without normals face the object's +Z axis, like Karma's. */
+  if (_geom->curve_oriented && !_geom->attributes.find(ATTR_STD_VERTEX_NORMAL)) {
+    std::fill_n(_geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>(),
+                _geom->num_keys(),
+                packed_normal(make_float3(0.0f, 0.0f, 1.0f)));
   }
 }
 
@@ -403,10 +463,13 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
   // Clear geometry before populating it again with updated topology
   _geom->clear(true);
 
-  // Ribbons or 3D curves for the whole scene, like Blender's Curves Shape setting
-  _geom->curve_shape = static_cast<const Scene *>(_geom->get_owner())->params.hair_shape;
-
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+  bool oriented;
+  bool flat;
+  _geom->curve_shape = CurveShapeType(
+      GetCurveShape(HdPrimvarsSchema::GetFromParent(prim.dataSource), oriented, flat));
+  _geom->curve_oriented = oriented;
+  _geom->curve_flat_normals = flat;
   const HdBasisCurvesTopologySchema topoSchema =
       HdBasisCurvesSchema::GetFromParent(prim.dataSource).GetTopology();
 
@@ -589,6 +652,43 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
 
   _geom->tag_curve_first_key_modified();
   _geom->tag_curve_shader_modified();
+}
+
+int HdCyclesCurves::GetCurveShape(const HdPrimvarsSchema &primvars,
+                                  bool &oriented,
+                                  bool &flat) const
+{
+  /* Vertex or varying normals (PopulatePrimvars). */
+  const HdInterpolation normals = ReadPrimvarInterpolation(primvars, HdTokens->normals);
+  const bool hasNormals = normals == HdInterpolationVertex || normals == HdInterpolationVarying;
+  oriented = false;
+  flat = false;
+  // Blender's Curves Shape for this object ("ribbon" or "thick"), or "oriented": ribbons facing
+  // the normals
+  const VtValue cycles = GetObjectSetting(primvars, "curve_shape");
+  const std::string shape = cycles.IsHolding<TfToken>() ?
+                                cycles.UncheckedGet<TfToken>().GetString() :
+                                VtValue::Cast<std::string>(cycles).GetWithDefault(std::string());
+  if (shape == "ribbon" || shape == "thick" || shape == "oriented") {
+    oriented = shape == "oriented";
+    return shape == "thick" ? CURVE_THICK : CURVE_RIBBON;
+  }
+  /* Karma's Render Curves As of the object, else of the render settings unless a Cycles Shape is
+   * authored (its Flat Ribbons shade flat), else the scene's shape (with Cycles' rounded
+   * normals). */
+  static const TfToken karmaCurveStyle("karma:object:curve_style");
+  VtValue karmaStyle = ReadPrimvar(primvars, karmaCurveStyle);
+  if (karmaStyle.IsEmpty()) {
+    karmaStyle = _session->GetKarmaCurveStyle();
+  }
+  const int karma = KarmaCurveShape(karmaStyle, hasNormals, oriented);
+  if (karma >= 0) {
+    flat = KarmaFlatRibbons(karmaStyle);
+    return karma;
+  }
+  return static_cast<const Scene *>(_geom->get_owner())->params.hair_shape == CURVE_THICK ?
+             CURVE_THICK :
+             CURVE_RIBBON;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

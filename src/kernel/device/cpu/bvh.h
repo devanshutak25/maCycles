@@ -54,10 +54,15 @@ using numhit_t = uint32_t;
     (RTCFeatureFlags)(RTC_FEATURE_FLAG_TRIANGLE | RTC_FEATURE_FLAG_INSTANCE | \
                       RTC_FEATURE_FLAG_FILTER_FUNCTION_IN_ARGUMENTS | RTC_FEATURE_FLAG_POINT | \
                       RTC_FEATURE_FLAG_MOTION_BLUR | RTC_FEATURE_FLAG_ROUND_CATMULL_ROM_CURVE | \
-                      RTC_FEATURE_FLAG_FLAT_CATMULL_ROM_CURVE | \
+                      RTC_FEATURE_FLAG_FLAT_CATMULL_ROM_CURVE |                       RTC_FEATURE_FLAG_NORMAL_ORIENTED_CATMULL_ROM_CURVE | \
                       RTC_FEATURE_FLAG_ROUND_LINEAR_CURVE | \
                       RTC_FEATURE_FLAG_USER_GEOMETRY_CALLBACK_IN_ARGUMENTS)
 #endif
+
+#define CYCLES_EMBREE_TRIANGLE_FEATURES \
+  RTCFeatureFlags(CYCLES_EMBREE_USED_FEATURES &( \
+      RTC_FEATURE_FLAG_TRIANGLE | RTC_FEATURE_FLAG_INSTANCE | \
+      RTC_FEATURE_FLAG_FILTER_FUNCTION_IN_ARGUMENTS | RTC_FEATURE_FLAG_MOTION_BLUR))
 
 #define EMBREE_IS_HAIR(x) (x & 1)
 
@@ -84,10 +89,19 @@ struct CCLLocalContext : public RTCRayQueryContext {
   const Ray *ray;
   numhit_t max_hits;
   int local_object_id;
+  /* Non-zero: hit members of these trace sets as well as local_object_id. */
+  uint trace_set_mask;
   LocalIntersection *local_isect;
   uint *lcg_state;
   bool is_sss;
 };
+
+#if defined(__GSPLATS__) && !defined(__KERNEL_ONEAPI__)
+struct CCLGSplatPeelContext : public RTCRayQueryContext {
+  KernelGlobals kg;
+  GSplatPeelBuffer *buffer;
+};
+#endif
 
 struct CCLVolumeContext : public RTCRayQueryContext {
   KernelGlobals kg;
@@ -126,16 +140,39 @@ ccl_device_inline void kernel_embree_setup_rayhit(const Ray &ray,
   rayhit.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
 }
 
-ccl_device_inline int kernel_embree_get_hit_object(const RTCHit *hit)
+/* The Embree geometry ID of an object is twice its KernelObject::first_class (plus one for
+ * curves), one ID per object also for an instance array. Without instance array support that is
+ * the kernel object. */
+ccl_device_inline int kernel_embree_get_hit_object(KernelGlobals kg, const RTCHit *hit)
 {
+#ifdef RTC_GEOMETRY_INSTANCE_ARRAY
+  /* Rows of an instance array follow its first row; instPrimID is 0 for other instances. */
+  if (hit->instID[0] != RTC_INVALID_GEOMETRY_ID) {
+    return kernel_data_fetch(objects, hit->instID[0] / 2).first_row + hit->instPrimID[0];
+  }
+  return kernel_data_fetch(objects, hit->geomID / 2).first_row;
+#else
+  (void)kg;
   return (hit->instID[0] != RTC_INVALID_GEOMETRY_ID ? hit->instID[0] : hit->geomID) / 2;
+#endif
+}
+
+/* The object part of the Embree geometry ID of a kernel object. */
+ccl_device_inline int kernel_embree_geometry_object(KernelGlobals kg, const int object)
+{
+#ifdef RTC_GEOMETRY_INSTANCE_ARRAY
+  return kernel_object(object).first_class;
+#else
+  (void)kg;
+  return object;
+#endif
 }
 
 ccl_device_inline bool kernel_embree_is_self_intersection(const KernelGlobals kg,
                                                           const RTCHit *hit,
                                                           const Ray *ray)
 {
-  const int object = kernel_embree_get_hit_object(hit);
+  const int object = kernel_embree_get_hit_object(kg, hit);
 
   int prim;
   if ((ray->self.object == object) || (ray->self.light_object == object)) {
@@ -162,7 +199,7 @@ ccl_device_inline bool kernel_embree_is_backface(const KernelGlobals kg,
                                                  const RTCRay *ray,
                                                  const RTCHit *hit)
 {
-  const int object = kernel_embree_get_hit_object(hit);
+  const int object = kernel_embree_get_hit_object(kg, hit);
   if (hit->geomID & 1) {
     const int prim = hit->primID + kernel_data_fetch(object_prim_offset, object);
     if ((kernel_data_fetch(curve_segments, prim).type & PRIMITIVE_CURVE) ==
@@ -171,7 +208,10 @@ ccl_device_inline bool kernel_embree_is_backface(const KernelGlobals kg,
       return false;
     }
   }
-  else if (!(kernel_data_fetch(objects, object).primitive_type & PRIMITIVE_POINT)) {
+  else if (!(kernel_object(object).primitive_type & PRIMITIVE_POINT) ||
+           point_shape(kg, object) != POINT_SPHERE)
+  {
+    /* Discs are two-sided. */
     return false;
   }
   return ray->dir_x * hit->Ng_x + ray->dir_y * hit->Ng_y + ray->dir_z * hit->Ng_z > 0.0f;
@@ -182,7 +222,7 @@ ccl_device_inline void kernel_embree_convert_hit(KernelGlobals kg,
                                                  const RTCHit *hit,
                                                  Intersection *isect)
 {
-  const int object = kernel_embree_get_hit_object(hit);
+  const int object = kernel_embree_get_hit_object(kg, hit);
   const int prim_offset = kernel_data_fetch(object_prim_offset, object);
 
   isect->t = ray->tfar;
@@ -196,9 +236,13 @@ ccl_device_inline void kernel_embree_convert_hit(KernelGlobals kg,
     isect->prim = segment.prim;
     isect->u = hit->u;
     isect->v = hit->v;
+    if (curve_ribbon_normal_offset(kg, object) != ATTR_STD_NOT_FOUND) {
+      /* Embree's normal oriented curves have v from 0 to 1, the other ribbons -1 to 1. */
+      isect->v = 2.0f * hit->v - 1.0f;
+    }
   }
   else {
-    isect->type = kernel_data_fetch(objects, isect->object).primitive_type;
+    isect->type = kernel_object(isect->object).primitive_type;
     isect->u = hit->u;
     isect->v = hit->v;
   }
@@ -214,7 +258,7 @@ ccl_device_inline void kernel_embree_convert_sss_hit(
   isect->t = ray->tfar;
   isect->prim = hit->primID + prim_offset;
   isect->object = object;
-  isect->type = kernel_data_fetch(objects, object).primitive_type;
+  isect->type = kernel_object(object).primitive_type;
 }
 
 /* Ray filter functions. */
@@ -239,8 +283,8 @@ ccl_device_forceinline void kernel_embree_filter_intersection_func_impl(
   const Ray *cray = ctx->ray;
 
 #ifdef __POINTCLOUD__
-  const int object = kernel_embree_get_hit_object(hit);
-  if ((kernel_data_fetch(objects, object).primitive_type & PRIMITIVE_POINT) &&
+  const int object = kernel_embree_get_hit_object(kg, hit);
+  if ((kernel_object(object).primitive_type & PRIMITIVE_POINT) &&
       !point_is_alive(kg,
                       object,
                       hit->primID + kernel_data_fetch(object_prim_offset, object),
@@ -259,17 +303,27 @@ ccl_device_forceinline void kernel_embree_filter_intersection_func_impl(
   }
 
 #ifdef __SHADOW_LINKING__
-  if (intersection_skip_shadow_link(kg, cray->self, kernel_embree_get_hit_object(hit))) {
+  if (intersection_skip_shadow_link(kg, cray->self, kernel_embree_get_hit_object(kg, hit))) {
     *args->valid = 0;
     return;
   }
 #endif
 }
 
-ccl_device_forceinline int custom_intersect_get_object(const RTCRayQueryContext &ctx,
+/* As kernel_embree_get_hit_object(). */
+ccl_device_forceinline int custom_intersect_get_object(KernelGlobals kg,
+                                                       const RTCRayQueryContext &ctx,
                                                        unsigned int geom_id)
 {
+#ifdef RTC_GEOMETRY_INSTANCE_ARRAY
+  if (ctx.instID[0] != RTC_INVALID_GEOMETRY_ID) {
+    return kernel_data_fetch(objects, ctx.instID[0] / 2).first_row + ctx.instPrimID[0];
+  }
+  return kernel_data_fetch(objects, geom_id / 2).first_row;
+#else
+  (void)kg;
   return ((ctx.instID[0] != RTC_INVALID_GEOMETRY_ID) ? ctx.instID[0] : geom_id) / 2;
+#endif
 }
 
 ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
@@ -295,13 +349,21 @@ ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
   const float3 ray_P = make_float3(ray_hit->ray.org_x, ray_hit->ray.org_y, ray_hit->ray.org_z);
   const float3 ray_D = make_float3(ray_hit->ray.dir_x, ray_hit->ray.dir_y, ray_hit->ray.dir_z);
 
-  const uint object = custom_intersect_get_object(*ctx, args->geomID);
+  const uint object = custom_intersect_get_object(kg, *ctx, args->geomID);
   const int prim_offset = kernel_data_fetch(object_prim_offset, object);
   const int prim = args->primID + prim_offset;
 
   /* Currently only gaussian splats are handled via the custom geometry. */
-  const int primitive_type = kernel_data_fetch(objects, object).primitive_type;
+  const int primitive_type = kernel_object(object).primitive_type;
   kernel_assert(primitive_type & PRIMITIVE_GSPLAT);
+
+#  ifndef __KERNEL_ONEAPI__
+  /* Depth-peeled splats are composited by kernel_embree_intersect_gsplat_peel() instead. */
+  if (gsplat_peel_object(kg, object, ray_hit->ray.mask)) {
+    args->valid[0] = 0;
+    return;
+  }
+#  endif
 
   float isect_t;
   if (!gsplat_intersect_test(kg,
@@ -325,6 +387,9 @@ ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
   potential_hit.primID = args->primID;
   potential_hit.geomID = args->geomID;
   potential_hit.instID[0] = ctx->instID[0];
+#  ifdef RTC_GEOMETRY_INSTANCE_ARRAY
+  potential_hit.instPrimID[0] = ctx->instPrimID[0];
+#  endif
 
   const float old_tfar = ray_hit->ray.tfar;
   ray_hit->ray.tfar = isect_t;
@@ -351,6 +416,61 @@ ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
 #endif
 }
 
+#if defined(__GSPLATS__) && !defined(__KERNEL_ONEAPI__)
+/* Peel query: no geometry is hit, the depth-peeled splats are recorded. */
+ccl_device_forceinline void kernel_embree_filter_gsplat_peel_func(
+    const RTCFilterFunctionNArguments *args)
+{
+  *args->valid = 0;
+}
+
+ccl_device_forceinline void kernel_embree_custom_gsplat_peel_func(
+    const RTCIntersectFunctionNArguments *args)
+{
+  kernel_assert(args->N == 1);
+  if (!args->valid[0]) {
+    return;
+  }
+  args->valid[0] = 0;
+
+  CCLGSplatPeelContext *ctx = (CCLGSplatPeelContext *)(args->context);
+  RTCRayHit *ray_hit = (RTCRayHit *)args->rayhit;
+  const ThreadKernelGlobalsCPU *kg = ctx->kg;
+
+  const uint object = custom_intersect_get_object(kg, *ctx, args->geomID);
+  const int prim = args->primID + kernel_data_fetch(object_prim_offset, object);
+  const float3 ray_P = make_float3(ray_hit->ray.org_x, ray_hit->ray.org_y, ray_hit->ray.org_z);
+  const float3 ray_D = make_float3(ray_hit->ray.dir_x, ray_hit->ray.dir_y, ray_hit->ray.dir_z);
+
+  if (!gsplat_peel_record(kg,
+                          *ctx->buffer,
+                          ray_P,
+                          ray_D,
+                          ray_hit->ray.tnear,
+                          ray_hit->ray.tfar,
+                          ray_hit->ray.mask,
+                          object,
+                          prim,
+                          ray_hit->ray.time,
+                          kernel_object(object).primitive_type))
+  {
+    return;
+  }
+
+  /* The buffer is full: report a hit at its last splat, so Embree culls what is behind it. */
+  ray_hit->ray.tfar = ctx->buffer->t[GSPLAT_PEEL_SIZE - 1];
+  ray_hit->hit.u = 0.0f;
+  ray_hit->hit.v = 0.0f;
+  ray_hit->hit.primID = args->primID;
+  ray_hit->hit.geomID = args->geomID;
+  ray_hit->hit.instID[0] = ctx->instID[0];
+#  ifdef RTC_GEOMETRY_INSTANCE_ARRAY
+  ray_hit->hit.instPrimID[0] = ctx->instPrimID[0];
+#  endif
+  args->valid[0] = -1;
+}
+#endif
+
 ccl_device_forceinline void kernel_embree_custom_occluded_func_impl(
     const RTCOccludedFunctionNArguments *args)
 {
@@ -375,12 +495,12 @@ ccl_device_forceinline void kernel_embree_custom_occluded_func_impl(
   const float3 ray_P = make_float3(ray->org_x, ray->org_y, ray->org_z);
   const float3 ray_D = make_float3(ray->dir_x, ray->dir_y, ray->dir_z);
 
-  const uint object = custom_intersect_get_object(*ctx, args->geomID);
+  const uint object = custom_intersect_get_object(kg, *ctx, args->geomID);
   const int prim_offset = kernel_data_fetch(object_prim_offset, object);
   const int prim = args->primID + prim_offset;
 
   /* Currently only gaussian splats are handled via the custom geometry. */
-  const int primitive_type = kernel_data_fetch(objects, object).primitive_type;
+  const int primitive_type = kernel_object(object).primitive_type;
   kernel_assert(primitive_type & PRIMITIVE_GSPLAT);
 
   Intersection isect;
@@ -506,6 +626,21 @@ ccl_device_forceinline void kernel_embree_filter_occluded_local_func_impl(
   if (ctx->is_sss) {
     kernel_embree_convert_sss_hit(kg, ray, hit, &current_isect, ctx->local_object_id);
   }
+  else if (ctx->trace_set_mask) {
+    kernel_embree_convert_hit(kg, ray, hit, &current_isect);
+    /* Members of the trace sets and the local object (OBJECT_NONE for members only), and
+     * triangles only like OptiX. Instances of one mesh share primitive indices, so the self test
+     * also compares the object. */
+    if (!(current_isect.type & PRIMITIVE_TRIANGLE) ||
+        (current_isect.object != ctx->local_object_id &&
+         !(kernel_data_fetch(object_trace_sets, current_isect.object).x & ctx->trace_set_mask)) ||
+        intersection_skip_self(cray->self, current_isect.object, current_isect.prim))
+    {
+      /* This tells Embree to continue tracing. */
+      *args->valid = 0;
+      return;
+    }
+  }
   else {
     kernel_embree_convert_hit(kg, ray, hit, &current_isect);
     if (ctx->local_object_id != current_isect.object) {
@@ -522,7 +657,7 @@ ccl_device_forceinline void kernel_embree_filter_occluded_local_func_impl(
     return;
   }
 #endif
-  if (intersection_skip_self_local(cray->self, current_isect.prim)) {
+  if (!ctx->trace_set_mask && intersection_skip_self_local(cray->self, current_isect.prim)) {
     *args->valid = 0;
     return;
   }
@@ -773,15 +908,48 @@ ccl_device_intersect bool kernel_embree_intersect(KernelGlobals kg,
 }
 
 #ifdef __BVH_LOCAL__
+#if defined(__GSPLATS__) && !defined(__KERNEL_ONEAPI__)
+ccl_device_intersect void kernel_embree_intersect_gsplat_peel(KernelGlobals kg,
+                                                              const ccl_private Ray *ray,
+                                                              const uint visibility,
+                                                              GSplatPeelBuffer *buffer)
+{
+  CCLGSplatPeelContext ctx;
+  rtcInitRayQueryContext(&ctx);
+  ctx.kg = kg;
+  ctx.buffer = buffer;
+
+  RTCRayHit ray_hit;
+  kernel_embree_setup_rayhit(*ray, ray_hit, visibility);
+
+  RTCIntersectArguments args;
+  rtcInitIntersectArguments(&args);
+  args.filter = reinterpret_cast<RTCFilterFunctionN>(kernel_embree_filter_gsplat_peel_func);
+  args.intersect = reinterpret_cast<RTCIntersectFunctionN>(kernel_embree_custom_gsplat_peel_func);
+  args.feature_mask = CYCLES_EMBREE_USED_FEATURES;
+  args.context = &ctx;
+  rtcTraversableIntersect1(kernel_data.device_bvh, &ray_hit, &args);
+}
+#endif
+
 ccl_device_intersect bool kernel_embree_intersect_local(KernelGlobals kg,
                                                         const ccl_private Ray *ray,
                                                         ccl_private LocalIntersection *local_isect,
                                                         const int local_object,
                                                         ccl_private uint *lcg_state,
-                                                        const int max_hits)
+                                                        const int max_hits,
+                                                        const uint trace_set_mask = 0)
 {
-  const bool has_bvh = !(kernel_data_fetch(object_flag, local_object) &
-                         SD_OBJECT_TRANSFORM_APPLIED);
+  if (trace_set_mask && !kernel_data.bvh.have_trace_sets) {
+    /* No object is in a trace set (object_trace_sets is empty). */
+    if (local_isect) {
+      local_isect->num_hits = 0;
+    }
+    return false;
+  }
+  /* Trace sets span objects, so they trace the top level scene in world space. */
+  const bool has_bvh = !trace_set_mask && !(kernel_data_fetch(object_flag, local_object) &
+                                            SD_OBJECT_TRANSFORM_APPLIED);
   CCLLocalContext ctx;
   rtcInitRayQueryContext(&ctx);
 #  ifdef __KERNEL_ONEAPI__
@@ -802,6 +970,7 @@ ccl_device_intersect bool kernel_embree_intersect_local(KernelGlobals kg,
     local_isect->num_hits = 0;
   }
   ctx.local_object_id = local_object;
+  ctx.trace_set_mask = trace_set_mask;
   RTCRay rtc_ray;
   kernel_embree_setup_ray(*ray, rtc_ray, PATH_RAY_VISIBILITY_OBJECT_ALL);
 
@@ -809,10 +978,10 @@ ccl_device_intersect bool kernel_embree_intersect_local(KernelGlobals kg,
   rtcInitOccludedArguments(&args);
   args.occluded = reinterpret_cast<RTCOccludedFunctionN>(kernel_embree_custom_occluded_local_func);
   args.filter = reinterpret_cast<RTCFilterFunctionN>(kernel_embree_filter_occluded_local_func);
-  args.feature_mask = CYCLES_EMBREE_USED_FEATURES;
+  args.feature_mask = CYCLES_EMBREE_TRIANGLE_FEATURES;
   args.context = &ctx;
 
-  /* If this object has its own BVH, use it. */
+  RTCTraversable traversable = kernel_data.device_bvh;
   if (has_bvh) {
     float3 P = ray->P;
     float3 dir = ray->D;
@@ -831,15 +1000,12 @@ ccl_device_intersect bool kernel_embree_intersect_local(KernelGlobals kg,
     rtc_ray.dir_z = dir.z;
     rtc_ray.tnear = ray->tmin;
     rtc_ray.tfar = ray->tmax;
-    RTCTraversable scene = (RTCTraversable)rtcGetGeometryUserDataFromTraversable(
-        kernel_data.device_bvh, local_object * 2);
-    kernel_assert(scene);
-    if (scene) {
-      rtcTraversableOccluded1(scene, &rtc_ray, &args);
-    }
+    traversable = static_cast<RTCTraversable>(rtcGetGeometryUserDataFromTraversable(
+        kernel_data.device_bvh, kernel_embree_geometry_object(kg, local_object) * 2));
+    kernel_assert(traversable);
   }
-  else {
-    rtcTraversableOccluded1(kernel_data.device_bvh, &rtc_ray, &args);
+  if (traversable) {
+    rtcTraversableOccluded1(traversable, &rtc_ray, &args);
   }
 
   /* rtcOccluded1 sets tfar to -inf if a hit was found. */
@@ -911,7 +1077,7 @@ ccl_device_intersect uint kernel_embree_intersect_volume(KernelGlobals kg,
       kernel_embree_custom_occluded_volume_func);
   args.filter = reinterpret_cast<RTCFilterFunctionN>(
       kernel_embree_filter_occluded_volume_all_func);
-  args.feature_mask = CYCLES_EMBREE_USED_FEATURES;
+  args.feature_mask = CYCLES_EMBREE_TRIANGLE_FEATURES;
   args.context = &ctx;
   rtcTraversableOccluded1(kernel_data.device_bvh, &rtc_ray, &args);
   return ctx.num_hits;

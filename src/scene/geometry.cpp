@@ -290,11 +290,11 @@ void GeometryManager::update_osl_globals(Device *device, Scene *scene)
   og->object_name_map.clear();
   og->object_names.clear();
 
-  for (size_t i = 0; i < scene->objects.size(); i++) {
-    /* set object name to object index map */
-    Object *object = scene->objects[i];
-    og->object_name_map[object->name] = i;
-    og->object_names.push_back(object->name);
+  for (const Object *object : scene->objects) {
+    /* Set object name to object index map. The names are per kernel object row, an instance
+     * array maps to its first row. */
+    og->object_name_map[object->name] = int(og->object_names.size());
+    og->object_names.insert(og->object_names.end(), object->num_rows(), object->name);
   }
 #else
   (void)device;
@@ -428,8 +428,8 @@ void GeometryManager::geom_calc_offset(Scene *scene, BVHLayout bvh_layout)
 
       /* Changing Render As on point cloud is likely to change its underlying BVH type (i.e. Render
        * As Points uses hardware-accelerated point primitives, and Render As GSplats uses custom
-       * primitives). */
-      if (pointcloud->render_as_is_modified()) {
+       * primitives). The point shape is the Embree geometry type. */
+      if (pointcloud->render_as_is_modified() || pointcloud->point_shape_is_modified()) {
         geom->need_update_rebuild = true;
       }
 
@@ -971,7 +971,7 @@ void GeometryManager::device_update(Device *device,
           i++;
         }
 
-        SubdParams subd_params(mesh);
+        SubdParams subd_params(mesh, mesh->need_attribute(scene, ATTR_STD_PTEX_UV));
         subd_params.dicing_rate = mesh->get_subd_dicing_rate();
         subd_params.max_level = mesh->get_subd_max_level();
         if (mesh->get_subd_adaptive_space() == Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL) {
@@ -981,6 +981,12 @@ void GeometryManager::device_update(Device *device,
 
         try {
           mesh->tessellate(subd_params);
+          /* A refit keeps the triangles of the previous build: another dicing (the dicing camera
+           * moved, a displacement edit dices again) can change them. */
+          mesh->need_update_rebuild = true;
+          /* Linear dicing writes the center step normals only: the kernel reads motion step
+           * normals for every motion triangle, compute them from the diced positions. */
+          mesh->add_vertex_normals();
         }
         catch (const std::overflow_error &e) {
           /* The split stops before the mesh is resized, so the mesh keeps its previous state. */
@@ -1062,6 +1068,8 @@ void GeometryManager::device_update(Device *device,
                                           curve_need_update_shadow_transparency;
 
   if (need_attributes_before_bvh) {
+    /* The shader evaluation also reads the per row object tables. */
+    scene->object_manager->device_upload_row_tables(dscene);
     const scoped_callback_timer timer([scene](double time) {
       if (scene->update_stats) {
         scene->update_stats->geometry.times.add_entry({"device_update (attributes)", time});

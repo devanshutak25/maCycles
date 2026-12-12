@@ -85,6 +85,11 @@ ccl_device void volume_stack_enter_exit(KernelGlobals kg,
   if (!(sd->shader_flag & SD_HAS_VOLUME)) {
     return;
   }
+  /* Objects that are not volumes, such as instance arrays with a volume shader, have no octree
+   * root and step size. */
+  if (!(sd->object_flag & SD_OBJECT_HAS_VOLUME)) {
+    return;
+  }
 
   if (sd->runtime_flag & SR_BACKFACING) {
     /* Exit volume object: remove from stack. */
@@ -296,7 +301,7 @@ ccl_device_inline int dielectric_priority_authored(KernelGlobals kg,
                                                    const int object,
                                                    const int shader)
 {
-  const int object_priority = kernel_data_fetch(objects, object).dielectric_priority;
+  const int object_priority = kernel_object(object).dielectric_priority;
   if (object_priority >= 0) {
     return object_priority;
   }

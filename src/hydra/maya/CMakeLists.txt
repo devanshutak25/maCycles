@@ -11,17 +11,13 @@
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "maCycles.mod" ${CMAKE_INSTALL_PREFIX})
 # Maya plug-in: Cycles menu, render settings, shader nodes, material and camera sync.
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/plug-ins" "maCycles.py" "${CMAKE_INSTALL_PREFIX}/plug-ins")
-delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles"
-                "__init__.py;materials.py;nodes.py;overrides.py;render.py;settings.py;viewport.py;vp2.py"
-                "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/scripts/ DESTINATION scripts
+        PATTERN "__pycache__" EXCLUDE)
 # Render -r cycles (MAYA_RENDER_DESC_PATH in maCycles.mod).
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "cyclesRenderer.xml" "${CMAKE_INSTALL_PREFIX}/renderDesc")
-delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles" "aovs.py"
-                "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
-delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/scripts/maCycles" "bake.py"
-                "${CMAKE_INSTALL_PREFIX}/scripts/maCycles")
 
-# The Cycles shader node registry, like for the Houdini shader nodes (houdini/src/shaders.cpp).
+# The Cycles shader node registry, like for hcycles' Houdini shader nodes (nodes/ is from
+# its houdini folder: shaders.cpp, blender_layout.py, blender_node_layouts.json).
 set(LIB
   cycles_session
   cycles_scene
@@ -35,7 +31,8 @@ set(LIB
 )
 cycles_external_libraries_append(LIB)
 
-add_executable(maya_shaders_node_dump ../houdini/src/shaders.cpp ../dome_texture.cpp ../parallax_occlusion.cpp)
+add_executable(maya_shaders_node_dump nodes/shaders.cpp ../dome_texture.cpp ../outline.cpp
+               ../parallax_occlusion.cpp)
 target_include_directories(maya_shaders_node_dump PRIVATE ../..)
 target_link_libraries(maya_shaders_node_dump PRIVATE ${LIB})
 target_compile_definitions(maya_shaders_node_dump PRIVATE $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX=1>)
@@ -51,7 +48,7 @@ unset(_bundled_dirs)
 
 # shader2maya.py is plain Python, run by Maya's interpreter.
 set(_mayapy "${MAYA_LOCATION}/bin/mayapy${CMAKE_EXECUTABLE_SUFFIX}")
-set(_houdini_dir ${CMAKE_CURRENT_SOURCE_DIR}/../houdini)
+set(_nodes_dir ${CMAKE_CURRENT_SOURCE_DIR}/nodes)
 
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shader_nodes.json
@@ -66,12 +63,12 @@ add_custom_command(
          ${CMAKE_CURRENT_BINARY_DIR}/cycles_nodes.mtlx
   COMMAND "${_mayapy}" -I ${CMAKE_CURRENT_SOURCE_DIR}/shader2maya.py
           ${CMAKE_CURRENT_BINARY_DIR}/shader_nodes.json
-          ${_houdini_dir}/blender_node_layouts.json
+          ${_nodes_dir}/blender_node_layouts.json
           ${CMAKE_CURRENT_BINARY_DIR}
   DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shader_nodes.json
           ${CMAKE_CURRENT_SOURCE_DIR}/shader2maya.py
-          ${_houdini_dir}/src/blender_layout.py
-          ${_houdini_dir}/blender_node_layouts.json
+          ${_nodes_dir}/blender_layout.py
+          ${_nodes_dir}/blender_node_layouts.json
   COMMENT "Generating the Maya Cycles shader nodes"
   VERBATIM
 )
@@ -81,7 +78,7 @@ add_custom_target(maya_shader_nodes ALL DEPENDS
 )
 unset(_dump_env)
 unset(_mayapy)
-unset(_houdini_dir)
+unset(_nodes_dir)
 
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cycles_nodes.json DESTINATION scripts/maCycles)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cycles_nodes.mtlx DESTINATION mtlx)

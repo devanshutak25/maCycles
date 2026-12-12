@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/node_util.h"
+#include "hydra/enum_tokens.h"
 #include "hydra/material.h"
 #include "kernel/types.h"
 #include "scene/shader_graph.h"
@@ -477,7 +478,14 @@ void SetNodeValue(Node *node, const SocketType &socket, const VtValue &value)
     case SocketType::ENUM:
       // Enum's can accept a string or an int
       if (value.IsHolding<TfToken>() || value.IsHolding<std::string>()) {
-        node->set(socket, convertToCycles<ustring>(value));
+        const ustring token = enum_token_from_wire(*socket.enum_values,
+                                                   convertToCycles<ustring>(value));
+        if (socket.enum_values->exists(token)) {
+          node->set(socket, token);
+        }
+        else {
+          t_conversionFailed = true; /* Unknown menu item: warned below, socket unchanged. */
+        }
       }
       else {
         node->set(socket, convertToCycles<int>(value));
@@ -610,26 +618,30 @@ LightProjection BuildLightProjectionNodes(ShaderGraph *graph,
                                           const float uscale,
                                           const float vscale,
                                           const float uoffset,
-                                          const float voffset)
+                                          const float voffset,
+                                          ShaderOutput *local)
 {
-  /* The shading point: a light shader is evaluated at the light, from the shading point along
-   * Incoming at the ray length. */
-  GeometryNode *geometry = graph->create_node<GeometryNode>();
-  LightPathNode *lightPath = graph->create_node<LightPathNode>();
-  VectorMathNode *receiver = graph->create_node<VectorMathNode>();
-  receiver->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
-  graph->connect(geometry->output("Incoming"), receiver->input("Vector1"));
-  graph->connect(lightPath->output("Ray Length"), receiver->input("Vector2"));
-  graph->connect(geometry->output("Position"), receiver->input("Vector3"));
+  if (!local) {
+    /* The shading point: a light shader is evaluated at the light, from the shading point along
+     * Incoming at the ray length. */
+    GeometryNode *geometry = graph->create_node<GeometryNode>();
+    LightPathNode *lightPath = graph->create_node<LightPathNode>();
+    VectorMathNode *receiver = graph->create_node<VectorMathNode>();
+    receiver->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
+    graph->connect(geometry->output("Incoming"), receiver->input("Vector1"));
+    graph->connect(lightPath->output("Ray Length"), receiver->input("Vector2"));
+    graph->connect(geometry->output("Position"), receiver->input("Vector3"));
 
-  VectorTransformNode *local = graph->create_node<VectorTransformNode>();
-  local->set_transform_type(NODE_VECTOR_TRANSFORM_TYPE_POINT);
-  local->set_convert_from(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_WORLD);
-  local->set_convert_to(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_OBJECT);
-  graph->connect(receiver->output("Vector"), local->input("Vector"));
+    VectorTransformNode *object = graph->create_node<VectorTransformNode>();
+    object->set_transform_type(NODE_VECTOR_TRANSFORM_TYPE_POINT);
+    object->set_convert_from(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_WORLD);
+    object->set_convert_to(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_OBJECT);
+    graph->connect(receiver->output("Vector"), object->input("Vector"));
+    local = object->output("Vector");
+  }
 
   SeparateXYZNode *separate = graph->create_node<SeparateXYZNode>();
-  graph->connect(local->output("Vector"), separate->input("Vector"));
+  graph->connect(local, separate->input("Vector"));
 
   /* The light emits along -Z. */
   MathNode *depth = graph->create_node<MathNode>();
@@ -668,10 +680,9 @@ LightProjection BuildLightProjectionNodes(ShaderGraph *graph,
   /* z is the distance from the light, as in Karma. */
   VectorMathNode *distance = graph->create_node<VectorMathNode>();
   distance->set_math_type(NODE_VECTOR_MATH_LENGTH);
-  graph->connect(local->output("Vector"), distance->input("Vector1"));
+  graph->connect(local, distance->input("Vector1"));
 
-  return {uv->output("Vector"), distance->output("Value"), valid->output("Value"),
-          receiver->output("Vector")};
+  return {uv->output("Vector"), distance->output("Value"), valid->output("Value")};
 }
 
 /* shortcut: bezier and hermite are evaluated as catmull-rom, bspline as a uniform cubic B-spline

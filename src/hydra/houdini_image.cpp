@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2026 Blender Foundation
+/* SPDX-FileCopyrightText: 2026 Devanshu Tak
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -257,6 +257,15 @@ std::string ResolveHoudiniImage(const std::string &filename)
     sources[resolved] = source;
   }
   return resolved;
+}
+
+std::string HoudiniImageWrap(const std::string &filename)
+{
+  if (!IsHoudiniOnlyFormat(filename) || filename.find("<UDIM>") != std::string::npos) {
+    return std::string();
+  }
+  const IMG_FilePtr file = IMG_File::open(filename.c_str());
+  return file ? file->getFileOption("swrap").toStdString() : std::string();
 }
 
 namespace {

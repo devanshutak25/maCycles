@@ -56,7 +56,12 @@ CPUDevice::CPUDevice(const DeviceInfo &info_, Stats &stats_, Profiler &profiler_
   }
 
 #ifdef WITH_EMBREE
-  embree_device = rtcNewDevice("verbose=0");
+  /* Tests: CYCLES_EMBREE_CONFIG adds Embree device settings. With "isa=avx" (no FMA) instance
+   * arrays trace bit-identical to separate instances: Embree inverts array transforms per ray in
+   * the selected ISA, plain instance transforms once at commit without FMA. */
+  const char *embree_config = getenv("CYCLES_EMBREE_CONFIG");
+  embree_device = rtcNewDevice(
+      embree_config ? (string("verbose=0,") + embree_config).c_str() : "verbose=0");
 #endif
 }
 
@@ -123,6 +128,18 @@ void CPUDevice::mem_copy_to(device_memory &mem)
 
     /* copy is no-op */
   }
+}
+
+bool CPUDevice::mem_copy_to_range_supported(device_memory &mem)
+{
+  return (mem.type == MEM_GLOBAL || mem.type == MEM_READ_ONLY || mem.type == MEM_READ_WRITE) &&
+         mem.host_pointer && mem.device_pointer == device_ptr(mem.host_pointer) &&
+         mem.device_size >= mem.memory_size();
+}
+
+void CPUDevice::mem_copy_to_range(device_memory & /*mem*/, size_t /*offset*/, size_t /*size*/)
+{
+  /* The kernel globals bind the host allocation itself: nothing to copy. */
 }
 
 void CPUDevice::mem_move_to_host(device_memory & /*mem*/)

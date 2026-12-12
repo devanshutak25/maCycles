@@ -26,9 +26,7 @@ PathTraceTile::PathTraceTile(PathTrace &path_trace)
 {
 }
 
-bool PathTraceTile::get_pass_pixels(const string_view pass_name,
-                                    const int num_channels,
-                                    float *pixels) const
+void PathTraceTile::copy_from_device() const
 {
   /* NOTE: The code relies on a fact that session is fully update and no scene/buffer modification
    * is happening while this function runs. */
@@ -38,7 +36,12 @@ bool PathTraceTile::get_pass_pixels(const string_view pass_name,
     path_trace_.copy_render_tile_from_device();
     copied_from_device_ = true;
   }
+}
 
+bool PathTraceTile::get_pass_access_info(const string_view pass_name,
+                                         PassAccessor::PassAccessInfo &pass_access_info,
+                                         bool &low_resolution) const
+{
   const BufferParams &buffer_params = path_trace_.get_render_tile_params();
 
   const BufferPass *pass = buffer_params.find_pass(pass_name);
@@ -66,28 +69,24 @@ bool PathTraceTile::get_pass_pixels(const string_view pass_name,
     return false;
   }
 
-  const float exposure = buffer_params.exposure;
-  const int num_samples = path_trace_.get_num_render_tile_samples();
-
-  PassAccessor::PassAccessInfo pass_access_info(*pass);
+  pass_access_info = PassAccessor::PassAccessInfo(*pass);
   pass_access_info.include_albedo = include_albedo;
   pass_access_info.use_approximate_shadow_catcher = buffer_params.use_approximate_shadow_catcher;
   pass_access_info.use_approximate_shadow_catcher_background =
       pass_access_info.use_approximate_shadow_catcher && !buffer_params.use_transparent_background;
 
   /* hdCycles: with the denoiser upscale (DLSS) the noisy passes are rendered at a lower
-   * resolution, packed at the start of the buffers; only the denoised ones have the tile's.
-   * Scale the noisy ones up to it (nearest pixel: IDs stay exact). Upstream Blender only shows
-   * the denoised display pass, through the display driver. The volume guiding passes are
-   * denoised in place, at the lower resolution. */
-  const BufferParams &low_params = path_trace_.get_effective_render_tile_params();
-  const int64_t low_width = low_params.window_width;
-  const int64_t low_height = low_params.window_height;
-  const int64_t width = buffer_params.window_width;
-  const int64_t height = buffer_params.window_height;
+   * resolution than the denoised ones, and with a Pixel Size or a start resolution divider
+   * (viewport) both are, packed at the start of the buffers. Scale them up to the tile's
+   * (nearest pixel: IDs stay exact). Upstream Blender only shows the display pass, through the
+   * display driver. The volume guiding passes are denoised in place, at the noisy resolution. */
+  const BufferParams &noisy_params = path_trace_.get_effective_render_tile_params();
+  const BufferParams &denoised_params = path_trace_.get_effective_denoised_render_tile_params();
+  const bool denoised = pass->mode == PassMode::DENOISED && !is_volume_guiding_pass(pass->type);
 
-  if (pass->mode == PassMode::DENOISED && !is_volume_guiding_pass(pass->type) &&
-      low_width > 0 && low_height > 0 && (low_width != width || low_height != height))
+  if (denoised && noisy_params.window_width > 0 && noisy_params.window_height > 0 &&
+      (noisy_params.window_width != denoised_params.window_width ||
+       noisy_params.window_height != denoised_params.window_height))
   {
     /* Like the display (PathTraceWork::get_display_pass_access_info): the upscaled denoised
      * pixels are already normalized, and the sample count pass is at the lower resolution. */
@@ -95,15 +94,44 @@ bool PathTraceTile::get_pass_pixels(const string_view pass_name,
     pass_access_info.use_approximate_shadow_catcher_background = false;
   }
 
+  const BufferParams &low_params = denoised ? denoised_params : noisy_params;
+  low_resolution = low_params.window_width > 0 && low_params.window_height > 0 &&
+                   (low_params.window_width != buffer_params.window_width ||
+                    low_params.window_height != buffer_params.window_height);
+  return true;
+}
+
+bool PathTraceTile::get_pass_pixels(const string_view pass_name,
+                                    const int num_channels,
+                                    float *pixels) const
+{
+  copy_from_device();
+
+  PassAccessor::PassAccessInfo pass_access_info;
+  bool low_resolution = false;
+  if (!get_pass_access_info(pass_name, pass_access_info, low_resolution)) {
+    return false;
+  }
+
+  const BufferParams &buffer_params = path_trace_.get_render_tile_params();
+  const float exposure = buffer_params.exposure;
+  const int num_samples = path_trace_.get_num_render_tile_samples();
+
   const PassAccessorCPU pass_accessor(pass_access_info, exposure, num_samples);
   const PassAccessor::Destination destination(pixels, num_channels);
 
-  if ((pass->mode == PassMode::DENOISED && !is_volume_guiding_pass(pass->type)) ||
-      low_width <= 0 || low_height <= 0 ||
-      (low_width == width && low_height == height))
-  {
+  if (!low_resolution) {
     return path_trace_.get_render_tile_pixels(pass_accessor, destination);
   }
+
+  const BufferParams &low_params = (pass_access_info.mode == PassMode::DENOISED &&
+                                    !is_volume_guiding_pass(pass_access_info.type)) ?
+                                       path_trace_.get_effective_denoised_render_tile_params() :
+                                       path_trace_.get_effective_render_tile_params();
+  const int64_t low_width = low_params.window_width;
+  const int64_t low_height = low_params.window_height;
+  const int64_t width = buffer_params.window_width;
+  const int64_t height = buffer_params.window_height;
 
   /* Rows of the buffer width, which the works offset their slices by. */
   low_pixels_.resize(size_t(std::max<int64_t>(low_params.width, low_width)) *
@@ -113,16 +141,65 @@ bool PathTraceTile::get_pass_pixels(const string_view pass_name,
   {
     return false;
   }
+  /* Motion vectors are in pixels of the rendered resolution: scale them to the tile's (x and y
+   * alternate: pre, post). */
+  const bool is_motion = pass_access_info.type == PASS_MOTION;
+  const float motion_scale[2] = {float(width) / float(low_width),
+                                 float(height) / float(low_height)};
   parallel_for(int64_t(0), height, [&](const int64_t y) {
     const float *low_row = low_pixels_.data() +
                            (y * low_height / height) * low_width * num_channels;
     float *row = pixels + y * width * num_channels;
     for (int64_t x = 0; x < width; x++) {
       std::copy_n(low_row + (x * low_width / width) * num_channels, num_channels, row);
+      if (is_motion) {
+        for (int c = 0; c < num_channels; c++) {
+          row[c] *= motion_scale[c % 2];
+        }
+      }
       row += num_channels;
     }
   });
   return true;
+}
+
+void PathTraceTile::get_passes_pixels(vector<PassPixels> &passes) const
+{
+  copy_from_device();
+
+  const BufferParams &buffer_params = path_trace_.get_render_tile_params();
+  const float exposure = buffer_params.exposure;
+  const int num_samples = path_trace_.get_num_render_tile_samples();
+
+  vector<PassAccessorCPU> accessors;
+  vector<PassAccessor::Destination> destinations;
+  vector<PassPixels *> batch;
+  accessors.reserve(passes.size());
+  for (PassPixels &pass : passes) {
+    PassAccessor::PassAccessInfo pass_access_info;
+    bool low_resolution = false;
+    pass.read = false;
+    if (!get_pass_access_info(pass.pass_name, pass_access_info, low_resolution)) {
+      continue;
+    }
+    if (low_resolution) {
+      pass.read = get_pass_pixels(pass.pass_name, pass.num_channels, pass.pixels);
+      continue;
+    }
+    accessors.emplace_back(pass_access_info, exposure, num_samples);
+    destinations.emplace_back(pass.pixels, pass.num_channels);
+    batch.push_back(&pass);
+  }
+
+  vector<const PassAccessor *> accessor_pointers;
+  for (const PassAccessorCPU &accessor : accessors) {
+    accessor_pointers.push_back(&accessor);
+  }
+  if (path_trace_.get_render_tile_pixels(accessor_pointers, destinations)) {
+    for (PassPixels *pass : batch) {
+      pass->read = true;
+    }
+  }
 }
 
 int PathTraceTile::get_num_samples() const

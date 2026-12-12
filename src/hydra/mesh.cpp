@@ -14,8 +14,6 @@
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/imaging/hd/geomSubsetSchema.h>
 #include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
-#include <pxr/imaging/hd/materialBindingSchema.h>
-#include <pxr/imaging/hd/materialBindingsSchema.h>
 #include <pxr/imaging/hd/meshSchema.h>
 #include <pxr/imaging/hd/meshTopologySchema.h>
 #include <pxr/imaging/hd/sceneIndex.h>
@@ -114,6 +112,41 @@ VtValue ComputeTriangulatedFaceVaryingPrimvar(VtValue value,
   return VtValue();
 }
 
+/* Topology from the scene: negative counts or indices, or counts that do not add up to the
+ * indices, would be read out of bounds. */
+bool ValidPolygons(const VtIntArray &counts, const VtIntArray &indices, const int numVerts)
+{
+  size_t numCorners = 0;
+  for (const int count : counts) {
+    if (count < 0) {
+      return false;
+    }
+    numCorners += size_t(count);
+  }
+  return numCorners == indices.size() &&
+         std::ranges::all_of(indices, [numVerts](const int v) { return v >= 0 && v < numVerts; });
+}
+
+/* Reverse the winding of every face in an array of per-corner values, keeping the first
+ * corner of each face in place. */
+void ReverseFaceCorners(const VtIntArray &vertCounts,
+                        char *corners,
+                        const size_t stride,
+                        const size_t numCorners)
+{
+  size_t start = 0;
+  for (const int count : vertCounts) {
+    if (count < 0 || start + count > numCorners) {
+      return;
+    }
+    char *const face = corners + start * stride;
+    for (int a = 1, b = count - 1; a < b; ++a, --b) {
+      std::swap_ranges(face + a * stride, face + (a + 1) * stride, face + b * stride);
+    }
+    start += count;
+  }
+}
+
 /* Pointiness and Random Per Island, which Blender's sync computes, when a shader reads them. Like
  * Blender, on the control mesh of subdivision meshes, interpolated by the tessellation. */
 void PopulateIslandAttributes(Mesh *mesh,
@@ -174,6 +207,77 @@ void PopulateIslandAttributes(Mesh *mesh,
                                             VtValue(corners), HdTypeFloatVec2, meshUtil);
     if (!value.IsEmpty()) {
       ApplyPrimvars(attributes, hitUv, value, ATTR_ELEMENT_CORNER, ATTR_STD_NONE);
+      Attribute *const attr = attributes.find(hitUv);
+      if (attr && subdivision && topology.GetOrientation() == HdTokens->leftHanded) {
+        /* The face corners were reversed in PopulateTopology. */
+        ReverseFaceCorners(topology.GetFaceVertexCounts(),
+                           static_cast<char *>(attr->data_for_write<void>()),
+                           attr->data_sizeof(),
+                           corners.size());
+      }
+    }
+  }
+
+  /* Ptex coordinates of polygon meshes; the dicing writes them for subdivision meshes. Per face
+   * corner the quad (u, v) from corner 0 (0, 0) along edge 0-1 to corner 2 (1, 1), per triangle
+   * the Ptex face id, numbered like subd_ptex_offset (an n-gon takes n ids). Triangles are for
+   * triangle mesh type files: corners (0, 0) (1, 0) (0, 1), so (u, v) are the weights of corners 1
+   * and 2, and face id -(face index + 2), which quad files read as the Missing color. Left-handed
+   * meshes need no swap here: the corners keep their authored order. */
+  if (!subdivision) {
+    attributes.remove(ATTR_STD_PTEX_UV);
+    attributes.remove(ATTR_STD_PTEX_FACE_ID);
+  }
+  if (!subdivision && mesh->need_attribute(scene, ATTR_STD_PTEX_UV)) {
+    VtVec2fArray corners;
+    corners.reserve(topology.GetFaceVertexIndices().size());
+    VtFloatArray faceIds;
+    faceIds.reserve(topology.GetNumFaces());
+    int ptexOffset = 0;
+    size_t nonQuads = 0, triangles = 0;
+    for (const int count : topology.GetFaceVertexCounts()) {
+      for (int i = 0; i < count; ++i) {
+        corners.push_back(count == 4 ? GfVec2f(float(i == 1 || i == 2), float(i >= 2)) :
+                          count == 3 ? GfVec2f(float(i == 1), float(i == 2)) :
+                                       GfVec2f(0.0f));
+      }
+      /* shortcut: n-gon sub-faces need the subdivision, without it they read the Missing color
+       * (face id -1); split them here if polygon meshes with Ptex n-gons show up. */
+      faceIds.push_back(count == 4 ? float(ptexOffset) :
+                        count == 3 ? -float(faceIds.size() + 2) :
+                                     -1.0f);
+      nonQuads += count != 4;
+      triangles += count == 3;
+      ptexOffset += (count == 4) ? 1 : count;
+    }
+    /* An all-triangle mesh is for triangle mesh type files: no warning. */
+    if (triangles == faceIds.size()) {
+      nonQuads = 0;
+    }
+    const VtValue uv = ComputeTriangulatedFaceVaryingPrimvar(
+        VtValue(corners), HdTypeFloatVec2, meshUtil);
+    if (uv.IsHolding<VtVec2fArray>() &&
+        uv.UncheckedGet<VtVec2fArray>().size() == primitiveParams.size() * 3)
+    {
+      const VtVec2fArray &uvs = uv.UncheckedGet<VtVec2fArray>();
+      float2 *dataUv = attributes.add(ATTR_STD_PTEX_UV)->data_for_write<float2>();
+      for (size_t i = 0; i < uvs.size(); ++i) {
+        dataUv[i] = make_float2(uvs[i][0], uvs[i][1]);
+      }
+      float *dataFace = attributes.add(ATTR_STD_PTEX_FACE_ID)->data_for_write<float>();
+      for (size_t i = 0; i < primitiveParams.size(); ++i) {
+        dataFace[i] = faceIds[HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(primitiveParams[i])];
+      }
+    }
+    if (nonQuads) {
+      const std::string message = string_printf(
+          "%s: %zu non-quad faces render the Missing color with Ptex textures, they need "
+          "subdivision",
+          mesh->name.c_str(),
+          nonQuads);
+      TF_WARN("%s", message.c_str());
+      /* husk hides TF warnings, the Cycles log reaches its output. */
+      LOG_WARNING << message;
     }
   }
 
@@ -187,15 +291,7 @@ void PopulateIslandAttributes(Mesh *mesh,
   const VtIntArray &counts = topology.GetFaceVertexCounts();
   const VtIntArray &indices = topology.GetFaceVertexIndices();
   const int numVerts = topology.GetNumPoints();
-  /* Topology from the scene: indices past the points would be read out of bounds. */
-  size_t numCorners = 0;
-  for (const int count : counts) {
-    numCorners += size_t(std::max(count, 0));
-  }
-  if (attr_P->size < numVerts || numCorners != indices.size() ||
-      std::ranges::any_of(counts, [](const int count) { return count < 0; }) ||
-      std::ranges::any_of(indices, [numVerts](const int v) { return v < 0 || v >= numVerts; }))
-  {
+  if (attr_P->size < numVerts || !ValidPolygons(counts, indices, numVerts)) {
     return;
   }
 
@@ -338,12 +434,12 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   const VtValue value = ReadPrimvar(primvars, HdTokens->points);
 
-  if (!value.IsHolding<VtVec3fArray>()) {
+  /* Missing points are no points: the topology allocated the positions already. */
+  const bool valid = value.IsHolding<VtVec3fArray>();
+  if (!valid) {
     TF_WARN("Invalid points data for %s", GetId().GetText());
-    return;
   }
-
-  const VtVec3fArray &points = value.UncheckedGet<VtVec3fArray>();
+  const VtVec3fArray points = value.GetWithDefault<VtVec3fArray>();
   const size_t numPoints = _topology.GetNumPoints();
 
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
@@ -355,8 +451,12 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
   AttributeSet &attributes = (subdivision) ? _geom->subd_attributes : _geom->attributes;
   Attribute *attr_P = attributes.add(ATTR_STD_POSITION);
   if (points.size() < numPoints) {
-    TF_WARN("Not enough points for %s", GetId().GetText());
-    /* The positions are already allocated and not initialized: collapse the mesh. */
+    if (valid) {
+      TF_WARN("Not enough points for %s", GetId().GetText());
+    }
+    /* The positions are already allocated and not initialized: collapse the mesh. Motion steps
+     * from an earlier sync would still show it. */
+    attr_P->remove_motion();
     std::fill_n(attr_P->data_for_write<packed_float3>(), numPoints, packed_float3(zero_float3()));
     _geom->tag_position_modified();
   }
@@ -418,6 +518,86 @@ template<typename NormalAt> static void add_normals_towards_winding(Mesh *geom, 
   }
 }
 
+/* Karma's normals for a polygon mesh without normals: smooth, but cusped where the faces turn
+ * more than the cusp angle. Stores corner normals, the angle-weighted normals of the triangles
+ * around each corner's vertex that turn less than the cusp angle from the corner's triangle.
+ * Returns false when nothing is cusped: Cycles' own vertex normals are smooth then.
+ * shortcut: compares the triangles around a vertex, not across edges (Houdini's vertex normals
+ * do the same), and keeps no motion normals; upgrade if deforming cusped meshes need them. */
+static bool add_cusped_normals(Mesh *geom, const float cusp_degrees)
+{
+  const array<int> &tris = geom->get_triangles();
+  const Attribute *attr_P = geom->attributes.find(ATTR_STD_POSITION);
+  if (!attr_P || tris.empty()) {
+    return false;
+  }
+  const packed_float3 *verts = attr_P->data<packed_float3>();
+  const size_t num_tris = tris.size() / 3;
+  const size_t num_verts = geom->num_verts();
+
+  std::vector<float3> tri_N(num_tris);
+  for (size_t t = 0; t < num_tris; ++t) {
+    const float3 P0 = float3(verts[tris[t * 3]]);
+    const float3 n = cross(float3(verts[tris[t * 3 + 1]]) - P0, float3(verts[tris[t * 3 + 2]]) - P0);
+    /* Degenerate triangles neither cusp nor contribute. */
+    tri_N[t] = len_squared(n) > 1e-24f ? normalize(n) : zero_float3();
+  }
+
+  /* The corners of each vertex. */
+  std::vector<int> start(num_verts + 1, 0);
+  for (const int v : tris) {
+    start[v + 1]++;
+  }
+  for (size_t v = 0; v < num_verts; ++v) {
+    start[v + 1] += start[v];
+  }
+  std::vector<int> fill(start.begin(), start.end() - 1);
+  std::vector<int> corners(tris.size());
+  for (size_t c = 0; c < tris.size(); ++c) {
+    corners[fill[tris[c]]++] = int(c);
+  }
+
+  const float cos_cusp = cosf(cusp_degrees * (M_PI_F / 180.0f));
+  const auto inside = [&](const float3 &a, const float3 &b) {
+    return is_zero(a) || is_zero(b) || dot(a, b) >= cos_cusp;
+  };
+  bool cusped = false;
+  for (size_t c = 0; c < tris.size() && !cusped; ++c) {
+    const int v = tris[c];
+    for (int k = start[v]; k < start[v + 1] && !cusped; ++k) {
+      cusped = !inside(tri_N[c / 3], tri_N[corners[k] / 3]);
+    }
+  }
+  if (!cusped) {
+    return false;
+  }
+
+  /* The angle of each corner, the weight of its triangle's normal at the vertex. */
+  const auto corner_angle = [&](const int c) {
+    const size_t t = c / 3 * 3;
+    const float3 P = float3(verts[tris[c]]);
+    const float3 a = float3(verts[tris[t + (c - t + 1) % 3]]) - P;
+    const float3 b = float3(verts[tris[t + (c - t + 2) % 3]]) - P;
+    return precise_angle(safe_normalize(a), safe_normalize(b));
+  };
+  packed_normal *const N =
+      geom->attributes.add(ATTR_STD_CORNER_NORMAL)->data_for_write<packed_normal>();
+  for (size_t c = 0; c < tris.size(); ++c) {
+    const float3 own = tri_N[c / 3];
+    const int v = tris[c];
+    float3 n = zero_float3();
+    for (int k = start[v]; k < start[v + 1]; ++k) {
+      const float3 other = tri_N[corners[k] / 3];
+      if (!is_zero(own) && dot(own, other) >= cos_cusp) {
+        n += corner_angle(corners[k]) * other;
+      }
+    }
+    /* Degenerate triangles (never hit) still need a unit normal. */
+    N[c] = packed_normal(!is_zero(n) ? normalize(n) : !is_zero(own) ? own : make_float3(0, 0, 1));
+  }
+  return true;
+}
+
 void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
 {
   _geom->attributes.remove(ATTR_STD_VERTEX_NORMAL);
@@ -433,14 +613,28 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   /* Also for subdivision schemes: Karma uses the authored normals at refine level 0. */
   const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->normals);
+  /* A polygon mesh (scheme "none") without normals is cusped like Karma: faceted where the faces
+   * turn more than Karma's Cusp Angle (60 degrees by default; Karma in husk ignores a
+   * primvars:vm_cuspangle, so does this). Cusp angle 0 is faceted, as USD specifies. */
+  const bool cusp = interpolation == HdInterpolationCount &&
+                    _topology.GetScheme() == PxOsdOpenSubdivTokens->none;
+  float cuspAngle = 180.0f;
+  if (cusp) {
+    const VtValue angle = ReadPrimvar(primvars, TfToken("karma:object:cuspangle"));
+    cuspAngle = VtValue::Cast<float>(angle).GetWithDefault(60.0f);
+  }
   /* Uniform normals are the faces' own (Cycles computes them in the kernel): flat faces. */
-  const bool smooth = !_flatShading && interpolation != HdInterpolationUniform;
+  const bool faceted = interpolation == HdInterpolationUniform || cuspAngle <= 0.0f;
+  const bool smooth = !_flatShading && !faceted;
   if (std::ranges::any_of(_geom->get_smooth(), [&](const bool s) { return s != smooth; })) {
     std::ranges::fill(_geom->get_smooth(), smooth);
     _geom->tag_smooth_modified();
   }
   if (interpolation == HdInterpolationCount) {
-    return;  // Ignore missing normals
+    if (smooth && cuspAngle < 180.0f) {
+      add_cusped_normals(_geom, cuspAngle);
+    }
+    return;  // Without cusps Cycles computes smooth vertex normals
   }
   const VtValue value = ReadPrimvar(primvars, HdTokens->normals);
 
@@ -488,12 +682,23 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
       return;
     }
     const auto &cornerNormals = triangulated.UncheckedGet<VtVec3fArray>();
+    const array<int> &tris = _geom->get_triangles();
+    const Attribute *attr_P = _geom->attributes.find(ATTR_STD_POSITION);
+    const packed_float3 *verts = attr_P ? attr_P->data<packed_float3>() : nullptr;
 
+    /* Turned towards the winding per corner, like add_normals_towards_winding. The triangulation
+     * keeps the corners in the order of the triangles. */
     packed_normal *const N =
         _geom->attributes.add(ATTR_STD_CORNER_NORMAL)->data_for_write<packed_normal>();
-    for (size_t i = 0; i < cornerNormals.size(); ++i) {
-      N[i] = packed_normal(
-          make_float3(cornerNormals[i][0], cornerNormals[i][1], cornerNormals[i][2]));
+    for (size_t t = 0; t + 2 < cornerNormals.size(); t += 3) {
+      const float3 P0 = verts ? float3(verts[tris[t]]) : zero_float3();
+      const float3 ng = verts ? cross(float3(verts[tris[t + 1]]) - P0,
+                                      float3(verts[tris[t + 2]]) - P0) :
+                                zero_float3();
+      for (size_t i = t; i < t + 3; ++i) {
+        const float3 n = make_float3(cornerNormals[i][0], cornerNormals[i][1], cornerNormals[i][2]);
+        N[i] = packed_normal(dot(n, ng) < 0.0f ? -n : n);
+      }
     }
   }
 }
@@ -623,6 +828,17 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
         }
         ApplyPrimvars(
             attributes, name, value, elem, name == ownName ? std : ATTR_STD_NONE, unusedPoints);
+        if (subdivision && elem == ATTR_ELEMENT_CORNER &&
+            _topology.GetOrientation() == HdTokens->leftHanded)
+        {
+          /* The face corners were reversed in PopulateTopology. */
+          if (Attribute *const attr = attributes.find(name)) {
+            ReverseFaceCorners(_topology.GetFaceVertexCounts(),
+                               static_cast<char *>(attr->data_for_write<void>()),
+                               attr->data_sizeof(),
+                               _geom->get_subd_face_corners().size());
+          }
+        }
         /* Copies of the UV map under other names subdivide smoothly like the UV map. */
         Attribute *attr = (std == ATTR_STD_UV) ? attributes.find(name) : nullptr;
         if (attr) {
@@ -711,11 +927,21 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
   if (auto ds = topoSchema.GetHoleIndices()) {
     holeIndices = ds->GetTypedValue(0.0f);
   }
+  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+  /* Hydra's triangulation checks the indices against their count only, and the mesh allocates
+   * as many vertices as the largest index asks for. An empty mesh instead. */
+  if (!ValidPolygons(faceVertexCounts,
+                     faceVertexIndices,
+                     int(ReadPrimvar(primvars, HdTokens->points).GetArraySize())))
+  {
+    TF_WARN("Invalid topology for %s", GetId().GetText());
+    faceVertexCounts = VtIntArray();
+    faceVertexIndices = VtIntArray();
+  }
 
   /* Blender's Adaptive Subdivision: Cycles dices the mesh to the dicing rate in pixels, up to
    * the Max Subdivisions render setting, also without a refine level. Without it, the mesh is
    * subdivided up to its refine level. */
-  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   const bool adaptive = IsAdaptiveSubdivision(sceneDelegate);
   _adaptiveSubdivision = adaptive;
   /* Without the Cycles setting, Karma's Dicing Quality: quality 2 dices twice as finely, so half
@@ -769,15 +995,11 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
       }
       HdGeomSubset subset;
       subset.type = HdGeomSubset::TypeFaceSet;
+      subset.id = childPath;
       if (auto ds = subsetSchema.GetIndices()) {
         subset.indices = ds->GetTypedValue(0.0f);
       }
-      if (auto pathDs = HdMaterialBindingsSchema::GetFromParent(childPrim.dataSource)
-                            .GetMaterialBinding()
-                            .GetPath())
-      {
-        subset.materialId = pathDs->GetTypedValue(0.0f);
-      }
+      subset.materialId = GetMaterialBindingPath(childPrim.dataSource);
       geomSubsetsList.push_back(subset);
     }
   }
@@ -817,9 +1039,8 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
         shader = it->second;
       }
       else {
-        const auto *const material = static_cast<const HdCyclesMaterial *>(
-            sceneDelegate->GetRenderIndex().GetSprim(HdPrimTypeTokens->material,
-                                                     geomSubset.materialId));
+        const HdCyclesMaterial *const material = FindMaterial(sceneDelegate->GetRenderIndex(),
+                                                              geomSubset.materialId);
 
         if (material && material->GetCyclesShader()) {
           shader = static_cast<int>(usedShaders.size());
@@ -829,8 +1050,16 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
         }
       }
 
+      size_t outOfRange = 0;
       for (const int face : geomSubset.indices) {
+        if (face < 0 || face >= int(faceShaders.size())) {
+          outOfRange++;
+          continue;
+        }
         faceShaders[face] = shader;
+      }
+      if (outOfRange) {
+        TF_WARN("%zu faces of %s out of range", outOfRange, geomSubset.id.GetText());
       }
     }
 
@@ -906,13 +1135,33 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
     Attribute *subd_attr_P = _geom->subd_attributes.add(ATTR_STD_POSITION);
     subd_attr_P->resize(_topology.GetNumPoints());
 
-    std::copy_n(vertIndx.data(), vertIndx.size(), _geom->get_subd_face_corners().data());
+    int *subd_face_corners = _geom->get_subd_face_corners().data();
+    std::copy_n(vertIndx.data(), vertIndx.size(), subd_face_corners);
+    _geom->subd_corners_reversed = orientation == HdTokens->leftHanded;
+    if (orientation == HdTokens->leftHanded) {
+      /* Triangulation takes the orientation into account, subdivision faces are passed as
+       * authored: without this every face of a left-handed mesh is inside out. */
+      ReverseFaceCorners(vertCounts,
+                         reinterpret_cast<char *>(subd_face_corners),
+                         sizeof(int),
+                         vertIndx.size());
+    }
 
     int *subd_start_corner = _geom->get_subd_start_corner().data();
     int *subd_num_corners = _geom->get_subd_num_corners().data();
     int *subd_ptex_offset = _geom->get_subd_ptex_offset().data();
 
-    // TODO: Handle hole indices
+    /* Holes stay in the face list (indices of face-varying and per-face data unchanged) and are
+     * left out of the dicing, the limit surface around them stays that of the full cage like
+     * Karma and Storm (OpenSubdiv hole tags). */
+    _geom->subd_face_holes.clear();
+    for (const int hole : _topology.GetHoleIndices()) {
+      if (hole >= 0 && hole < _topology.GetNumFaces()) {
+        _geom->subd_face_holes.resize(_topology.GetNumFaces(), false);
+        _geom->subd_face_holes[hole] = true;
+      }
+    }
+
     int ptex_offset = 0;
     size_t faceIndex = 0;
     size_t indexOffset = 0;

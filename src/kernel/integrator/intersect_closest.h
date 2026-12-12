@@ -4,9 +4,11 @@
 
 #pragma once
 
+#include "kernel/camera/camera.h"
 #include "kernel/film/light_passes.h"
 
 #include "kernel/integrator/guiding.h"
+#include "kernel/integrator/intersect_gsplat_peel.h"
 #include "kernel/integrator/path_state.h"
 #include "kernel/integrator/shadow_catcher.h"
 
@@ -86,6 +88,37 @@ ccl_device_forceinline bool integrator_intersect_terminate(KernelGlobals kg,
   return false;
 }
 
+/* Deep output: a camera chain path ending at a surface without shading it (Russian roulette, the
+ * transparent bounce limit) leaves its throughput in the beauty's alpha: the surface takes it as
+ * coverage, without light (film/deep_passes.h). Not inlined: rare, and kept out of the registers
+ * of the intersect kernel. */
+ccl_device_noinline void integrator_intersect_deep_terminate(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    const ccl_private Intersection *ccl_restrict isect,
+    ccl_global float *ccl_restrict render_buffer)
+{
+  if (INTEGRATOR_STATE(state, path, bounce) != 0) {
+    return;
+  }
+  /* Also an excluded holdout: unshaded, it writes no transparency, so the beauty counts it. */
+  if (intersection_get_object_flags(kg, isect) & SD_OBJECT_SHADOW_CATCHER) {
+    return;
+  }
+  const float3 P = INTEGRATOR_STATE(state, ray, P) + INTEGRATOR_STATE(state, ray, D) * isect->t;
+  const float z = camera_z_depth(kg, P);
+  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const float throughput = average(INTEGRATOR_STATE(state, path, throughput));
+  /* A volume boundary: coverage of the volume segment starting there, which the survivors give
+   * their share to (integrate_surface_deep_volume_boundary). */
+  if (kernel_data_fetch(shaders, intersection_get_shader(kg, isect)).flags & SD_HAS_ONLY_VOLUME) {
+    film_write_deep_hit(kg, buffer, OBJECT_NONE, 0.0f, z, throughput, z, true);
+    return;
+  }
+  film_write_deep_hit(
+      kg, buffer, isect->object, object_cryptomatte_id(kg, isect->object), z, throughput);
+}
+
 #ifdef __SHADOW_CATCHER__
 /* Split path if a shadow catcher was hit. */
 ccl_device_forceinline void integrator_split_shadow_catcher(
@@ -109,6 +142,11 @@ ccl_device_forceinline void integrator_split_shadow_catcher(
 
   /* Copy current state to new state. */
   state = integrator_state_shadow_catcher_split(kg, state);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_RAY_COUNT) {
+    /* The main path writes the rays traced so far. */
+    INTEGRATOR_STATE_WRITE(state, path, num_rays) = 0;
+    INTEGRATOR_STATE_WRITE(state, path, num_indirect_rays) = 0;
+  }
 
   /* Initialize new state.
    *
@@ -241,6 +279,9 @@ ccl_device_forceinline void integrator_intersect_next_kernel(
       }
     }
     else {
+      if ((kernel_data.kernel_features & KERNEL_FEATURE_DEEP) && hit_surface) {
+        integrator_intersect_deep_terminate(kg, state, isect, render_buffer);
+      }
       integrator_path_terminate(kg, state, render_buffer, current_kernel);
     }
     return;
@@ -280,6 +321,9 @@ ccl_device_forceinline void integrator_intersect_next_kernel(
 #endif
       }
       else {
+        if (kernel_data.kernel_features & KERNEL_FEATURE_DEEP) {
+          integrator_intersect_deep_terminate(kg, state, isect, render_buffer);
+        }
         integrator_path_terminate(kg, state, render_buffer, current_kernel);
       }
     }
@@ -359,6 +403,9 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
   integrator_state_read_ray(state, &ray);
   kernel_assert(ray.tmax != 0.0f);
 
+  /* The ray count passes count the ray traced below. */
+  count_ray(kg, state, !(INTEGRATOR_STATE(state, path, visibility) & PATH_RAY_VISIBILITY_CAMERA));
+
   const uint visibility = path_state_ray_visibility(state);
   const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
   const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
@@ -368,7 +415,7 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
     ray.tmax = kernel_data.integrator.ao_bounces_distance;
 
     if (last_isect_object != OBJECT_NONE) {
-      const float object_ao_distance = kernel_data_fetch(objects, last_isect_object).ao_distance;
+      const float object_ao_distance = kernel_object(last_isect_object).ao_distance;
       if (object_ao_distance != 0.0f) {
         ray.tmax = object_ao_distance;
       }
@@ -377,18 +424,45 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
 
   /* Scene Intersection. */
   Intersection isect ccl_optional_struct_init;
+  isect.t = ray.tmax;
+  isect.u = 0.0f;
+  isect.v = 0.0f;
   isect.object = OBJECT_NONE;
   isect.prim = PRIM_NONE;
+  isect.type = PRIMITIVE_NONE;
   ray.self.object = last_isect_object;
   ray.self.prim = last_isect_prim;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
-  bool hit = scene_intersect(kg, &ray, visibility, &isect);
+  uint isect_visibility = visibility;
+#if defined(__POINTCLOUD__) && defined(__GSPLATS__)
+  bool gsplat_peel = (visibility & kernel_data.bvh.gsplat_peel_visibility) != 0;
+#  ifdef __VOLUME__
+  /* The volume of this segment is shaded after it: peeled emission would not be attenuated. */
+  if (gsplat_peel && !integrator_state_volume_stack_is_empty(kg, state)) {
+    gsplat_peel = false;
+    isect_visibility |= PATH_RAY_VISIBILITY_GSPLAT_NO_PEEL;
+  }
+#  endif
+#endif
+  bool hit = scene_intersect(kg, &ray, isect_visibility, &isect);
 
   /* TODO: remove this and do it in the various intersection functions instead. */
   if (!hit) {
     isect.prim = PRIM_NONE;
   }
+
+#if defined(__POINTCLOUD__) && defined(__GSPLATS__)
+  if (gsplat_peel) {
+    if (integrator_intersect_gsplat_peel(
+            kg, state, &ray, visibility, hit ? isect.t : ray.tmax, render_buffer))
+    {
+      integrator_path_terminate(
+          kg, state, render_buffer, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+      return;
+    }
+  }
+#endif
 
   /* Setup mnee flag to signal last intersection with a caster */
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);

@@ -238,9 +238,11 @@ void Scene::device_update(Device *device_, Progress &progress)
     const uint64_t kernel_features = dscene.data.kernel_features;
     scene_updated_while_loading_kernels = false;
     if (!kernels_loaded || loaded_kernel_features != kernel_features) {
+      loading_kernels = true;
       mutex.unlock();
       kernels_reloaded |= load_kernels(progress);
       mutex.lock();
+      loading_kernels = false;
     }
 
     if (progress.get_cancel() || device->have_error()) {
@@ -319,6 +321,10 @@ void Scene::device_update(Device *device_, Progress &progress)
   /* Update object flags with final geometry. */
   progress.set_status("Updating Objects Flags");
   object_manager->device_update_flags(device, &dscene, this, progress);
+  object_manager->verify_object_table(device, &dscene, this, progress);
+  /* After the scene BVH build, so the device never holds the large per row object tables
+   * together with the temporary build memory and the top level instances. */
+  object_manager->device_upload_row_tables(&dscene);
 
   if (progress.get_cancel() || device->have_error()) {
     return;
@@ -425,6 +431,17 @@ void Scene::device_update(Device *device_, Progress &progress)
              << string_human_readable_size(mem_used) << ")\n"
              << "  Peak: " << string_human_readable_number(mem_peak) << " ("
              << string_human_readable_size(mem_peak) << ")";
+    /* Device memory allocated by Cycles, peak over the device lifetime. On a single device it
+     * includes the temporary BVH build memory; a multi device does not count what its
+     * sub-devices allocate themselves (BVH buffers). */
+    LOG_INFO << "Device memory statistics after full device sync:\n"
+             << "  Usage: " << device->stats.mem_used << " ("
+             << string_human_readable_size(device->stats.mem_used) << ")\n"
+             << "  Peak: " << device->stats.mem_peak << " ("
+             << string_human_readable_size(device->stats.mem_peak) << ")"
+             << (device->info.type == DEVICE_MULTI ?
+                     "\n  (multi device: BVH memory of the sub-devices not included)" :
+                     "");
   }
 }
 
@@ -568,7 +585,11 @@ void Scene::update_kernel_features()
   bool has_caustics_caster = false;
   bool has_caustics_light = false;
 
+  /* Kernel object rows (instance array rows count one each), for the OptiX top level split. */
+  size_t num_rows = 0;
+
   for (Object *object : objects) {
+    num_rows += object->num_rows();
     if (object->get_is_caustics_caster()) {
       has_caustics_caster = true;
     }
@@ -630,6 +651,16 @@ void Scene::update_kernel_features()
     }
   }
 
+  /* Above this many rows one OptiX top level build needs too much device memory (~336 bytes per
+   * instance on 24 GB cards), so the top level is split. CYCLES_TOP_LEVEL_SPLIT_ROWS overrides. */
+  static const size_t split_rows = [] {
+    const char *str = getenv("CYCLES_TOP_LEVEL_SPLIT_ROWS");
+    return str ? size_t(atoll(str)) : size_t(64000000);
+  }();
+  if (num_rows > split_rows) {
+    kernel_features |= KERNEL_FEATURE_TOP_LEVEL_SPLIT;
+  }
+
   dscene.data.integrator.use_caustics = false;
   if (device->info.has_mnee() && has_caustics_caster && has_caustics_receiver &&
       has_caustics_light)
@@ -649,6 +680,12 @@ void Scene::update_kernel_features()
   kernel_features |= film->get_kernel_features(this);
   kernel_features |= integrator->get_kernel_features();
   kernel_features |= camera->get_kernel_features();
+
+  /* hdCycles: `unoccluded;` light path expressions need light sampling of a uniform world
+   * (LightManager::test_enabled_lights). */
+  if ((kernel_features ^ dscene.data.kernel_features) & KERNEL_FEATURE_LPE_UNOCCLUDED) {
+    light_manager->tag_update(this, LightManager::LIGHT_MODIFIED);
+  }
 
   dscene.data.kernel_features = kernel_features;
 
@@ -724,6 +761,8 @@ static void log_kernel_features(const uint64_t features)
   LOG_INFO << "Use Hair " << string_from_bool(features & KERNEL_FEATURE_HAIR);
   LOG_INFO << "Use Pointclouds " << string_from_bool(features & KERNEL_FEATURE_POINTCLOUD);
   LOG_INFO << "Use Object Motion " << string_from_bool(features & KERNEL_FEATURE_OBJECT_MOTION);
+  LOG_INFO << "Use Top Level Split "
+           << string_from_bool(features & KERNEL_FEATURE_TOP_LEVEL_SPLIT);
   LOG_INFO << "Use Baking " << string_from_bool(features & KERNEL_FEATURE_BAKING);
   LOG_INFO << "Use Subsurface " << string_from_bool(features & KERNEL_FEATURE_SUBSURFACE);
   LOG_INFO << "Use Volume " << string_from_bool(features & KERNEL_FEATURE_VOLUME);
@@ -737,6 +776,7 @@ static void log_kernel_features(const uint64_t features)
   LOG_INFO << "Use Shadow Color " << string_from_bool(features & KERNEL_FEATURE_SHADOW_COLOR);
   LOG_INFO << "Use Shadow Distance "
            << string_from_bool(features & KERNEL_FEATURE_SHADOW_DISTANCE);
+  LOG_INFO << "Use Light Path Expressions " << string_from_bool(features & KERNEL_FEATURE_LPE);
 }
 
 bool Scene::load_kernels(Progress &progress)

@@ -164,6 +164,7 @@ bool DenoiserGPU::denoise_filter_guiding_preprocess(DenoiseContext &context)
                                    &context.pass_denoising_albedo,
                                    &context.pass_denoising_normal,
                                    &context.pass_motion,
+                                   &context.pass_motion_weight,
                                    &buffer_params.full_x,
                                    &buffer_params.full_y,
                                    &buffer_params.width,
@@ -192,6 +193,7 @@ DenoiserGPU::DenoiseContext::DenoiseContext(Device *device,
       pixel_jitter(pixel_jitter)
 {
   pass_motion = buffer_params.get_pass_offset(PASS_MOTION);
+  pass_motion_weight = buffer_params.get_pass_offset(PASS_MOTION_WEIGHT);
   pass_sample_count = buffer_params.get_pass_offset(PASS_SAMPLE_COUNT);
 
   if (params.passes & DENOISER_PASS_ALBEDO) {
@@ -453,12 +455,12 @@ bool DenoiserGPU::denoise_on_request_passes(DenoiseContext &context)
     }
     /* A direct + indirect pass is read from its direct and indirect passes: no noisy storage. */
     const BufferPass *noisy_pass = buffer_params.find_pass(
-        denoised_pass.type, PassMode::NOISY, denoised_pass.lightgroup);
+        denoised_pass.type, PassMode::NOISY, denoised_pass.lightgroup, denoised_pass.lpe);
     if (noisy_pass == nullptr ||
         (noisy_pass->offset == PASS_UNUSED && noisy_pass->get_info().is_written))
     {
       LOG_DFATAL << "Missing noisy pass " << pass_type_as_string(denoised_pass.type)
-                 << " of light group " << denoised_pass.lightgroup;
+                 << " of light group " << denoised_pass.lightgroup << " " << denoised_pass.lpe;
       return false;
     }
     if (!denoise_pass(context, DenoisePass(*noisy_pass, denoised_pass))) {

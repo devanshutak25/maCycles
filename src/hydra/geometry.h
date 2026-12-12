@@ -83,6 +83,9 @@ class HdCyclesGeometry : public Base, public HdCyclesRenderTagVisibility {
 
   CyclesBase *_geom = nullptr;
   std::vector<CCL_NS::Object *> _instances;
+  /* _instances is one instance array object of all instances of the point instancer (rm64 M2d,
+   * HdCyclesSession::UseInstanceArray), not one object per instance. */
+  bool _instanceArray = false;
   // Ray visibility of the instances from the prim, and whether its render tag is drawn
   unsigned int _visibility = ~0u;
   // Per instance when the instancer has per-instance ray visibility settings, else empty
@@ -112,6 +115,15 @@ class HdCyclesGeometry : public Base, public HdCyclesRenderTagVisibility {
 
   // Per-instance "cycles:object:<setting>" primvars of the instancer (Primvar::elements)
   std::vector<HdCyclesInstancer::Primvar> _instanceSettings;
+  // The instance primvars allow an instance array: no per-instance settings, the same light
+  // link categories for all instances
+  bool _instancePrimvarsAllowArray = false;
+  // Karma's fake caustics of the instances: whether the instancers author any of the
+  // "karma:object:causticsenable" / "fakecaustics*" primvars, and causticsenable per instance
+  bool _instanceFakeCaustics = false;
+  std::vector<float> _instanceCausticsEnable;
+  // hash_string() of the prim path, the random number of its instances (InitializeInstance)
+  unsigned int _nameHash = 0;
 
   // UsdLux LightAPI / MeshLightAPI on the prim (Houdini's Geometry Light LOP)
   HdCyclesGeometryLight _light;
@@ -135,6 +147,9 @@ class HdCyclesGeometry : public Base, public HdCyclesRenderTagVisibility {
   };
   bool _useMotionBlur = true;
   MotionSettings _motion;
+  /* The last transform sync of the objects had no motion steps (none of their motion is a
+   * shutter sample). */
+  bool _noMotionSteps = true;
 
   PXR_NS::GfMatrix4d _geomTransform;
   // Transforms at the motion steps when moving over the shutter, else empty

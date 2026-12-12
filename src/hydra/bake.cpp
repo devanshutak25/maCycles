@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2026 Blender Foundation
+/* SPDX-FileCopyrightText: 2026 Devanshu Tak
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -65,8 +65,9 @@ Object *FindBakeObject(Scene *scene, const std::string &name, const int instance
   Object *found = nullptr;
   int matches = 0;
   for (Object *object : scene->objects) {
+    /* Instance arrays are never baked (HdCyclesGeometry makes none while baking). */
     if (!object->get_geometry() || !object->get_geometry()->is_mesh() ||
-        InstanceIndex(object) != instance)
+        object->is_instance_array() || InstanceIndex(object) != instance)
     {
       continue;
     }
@@ -220,7 +221,8 @@ std::shared_ptr<const BakeSources> SnapshotBakeSources(
   for (const Object *object : scene->objects) {
     /* Not the cage. */
     if (object == target || object == cage || (allMeshes && object->get_visibility() == 0) ||
-        !object->get_geometry() || !object->get_geometry()->is_mesh() ||
+        object->is_instance_array() || !object->get_geometry() ||
+        !object->get_geometry()->is_mesh() ||
         !names.count(object->name.string()))
     {
       continue;
@@ -375,7 +377,7 @@ BakeMesh SnapshotBakeMesh(Scene *scene,
 
   bake.object = object;
   bake.objectIndex = object->get_device_index();
-  bake.deviceObjects = scene->dscene.objects.size();
+  bake.deviceObjects = scene->dscene.object_rows.size();
   bake.deviceTriangles = scene->dscene.tri_vindex.size();
   bake.numTriangles = num;
   bake.tfm = object->get_tfm();
@@ -413,7 +415,7 @@ BakeMesh SnapshotBakeMesh(Scene *scene,
 
 bool BakeMeshCurrent(const BakeMesh &mesh, const Scene *scene)
 {
-  return mesh.deviceObjects == scene->dscene.objects.size() &&
+  return mesh.deviceObjects == scene->dscene.object_rows.size() &&
          mesh.deviceTriangles == scene->dscene.tri_vindex.size();
 }
 

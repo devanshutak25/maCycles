@@ -37,6 +37,7 @@ set(SRC_KERNEL_CLOSURE_HEADERS
   closure/bsdf_util.h
   closure/bsdf_ashikhmin_shirley.h
   closure/bsdf_hair.h
+  closure/bsdf_layered.h
   closure/bssrdf.h
   closure/emissive.h
   closure/openpbr_util.h
@@ -95,6 +96,7 @@ set(SRC_KERNEL_SVM_HEADERS
   svm/noise.h
   svm/noisetex.h
   svm/normal.h
+  svm/ptex.h
   svm/ramp.h
   svm/ramp_util.h
   svm/radial_tiling.h
@@ -135,6 +137,7 @@ set(SRC_KERNEL_GEOM_HEADERS
   geom/geom_intersect.h
   geom/gsplat.h
   geom/gsplat_intersect.h
+  geom/gsplat_peel.h
   geom/motion_curve.h
   geom/motion_gsplat.h
   geom/motion_point.h
@@ -178,10 +181,12 @@ set(SRC_KERNEL_FILM_HEADERS
   film/adaptive_sampling.h
   film/aov_passes.h
   film/data_passes.h
+  film/deep_passes.h
   film/denoising_passes.h
   film/volume_guiding_denoise.h
   film/cryptomatte_passes.h
   film/light_passes.h
+  film/lpe.h
   film/read.h
   film/write.h
 )
@@ -192,6 +197,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
   integrator/init_from_camera.h
   integrator/intersect_dedicated_light.h
   integrator/intersect_closest.h
+  integrator/intersect_gsplat_peel.h
   integrator/intersect_mnee.h
   integrator/intersect_shadow.h
   integrator/intersect_subsurface.h
@@ -363,6 +369,11 @@ endif()
 
 if(UNIX AND NOT APPLE)
   set(cycles_kernel_runtime_lib_target_path ${cycles_kernel_runtime_lib_target_path}/lib)
+endif()
+
+if(HOUDINI_FOUND AND NOT WITH_BLENDER)
+  # Next to the bundled libraries, which the Houdini package puts on the library path.
+  set(cycles_kernel_runtime_lib_target_path ${CYCLES_INSTALL_PATH}/${PLATFORM_LIB_INSTALL_DIR})
 endif()
 
 if(WITH_COMPILER_ASAN)

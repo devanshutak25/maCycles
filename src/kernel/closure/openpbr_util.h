@@ -154,6 +154,8 @@ struct Specular {
   float weight;
   float ior;
   float roughness;
+  /* OpenPBR 1.2 specular_retroreflectivity, base lobes only. */
+  float retroreflectivity;
 };
 
 /* Modulate the IOR so that the reflectivity at normal incidence is scaled by `weight`.
@@ -171,7 +173,6 @@ ccl_device_forceinline float openpbr_modulate_ior(const float ior, const float w
 ccl_device_inline Specular openpbr_specular(const ccl_global SVMNodeOpenPBRBsdfData &data,
                                             ccl_private float *ccl_restrict stack,
                                             const ccl_private Coat &coat,
-                                            const bool backfacing,
                                             const float outside_ior = 1.0f)
 {
   Specular specular;
@@ -180,6 +181,7 @@ ccl_device_inline Specular openpbr_specular(const ccl_global SVMNodeOpenPBRBsdfD
   /* Relative to the medium outside, for nested dielectrics. */
   specular.ior = max(stack_load(stack, data.specular_ior), CLOSURE_EPS) / outside_ior;
   specular.roughness = saturatef(stack_load(stack, data.specular_roughness));
+  specular.retroreflectivity = saturatef(stack_load(stack, data.specular_retroreflectivity));
 
   /* We need to figure out what we should do with the coat_ior and specular_ior when coming from
    * the inside of the object. */
@@ -195,7 +197,6 @@ ccl_device_inline Specular openpbr_specular(const ccl_global SVMNodeOpenPBRBsdfD
   }
 
   specular.ior = openpbr_modulate_ior(specular.ior, specular.weight);
-  specular.ior = backfacing ? 1.0f / specular.ior : specular.ior;
 
   return specular;
 }
@@ -283,8 +284,12 @@ ccl_device_inline float3 openpbr_coat_darkening(const ccl_global SVMNodeOpenPBRB
     const float cos_i = dot(coat_normal, wi);
     const float K_s = fresnel_dielectric(cos_i, eta_c, nullptr);
 
-    /* Specular roughness. */
-    const float r = specular.roughness;
+    /* Specular roughness, OpenPBR 1.2 haze included: the base reflects (1 - haze) times the
+     * core lobe and haze times the haze lobe. */
+    const float haze = closure_weight_cutoff(saturatef(stack_load(stack, data.specular_haze)));
+    const float haze_roughness = mix(
+        specular.roughness, 1.0f, saturatef(stack_load(stack, data.specular_haze_spread)));
+    const float r = mix(specular.roughness, haze_roughness, haze);
     /* Metal roughness. */
     const float r_m = r;
     /* Base dielectric roughness. */

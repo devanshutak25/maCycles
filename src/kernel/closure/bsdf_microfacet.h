@@ -655,7 +655,11 @@ ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
         kg, rough, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
     E_avg = lookup_table_read(kg, rough, kernel_data.tables.ggx_Eavg, GGX_E_RES_ROUGH);
   }
-  else if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) {
+  else if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+           bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID)
+  {
+    /* A refraction-only closure is the refraction lobe of a glass (the Principled glass split by
+     * its transmission roughness): compensate it as the whole glass. */
     int ofs = kernel_data.tables.ggx_glass_E;
     int avg_ofs = kernel_data.tables.ggx_glass_Eavg;
     float ior = bsdf->ior;
@@ -671,7 +675,6 @@ ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
         kg, rough, z, avg_ofs, GGX_GLASS_E_RES_ROUGH, GGX_GLASS_E_RES_IOR);
   }
   else {
-    /* TODO(OpenPBR): use add LUT for CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID`. */
     kernel_assert(false);
     E = 1.0f;
     E_avg = 1.0f;
@@ -954,14 +957,19 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
 
   /* Compute half vector. */
   /* TODO: deal with the case when `bsdf->ior` is close to one. */
-  /* TODO: check if the refraction configuration is valid. See `btdf_ggx()` in
-   * `eevee_bxdf_lib.glsl`. */
   float3 H = is_transmission ? -(bsdf->ior * wo + wi) : (wi + wo);
   const float inv_len_H = safe_divide(1.0f, len(H));
   H *= inv_len_H;
 
-  /* Compute Fresnel coefficients. */
   const float cos_HI = dot(H, wi);
+  /* A refraction joins directions on opposite sides of a microfacet that faces the normal, as
+   * sampling produces them. Any other pair (deviating more than refraction can) is invalid: its
+   * evaluation added light that sampling never returns, e.g. light sampled behind rough glass. */
+  if (is_transmission && (cos_HI * dot(H, wo) >= 0.0f || cos_HI * dot(N, H) <= 0.0f)) {
+    return zero_spectrum();
+  }
+
+  /* Compute Fresnel coefficients. */
   const FresnelCoeff coeff = microfacet_fresnel(kg, bsdf, cos_HI, nullptr);
 
   if (iszero(coeff)) {
@@ -1210,6 +1218,64 @@ ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
 
     microfacet_ggx_preserve_energy(kg, bsdf, wi, Fss);
   }
+}
+
+/* Reflection share of the albedo of a whole GGX glass (IOR > 1, generalized Schlick with the real
+ * Fresnel): the Fresnel averaged over the microfacets, times the reflection's albedo, over the
+ * glass albedo. */
+ccl_device_inline float microfacet_glass_reflection_share(
+    KernelGlobals kg,
+    const float rough,
+    const float mu,
+    const float ior,
+    const ccl_private FresnelGeneralizedSchlick *fresnel)
+{
+  const float y = mu_to_y_index(mu);
+  const float z = ior_to_z_index(ior);
+  const float s = lookup_table_read_3D(kg,
+                                       rough,
+                                       y,
+                                       z,
+                                       kernel_data.tables.ggx_gen_schlick_ior_s,
+                                       GGX_GEN_SCHLICK_IOR_S_RES_ROUGH,
+                                       GGX_GEN_SCHLICK_IOR_S_RES_MU,
+                                       GGX_GEN_SCHLICK_IOR_S_RES_IOR);
+  const float E_reflection = lookup_table_read_2D(
+      kg, rough, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
+  const float E_glass = lookup_table_read_3D(kg,
+                                             rough,
+                                             y,
+                                             z,
+                                             kernel_data.tables.ggx_glass_E,
+                                             GGX_GLASS_E_RES_ROUGH,
+                                             GGX_GLASS_E_RES_MU,
+                                             GGX_GLASS_E_RES_IOR);
+  return saturatef(
+      safe_divide(average(mix(fresnel->f0, fresnel->f90, s)) * E_reflection, E_glass));
+}
+
+/* Refraction closure of a glass split into a reflection and a refraction closure with their own
+ * roughness (Principled BSDF Transmission Roughness). Each lobe is compensated as a whole glass at
+ * its own roughness, but the Fresnel shares the energy differently at each roughness: the
+ * refraction takes what the reflection leaves. Outside only, there is no Fresnel LUT for IOR < 1:
+ * the split glass is one closure at a backface. */
+ccl_device_inline void microfacet_split_glass_refraction_scale(
+    KernelGlobals kg,
+    ccl_private MicrofacetBsdf *bsdf,
+    const float3 wi,
+    const ccl_private FresnelGeneralizedSchlick *fresnel,
+    const float reflection_rough)
+{
+  if (bsdf->ior <= 1.0f) {
+    return;
+  }
+  const float mu = dot(bsdf->N, wi);
+  const float scale = safe_divide(
+      1.0f - microfacet_glass_reflection_share(kg, reflection_rough, mu, bsdf->ior, fresnel),
+      1.0f - microfacet_glass_reflection_share(
+                 kg, alpha_to_roughness_index(bsdf->alpha_x, bsdf->alpha_y), mu, bsdf->ior, fresnel));
+  bsdf->weight *= scale;
+  bsdf->sample_weight *= scale;
 }
 
 ccl_device void bsdf_microfacet_setup_fresnel_f82_tint(KernelGlobals kg,
@@ -1685,6 +1751,7 @@ ccl_device FresnelCoeff bsdf_thin_glass_setup(KernelGlobals kg,
                                               const Spectrum weight,
                                               const float3 N,
                                               const float alpha,
+                                              const float transmission_alpha,
                                               const float ior,
                                               const float retroreflectivity,
                                               const FresnelThinFilm thinfilm,
@@ -1702,7 +1769,7 @@ ccl_device FresnelCoeff bsdf_thin_glass_setup(KernelGlobals kg,
       sd,
       fresnel.transmittance * weight,
       N,
-      alpha,
+      transmission_alpha,
       ior,
       ray_visibility,
       path_flag);
@@ -1784,6 +1851,10 @@ ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
       bsdf->retroreflectivity = 0.0f;
 
       const int runtime_flag = bsdf_microfacet_ggx_setup(bsdf, sd);
+      if ((kernel_data.kernel_features & KERNEL_FEATURE_LPE) && bsdf != &coat_bsdf) {
+        sd->lpe_coat_closures |= uint64_t(1)
+                                 << ((ccl_private ShaderClosure *)bsdf - sd->closure);
+      }
       if (bsdf != &coat_bsdf) {
         /* Add flag only if the closure is actually allocated in `sd->closure`. */
         sd->runtime_flag |= runtime_flag;

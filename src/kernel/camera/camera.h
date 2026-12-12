@@ -614,6 +614,13 @@ ccl_device_inline Spectrum camera_sample(KernelGlobals kg,
   }
   else {
     raster += -kernel_data.integrator.pixel_jitter;
+    /* hdCycles: the pixel filter around the jittered point (Pixel Filter jitter of a DLSS final
+     * upscale). The table is centred on 0.5. */
+    if (kernel_data.integrator.pixel_jitter_filter) {
+      const int table_offset = kernel_data.tables.filter_table_offset;
+      raster.x += lookup_table_read(kg, filter_uv.x, table_offset, FILTER_TABLE_SIZE) - 0.5f;
+      raster.y += lookup_table_read(kg, filter_uv.y, table_offset, FILTER_TABLE_SIZE) - 0.5f;
+    }
   }
 
   /* motion blur */
@@ -880,6 +887,22 @@ ccl_device_forceinline float4 camera_motion_vector(KernelGlobals kg,
   }
 
   return make_float4(motion_pre.x, motion_pre.y, motion_post.x, motion_post.y);
+}
+
+/* With motion blur, pre and post are at the shutter ends (camera motion_pass_pre/post and the
+ * object and vertex motion at shutter times 0 and 1) and the hit is at any time between them.
+ * The centre cancels in the sum of both halves, which is the motion over the shutter: scaled to
+ * one frame (shuttertime is in frames), both halves are that motion at constant speed. Without
+ * motion blur shuttertime is -1 and the frame vectors stay as they are. */
+ccl_device_forceinline float4 camera_motion_vector_shutter(KernelGlobals kg, const float4 motion)
+{
+  const float shuttertime = kernel_data.cam.shuttertime;
+  if (!(shuttertime > 0.0f)) {
+    return motion;
+  }
+  const float x = (motion.x + motion.z) / shuttertime;
+  const float y = (motion.y + motion.w) / shuttertime;
+  return make_float4(x, y, x, y);
 }
 
 ccl_device_forceinline float4 camera_motion_vector_direction(KernelGlobals kg,

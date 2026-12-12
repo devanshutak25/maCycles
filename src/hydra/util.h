@@ -36,8 +36,22 @@ CCL_NAMESPACE_END
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
-/* Prim data source from the scene index, or empty if none is reachable. */
+/* Prim data source from the scene index, or empty if none is reachable. Without a scene
+ * delegate: from the scene index of the current ScopedSceneIndex. */
 PXR_NS::HdSceneIndexPrim GetPrim(PXR_NS::HdSceneDelegate *delegate, const PXR_NS::SdfPath &id);
+
+/* The scene index GetPrim() reads without a scene delegate on this thread while in scope: prims
+ * of the scene index observer (si_observer.h) sync without one. */
+class ScopedSceneIndex {
+ public:
+  explicit ScopedSceneIndex(const PXR_NS::HdSceneIndexBase *sceneIndex);
+  ~ScopedSceneIndex();
+  ScopedSceneIndex(const ScopedSceneIndex &) = delete;
+  ScopedSceneIndex &operator=(const ScopedSceneIndex &) = delete;
+
+ private:
+  const PXR_NS::HdSceneIndexBase *_previous;
+};
 
 /* Typed child data source, or null if missing or of a different type. */
 template<typename T>
@@ -70,6 +84,18 @@ T GetTypedValue(const PXR_NS::HdContainerDataSourceHandle &container,
     }
   }
   return fallback;
+}
+
+/* Karma light setting `name` = "inputs:karma:light:<x>", or the older "karma:light:<x>" outside
+ * the inputs namespace (Houdini's shipped USD scenes), which Karma reads too. The old name goes
+ * first: with KarmaLightAPI applied, the inputs: name always has a value (the schema fallback). */
+template<typename T>
+T GetKarmaLightValue(const PXR_NS::HdContainerDataSourceHandle &light,
+                     const PXR_NS::TfToken &name,
+                     const T &fallback = T())
+{
+  const PXR_NS::TfToken old(name.GetString().substr(sizeof("inputs:") - 1));
+  return GetTypedValue<T>(light, old, GetTypedValue<T>(light, name, fallback));
 }
 
 /* Sample a typed data source over the shutter into `out`. */
@@ -222,6 +248,47 @@ CCL_NS::ustring UsdImageColorSpace(const std::string &colorSpace);
  * 2 acceleration blur, from the menu index (geometry settings) or its label (render settings);
  * -1 when empty or unknown. */
 int VelocityBlurMode(const PXR_NS::VtValue &value);
+
+/* Cycles curve shape (CurveShapeType) of the scene for Karma's Render Curves As
+ * (karma:object:curve_style) as a render setting, from the menu index or its label like
+ * VelocityBlurMode: Flat Ribbons are ribbons, Rounded Curves, Oriented Ribbons and USD Default
+ * Behaviour are 3D curves (curves without their own style take it per object, which has oriented
+ * ribbons). -1 when empty or unknown. */
+int KarmaCurveShape(const PXR_NS::VtValue &value);
+
+/* The same for curves, which have oriented ribbons: Oriented Ribbons, and USD Default Behaviour
+ * with normals, are ribbons facing the normals (`oriented`; without normals, the object's +Z
+ * axis, like Karma). */
+int KarmaCurveShape(const PXR_NS::VtValue &value, bool hasNormals, bool &oriented);
+
+/* Whether Karma's Render Curves As is Flat Ribbons, which shade flat (not rounded). */
+bool KarmaFlatRibbons(const PXR_NS::VtValue &value);
+
+/* Cycles point shape of Karma's Render Points As (karma:object:point_style), from the menu index
+ * or its label: Discs face the ray, Oriented Discs their normals (without normals they face the
+ * ray, warned once per prim `id`), the rest are spheres. */
+CCL_NS::PointShapeType KarmaPointShape(const PXR_NS::VtValue &value,
+                                       bool hasNormals,
+                                       const PXR_NS::SdfPath &id);
+
+/* Karma's Width Scale of point and curve widths (constant "karma:object:width_scale"), 1 when
+ * not authored, at least 0. */
+float KarmaWidthScale(const PXR_NS::HdPrimvarsSchema &primvars);
+
+/* Warns once per prim `id` (once without one, for render settings) for each Karma object setting
+ * without a Cycles counterpart, when it is not at Karma's default: Cull Backface
+ * (karma:object:cull_backface). Thinwall at Refract Limit
+ * (karma:object:thinwallatrefractlimit) warns when authored on a prim, Cycles' being a render
+ * setting. Other settings are ignored. */
+void WarnUnsupportedKarmaSetting(const PXR_NS::TfToken &name,
+                                 const PXR_NS::VtValue &value,
+                                 const PXR_NS::SdfPath &id = PXR_NS::SdfPath());
+
+/* Cycles trace set bits (Object::trace_set_membership, trace_set_mask of the AO, Bevel and Raycast
+ * nodes) of Karma trace set names: a string, token or array of them, each a list separated by
+ * spaces or commas. Each new name takes the next bit, "*" and no name are 0 (no set). Past 31
+ * names the others are ignored, warned once. */
+unsigned int KarmaTraceSetBits(const PXR_NS::VtValue &names);
 
 /* Diffuse, glossy, transmission and volume scatter ray visibility of a light from Karma's light
  * Contributions ("inputs:karma:light:contribs", components diffuse, reflect, coat, refract,

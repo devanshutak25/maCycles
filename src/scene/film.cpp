@@ -17,6 +17,7 @@
 #include "util/log.h"
 #include "util/math.h"
 #include "util/math_cdf.h"
+#include "util/set.h"
 #include "util/time.h"
 
 CCL_NAMESPACE_BEGIN
@@ -119,6 +120,11 @@ NODE_DEFINE(Film)
 
   SOCKET_INT(cryptomatte_depth, "Cryptomatte Depth", 0);
 
+  SOCKET_FLOAT(deep_z_tolerance, "Deep Z Tolerance", 1e-3f);
+  SOCKET_FLOAT(deep_z_bias, "Deep Z Bias", 0.0f);
+  SOCKET_BOOLEAN(deep_exclude_holdouts, "Deep Exclude Holdouts", false);
+  SOCKET_FLOAT(deep_world_depth, "Deep World Depth", 3.0f);
+
   SOCKET_BOOLEAN(use_approximate_shadow_catcher, "Use Approximate Shadow Catcher", false);
 
   SOCKET_BOOLEAN(use_sample_count, "Use Sample Count Pass", false);
@@ -201,6 +207,8 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->pass_volume_majorant = PASS_UNUSED;
   kfilm->pass_lightgroup = PASS_UNUSED;
   kfilm->pass_bake_object = PASS_UNUSED;
+  kfilm->pass_deep = PASS_UNUSED;
+  kfilm->deep_slots = 0;
 
   /* Mark passes as unused so that the kernel knows the pass is inaccessible. */
   kfilm->pass_denoising_albedo = PASS_UNUSED;
@@ -213,6 +221,8 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->pass_denoising_specular_hit_distance = PASS_UNUSED;
   kfilm->pass_sample_count = PASS_UNUSED;
   kfilm->pass_render_time = PASS_UNUSED;
+  kfilm->pass_ray_count = PASS_UNUSED;
+  kfilm->pass_indirect_ray_count = PASS_UNUSED;
   kfilm->pass_adaptive_aux_buffer = PASS_UNUSED;
   kfilm->pass_shadow_catcher = PASS_UNUSED;
   kfilm->pass_shadow_catcher_sample_count = PASS_UNUSED;
@@ -226,6 +236,7 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   bool have_aov_color = false;
   bool have_aov_value = false;
   bool have_lightgroup = false;
+  vector<std::pair<ustring, int>> lpes;
 
   for (size_t i = 0; i < scene->passes.size(); i++) {
     const Pass *pass = scene->passes[i];
@@ -247,13 +258,13 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
       continue;
     }
 
-    /* Can't do motion pass if no motion vectors are available. */
+    /* Can't do motion pass if no motion vectors are available. With motion blur they come from
+     * the shutter motion, scaled to one frame (camera_motion_vector_shutter). */
     if (pass->get_type() == PASS_MOTION || pass->get_type() == PASS_MOTION_WEIGHT ||
         pass->get_type() == PASS_DENOISING_BACKWARD_MOTION ||
         pass->get_type() == PASS_DENOISING_SPECULAR_MOTION)
     {
-      const Scene::MotionType need_motion = scene->need_motion();
-      if (need_motion != Scene::MOTION_PASS && need_motion != Scene::MOTION_PASS_INTERACTIVE) {
+      if (scene->need_motion() == Scene::MOTION_NONE) {
         kfilm->pass_stride += pass->get_info().num_components;
         continue;
       }
@@ -326,6 +337,9 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
       case PASS_VISIBLE_LIGHTS:
         kfilm->pass_visible_lights = kfilm->pass_stride;
         break;
+      case PASS_LPE:
+        lpes.emplace_back(pass->get_lpe(), kfilm->pass_stride);
+        break;
       case PASS_AO:
         kfilm->pass_ao = kfilm->pass_stride;
         break;
@@ -395,6 +409,13 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
                                       kfilm->pass_stride;
         have_cryptomatte = true;
         break;
+      case PASS_DEEP:
+        /* Two passes per slot, in a row like the Cryptomatte ones. */
+        kfilm->pass_deep = kfilm->pass_deep == PASS_UNUSED ?
+                               kfilm->pass_stride :
+                               min(kfilm->pass_deep, kfilm->pass_stride);
+        kfilm->deep_slots++;
+        break;
 
       case PASS_DENOISING_ALBEDO:
         kfilm->pass_denoising_albedo = kfilm->pass_stride;
@@ -440,6 +461,12 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
       case PASS_RENDER_TIME:
         kfilm->pass_render_time = kfilm->pass_stride;
         break;
+      case PASS_RAY_COUNT:
+        kfilm->pass_ray_count = kfilm->pass_stride;
+        break;
+      case PASS_INDIRECT_RAY_COUNT:
+        kfilm->pass_indirect_ray_count = kfilm->pass_stride;
+        break;
 
       case PASS_AOV_COLOR:
         if (!have_aov_color) {
@@ -470,6 +497,8 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
     kfilm->pass_stride += pass->get_info().num_components;
   }
 
+  device_update_lpe(dscene, scene, lpes);
+
   /* update filter table */
   vector<float> table = filter_table(filter_type, filter_width);
   scene->lookup_tables->remove_table(&filter_table_offset_);
@@ -484,6 +513,13 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->cryptomatte_passes = cryptomatte_passes;
   kfilm->cryptomatte_depth = cryptomatte_depth;
 
+  kfilm->deep_slots /= 2;
+  kfilm->deep_bucket_scale = deep_z_bias > 0.0f ?
+                                 -1.0f / deep_z_bias :
+                                 1.0f / log2f(1.0f + max(deep_z_tolerance, 1e-6f));
+  kfilm->deep_exclude_holdouts = deep_exclude_holdouts;
+  kfilm->deep_world_depth = max(deep_world_depth, 0.01f);
+
   /* denoiser pass parameters */
   kfilm->denoising_pass_options_flag = 0;
   if (denoising_pass_follow_reflections) {
@@ -496,9 +532,13 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   clear_modified();
 }
 
-void Film::device_free(Device * /*device*/, DeviceScene * /*dscene*/, Scene *scene)
+void Film::device_free(Device * /*device*/, DeviceScene *dscene, Scene *scene)
 {
   scene->lookup_tables->remove_table(&filter_table_offset_);
+  dscene->lpe_transition.free();
+  dscene->lpe_rule_range.free();
+  dscene->lpe_rule.free();
+  dscene->lpe_tag_class.free();
 }
 
 int Film::get_aov_offset(Scene *scene, string name, bool &is_color)
@@ -544,8 +584,33 @@ bool Film::update_lightgroups(Scene *scene)
   for (auto &[lightgroup, index] : lightgroups) {
     index = i++;
   }
-  if (scene->lightgroups != lightgroups) {
+  const int num_lightgroup_passes = i;
+
+  /* hdCycles: the tags of light path expressions get the ids after them, for the objects and
+   * lights with that tag. The kernel writes no light group pass for these ids. The shadow path
+   * keeps the id + 1 in 8 bits. */
+  std::set<ustring> lpe_tags;
+  for (const Pass *pass : scene->passes) {
+    if (pass->get_type() == PASS_LPE) {
+      for (const ustring &tag : lpe_quoted_tags(pass->get_lpe())) {
+        if (!lightgroups.count(tag)) {
+          lpe_tags.insert(tag);
+        }
+      }
+    }
+  }
+  for (const ustring &tag : lpe_tags) {
+    if (i >= 255) {
+      LOG_WARNING << "Light path expression tag " << tag << " ignored: more than 255 tags";
+      continue;
+    }
+    lightgroups[tag] = i++;
+  }
+
+  if (scene->lightgroups != lightgroups || num_lightgroup_passes_ != num_lightgroup_passes) {
     scene->lightgroups = lightgroups;
+    num_lightgroup_passes_ = num_lightgroup_passes;
+    tag_modified();
     return true;
   }
 
@@ -668,6 +733,7 @@ void Film::update_passes(Scene *scene)
     {
       add_auto_pass(scene, pass->get_type());
       scene->passes.back()->set_lightgroup(pass->get_lightgroup());
+      scene->passes.back()->set_lpe(pass->get_lpe());
     }
   }
 
@@ -679,8 +745,9 @@ void Film::update_passes(Scene *scene)
     }
   }
 
-  /* Add sample count pass for tiled rendering. */
-  if (use_sample_count) {
+  /* Add sample count pass for tiled rendering, and for deep output, whose slots the host
+   * divides by the samples of the pixel. */
+  if (use_sample_count || Pass::contains(scene->passes, PASS_DEEP)) {
     if (!Pass::contains(scene->passes, PASS_SAMPLE_COUNT)) {
       add_auto_pass(scene, PASS_SAMPLE_COUNT);
     }
@@ -783,10 +850,14 @@ static bool compare_pass_order(const Pass *a, const Pass *b)
     const int is_lightgroup_b = !b->get_lightgroup().empty();
     if (is_lightgroup_a == is_lightgroup_b) {
       /* hdCycles: the kernel writes the noisy light group passes in a row, in the order of
-       * Film::update_lightgroups() (by name): the denoised ones come after them. */
-      if (is_lightgroup_a && a->get_type() == b->get_type()) {
+       * Film::update_lightgroups() (by name): the denoised ones come after them. LPE passes are
+       * written at their own offsets: ordered the same way, by expression. */
+      if (Pass::is_keyed(a->get_type(), a->get_lightgroup()) && a->get_type() == b->get_type()) {
         if (a->get_mode() != b->get_mode()) {
           return a->get_mode() == PassMode::NOISY;
+        }
+        if (a->get_lpe() != b->get_lpe()) {
+          return a->get_lpe() < b->get_lpe();
         }
         return a->get_lightgroup() < b->get_lightgroup();
       }
@@ -820,7 +891,8 @@ void Film::finalize_passes(Scene *scene, const bool use_denoise)
     for (Pass *new_pass : new_passes) {
       /* If different type, denoising or light group, don't merge. */
       if (new_pass->get_type() != pass->get_type() || new_pass->get_mode() != pass->get_mode() ||
-          new_pass->get_lightgroup() != pass->get_lightgroup())
+          new_pass->get_lightgroup() != pass->get_lightgroup() ||
+          new_pass->get_lpe() != pass->get_lpe())
       {
         continue;
       }
@@ -890,8 +962,27 @@ uint64_t Film::get_kernel_features(const Scene *scene) const
       kernel_features |= KERNEL_FEATURE_LIGHT_PASSES;
     }
 
+    if (pass_type == PASS_RAY_COUNT || pass_type == PASS_INDIRECT_RAY_COUNT) {
+      kernel_features |= KERNEL_FEATURE_RAY_COUNT;
+    }
+
     if (pass_type == PASS_AO) {
       kernel_features |= KERNEL_FEATURE_AO_PASS;
+    }
+
+    if (pass_type == PASS_DEEP) {
+      kernel_features |= KERNEL_FEATURE_DEEP;
+    }
+
+    /* An expression that does not parse leaves its pass black: no LPE kernel code for it. */
+    if (pass_type == PASS_LPE && lpe_is_valid(pass->get_lpe())) {
+      kernel_features |= KERNEL_FEATURE_LPE;
+      if (lpe_is_unoccluded(pass->get_lpe())) {
+        kernel_features |= KERNEL_FEATURE_LPE_UNOCCLUDED;
+      }
+      if (lpe_is_holdout(pass->get_lpe())) {
+        kernel_features |= KERNEL_FEATURE_LPE_HOLDOUT;
+      }
     }
   }
 

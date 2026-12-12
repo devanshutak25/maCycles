@@ -10,9 +10,11 @@
 #include "hydra/render_delegate.h"
 #include "hydra/render_pass_scene_index.h"
 #include "hydra/resync_scene_index.h"
+#include "hydra/si_observer.h"
 #include "util/log.h"
 #include "util/path.h"
 
+#include <pxr/base/arch/export.h>
 #include <pxr/base/arch/fileSystem.h>
 #include <pxr/base/plug/plugin.h>
 #include <pxr/base/plug/thisPlugin.h>
@@ -143,17 +145,19 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
   /* The active UsdRenderPass (husk --pass): husk only makes it the scene globals'
    * activeRenderPassPrim, the render delegate applies its prune, renderVisibility,
    * cameraVisibility and matte collections. After the procedurals, so their prims are in the
-   * pass. */
+   * pass. Then Karma's trace set collections (karma:traceset:<set>). */
   HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
       "Cycles",
       [](const std::string & /*renderInstanceId*/,
          const HdSceneIndexBaseRefPtr &inputScene,
          const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
 #  ifdef HD_CYCLES_RENDER_PASS_PRUNE
-        return HD_CYCLES_NS::HdCyclesRenderPassSceneIndex::New(
-            HdsiRenderPassPruneSceneIndex::New(inputScene));
+        return HD_CYCLES_NS::HdCyclesTraceSetSceneIndex::New(
+            HD_CYCLES_NS::HdCyclesRenderPassSceneIndex::New(
+                HdsiRenderPassPruneSceneIndex::New(inputScene)));
 #  else
-        return HD_CYCLES_NS::HdCyclesRenderPassSceneIndex::New(inputScene);
+        return HD_CYCLES_NS::HdCyclesTraceSetSceneIndex::New(
+            HD_CYCLES_NS::HdCyclesRenderPassSceneIndex::New(inputScene));
 #  endif
       },
       nullptr,
@@ -225,13 +229,16 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
 
   /* Last in the chain, after every scene index that adds prims, so that the render delegate can
    * have any prim synced again (HdCyclesDelegate::Update), and the velocities of all prims are
-   * resolved, also of prims added by procedurals. */
+   * resolved, also of prims added by procedurals. After it, the prim types the scene index
+   * observer owns get renamed (HD_CYCLES_SCENE_INDEX_OBSERVER): the render index then leaves
+   * those prims to the observer, and the scene indices before still see their real types. */
   HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
       "Cycles",
       [](const std::string & /*renderInstanceId*/,
          const HdSceneIndexBaseRefPtr &inputScene,
          const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
-        return HD_CYCLES_NS::HdCyclesResyncSceneIndex::New(inputScene);
+        return HD_CYCLES_NS::HdCyclesRetypeSceneIndex::New(
+            HD_CYCLES_NS::HdCyclesResyncSceneIndex::New(inputScene));
       },
       nullptr,
       1000,
@@ -240,3 +247,12 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
 #endif
 
 PXR_NAMESPACE_CLOSE_SCOPE
+
+/* The Cycles Light Mixer panel (Houdini plugin, cycles_lightmixer.py) calls this through ctypes:
+ * Houdini's Python cannot set a render delegate's display options. The viewport light mix on /
+ * off (1 / 0, -1 keeps it) and its weights string (NULL keeps them). Returns the number of
+ * viewport render delegates. */
+extern "C" ARCH_EXPORT int HdCyclesSetViewportLightMix(const int enable, const char *weights)
+{
+  return HD_CYCLES_NS::HdCyclesDelegate::SetViewportLightMix(enable, weights);
+}

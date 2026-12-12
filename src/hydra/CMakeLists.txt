@@ -30,11 +30,13 @@ set(SRC_HD_CYCLES_HEADERS
   final_aovs.h
   geometry.h
   geometry.inl
+  graph_util.h
   implicit_mesh.h
   instancer.h
   bake.h
   cylinder_light.h
   dome_texture.h
+  enum_tokens.h
   light.h
   material.h
   mesh.h
@@ -42,7 +44,9 @@ set(SRC_HD_CYCLES_HEADERS
   mesh_light.h
   motion_capture_scene_index.h
   node_util.h
+  outline.h
   output_driver.h
+  deep_output.h
   parallax_occlusion.h
   pointcloud.h
   render_buffer.h
@@ -52,6 +56,7 @@ set(SRC_HD_CYCLES_HEADERS
   render_settings.h
   resync_scene_index.h
   session.h
+  si_observer.h
   util.h
   volume.h
 )
@@ -74,7 +79,9 @@ set(SRC_HD_CYCLES
   mesh_light.cpp
   motion_capture_scene_index.cpp
   node_util.cpp
+  outline.cpp
   output_driver.cpp
+  deep_output.cpp
   parallax_occlusion.cpp
   pointcloud.cpp
   render_buffer.cpp
@@ -84,6 +91,7 @@ set(SRC_HD_CYCLES
   render_settings.cpp
   resync_scene_index.cpp
   session.cpp
+  si_observer.cpp
   util.cpp
   volume.cpp
 )
@@ -195,6 +203,8 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
   set(SRC_HD_CYCLES_PLUGIN
     plugin.h
     plugin.cpp
+    shader_registry.h
+    shader_registry.cpp
   )
   set(HdCyclesPluginName hdCycles)
   add_library(${HdCyclesPluginName} SHARED ${SRC_HD_CYCLES_PLUGIN})
@@ -267,7 +277,10 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
 
   if(HOUDINI_FOUND)
     delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "plugInfo.json" ${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins)
-    delayed_install("" $<TARGET_FILE:${HdCyclesPluginName}> ${CYCLES_HYDRA_INSTALL_PATH}/usd)
+    install(TARGETS ${HdCyclesPluginName}
+      LIBRARY DESTINATION ${CYCLES_HYDRA_INSTALL_PATH}/usd
+      RUNTIME DESTINATION ${CYCLES_HYDRA_INSTALL_PATH}/usd
+    )
     delayed_install("" $<TARGET_FILE:${HdCyclesImagingName}> ${CYCLES_HYDRA_INSTALL_PATH}/usd)
   else()
     # Put the root `plugInfo.json` one level up.
@@ -286,14 +299,14 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
   if(WITH_CYCLES_BLENDER)
     # Full path not yet known at this point and RELATIVE_PATH requires
     # absolute path as input. So just set manually.
-    set(PLUG_INFO_LIBRARY_PATH "../${HdCyclesPluginName}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(PLUG_INFO_LIBRARY_PATH "..")
     set(PLUG_INFO_RESOURCE_PATH "../..")
   else()
     if (HOUDINI_FOUND)
       file(RELATIVE_PATH
         PLUG_INFO_LIBRARY_PATH
         "${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins/${HdCyclesPluginName}"
-        "${CYCLES_HYDRA_INSTALL_PATH}/usd/${HdCyclesPluginName}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        "${CYCLES_HYDRA_INSTALL_PATH}/usd")
       # Relative to the plugin root, which is "usd_plugins/hdCycles" for Houdini.
       file(RELATIVE_PATH PLUG_INFO_RESOURCE_PATH
         "${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins/${HdCyclesPluginName}"
@@ -302,22 +315,21 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
       file(RELATIVE_PATH
         PLUG_INFO_LIBRARY_PATH
         "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesPluginName}"
-        "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesPluginName}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        "${CYCLES_HYDRA_INSTALL_PATH}")
       file(RELATIVE_PATH PLUG_INFO_RESOURCE_PATH
         "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesPluginName}"
         "${CYCLES_INSTALL_PATH}")
     endif()
   endif()
 
-  configure_file(resources/plugInfo.json
+  configure_file(resources/plugInfo.json.in
     ${CMAKE_CURRENT_BINARY_DIR}/resources/plugInfo.json
     @ONLY
   )
 
   # The imaging plugin folder is a sibling of the delegate's, its library next to hdCycles.
-  string(REPLACE "${HdCyclesPluginName}${CMAKE_SHARED_LIBRARY_SUFFIX}"
-    "${HdCyclesImagingName}${CMAKE_SHARED_LIBRARY_SUFFIX}"
-    PLUG_INFO_IMAGING_LIBRARY_PATH "${PLUG_INFO_LIBRARY_PATH}")
+  set(PLUG_INFO_IMAGING_LIBRARY_PATH
+    "${PLUG_INFO_LIBRARY_PATH}/${HdCyclesImagingName}${CMAKE_SHARED_LIBRARY_SUFFIX}")
   configure_file(resources/imaging/plugInfo.json
     ${CMAKE_CURRENT_BINARY_DIR}/imaging/resources/plugInfo.json
     @ONLY
@@ -326,8 +338,12 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
   if(HOUDINI_FOUND)
     delayed_install("${CMAKE_CURRENT_BINARY_DIR}/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins/${HdCyclesPluginName}/resources")
     delayed_install("${CMAKE_CURRENT_BINARY_DIR}/imaging/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/usd_plugins/${HdCyclesImagingName}/resources")
-    # Houdini package, renderer registration and shader nodes.
-    add_subdirectory(houdini)
+    # Houdini package, renderer registration and shader nodes live in the hcycles plugin
+    # (https://projects.blender.org/cjhosken/hcycles), which passes its houdini folder here.
+    if(CYCLES_HYDRA_HOUDINI_DIR)
+      set(CYCLES_HYDRA_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+      add_subdirectory(${CYCLES_HYDRA_HOUDINI_DIR} houdini)
+    endif()
   else()
     delayed_install("${CMAKE_CURRENT_BINARY_DIR}/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesPluginName}/resources")
     delayed_install("${CMAKE_CURRENT_BINARY_DIR}/imaging/resources" "plugInfo.json" "${CYCLES_HYDRA_INSTALL_PATH}/${HdCyclesImagingName}/resources")

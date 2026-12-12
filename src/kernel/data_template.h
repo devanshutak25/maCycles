@@ -57,6 +57,13 @@ KERNEL_STRUCT_MEMBER(bvh, int, have_volumes)
 KERNEL_STRUCT_MEMBER(bvh, int, bvh_layout)
 KERNEL_STRUCT_MEMBER(bvh, int, use_bvh_steps)
 KERNEL_STRUCT_MEMBER(bvh, int, curve_subdivisions)
+/* Some object is in a trace set, so object_trace_sets is filled. */
+KERNEL_STRUCT_MEMBER(bvh, int, have_trace_sets)
+/* Ray visibility for which objects with SD_OBJECT_GSPLAT_PEEL are depth peeled, 0 for none. */
+KERNEL_STRUCT_MEMBER(bvh, int, gsplat_peel_visibility)
+/* Padding. */
+KERNEL_STRUCT_MEMBER(bvh, int, pad2)
+KERNEL_STRUCT_MEMBER(bvh, int, pad3)
 KERNEL_STRUCT_END(KernelBVH)
 
 /* Film. */
@@ -121,6 +128,13 @@ KERNEL_STRUCT_MEMBER(film, int, pass_render_time)
 KERNEL_STRUCT_MEMBER(film, int, cryptomatte_passes)
 KERNEL_STRUCT_MEMBER(film, int, cryptomatte_depth)
 KERNEL_STRUCT_MEMBER(film, int, pass_cryptomatte)
+/* Deep output: first pass, number of slots, depth bucket scale 1 / log2(1 + tolerance) (or
+ * -1 / bucket size for absolute buckets), and holdouts left out of the slots
+ * (film/deep_passes.h). */
+KERNEL_STRUCT_MEMBER(film, int, pass_deep)
+KERNEL_STRUCT_MEMBER(film, int, deep_slots)
+KERNEL_STRUCT_MEMBER(film, float, deep_bucket_scale)
+KERNEL_STRUCT_MEMBER(film, int, deep_exclude_holdouts)
 /* Adaptive sampling. */
 KERNEL_STRUCT_MEMBER(film, int, pass_adaptive_aux_buffer)
 KERNEL_STRUCT_MEMBER(film, int, pass_sample_count)
@@ -158,8 +172,20 @@ KERNEL_STRUCT_MEMBER(film, int, pass_guiding_avg_roughness)
 KERNEL_STRUCT_MEMBER(film, int, pass_bake_object)
 /* Lights seen directly by the camera (Karma's CL). */
 KERNEL_STRUCT_MEMBER(film, int, pass_visible_lights)
-/* Padding to a multiple of 16 bytes. */
-KERNEL_STRUCT_MEMBER(film, int, pad_visible_lights1)
+/* Light groups with a pass: the ids after them are tags of light path expressions only. */
+KERNEL_STRUCT_MEMBER(film, int, num_lightgroup_passes)
+/* Light path expressions, see LpeEventKind. */
+KERNEL_STRUCT_MEMBER(film, int, lpe_start)
+KERNEL_STRUCT_MEMBER(film, int, lpe_num_tags)
+KERNEL_STRUCT_MEMBER(film, int, lpe_num_labels)
+KERNEL_STRUCT_MEMBER(film, int, lpe_num_classes)
+/* Ray count passes (KERNEL_FEATURE_RAY_COUNT). */
+KERNEL_STRUCT_MEMBER(film, int, pass_ray_count)
+KERNEL_STRUCT_MEMBER(film, int, pass_indirect_ray_count)
+KERNEL_STRUCT_MEMBER(film, int, pad_ray_count1)
+/* Deep output: the optical depth the bins of a world volume end at (integrator/shade_volume.h),
+ * in the place of a padding member. */
+KERNEL_STRUCT_MEMBER(film, float, deep_world_depth)
 KERNEL_STRUCT_END(KernelFilm)
 
 /* Integrator. */
@@ -243,6 +269,11 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_direct_light)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
 /* Nested dielectric priority of objects and shaders without one. */
 KERNEL_STRUCT_MEMBER(integrator, int, dielectric_default_priority)
+/* Thin wall at the transmission limit. */
+KERNEL_STRUCT_MEMBER(integrator, int, thin_wall_at_transmission_limit)
+/* hdCycles: sample the pixel filter around pixel_jitter, not a point at it (DLSS upscale of a
+ * final render). Also keeps pixel_jitter 8 byte aligned. */
+KERNEL_STRUCT_MEMBER(integrator, int, pixel_jitter_filter)
 
 KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
 KERNEL_STRUCT_END(KernelIntegrator)

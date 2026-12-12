@@ -635,12 +635,16 @@ void LightManager::test_enabled_lights(Scene *scene)
      * - If we don't need it (no HDRs etc.)
      */
     Shader *shader = scene->background->get_shader(scene);
+    /* hdCycles: so do `unoccluded;` light path expressions: only light samples see the world
+     * behind a blocker. */
+    const bool lpe_unoccluded = scene->dscene.data.kernel_features &
+                                KERNEL_FEATURE_LPE_UNOCCLUDED;
     for (const auto &[light, object] : background_lights) {
       /* Shadow Color only tints light sampling, so a shadow-colored world needs it even when
        * the world is uniform. */
       const bool has_shadow_color = reduce_max(object->get_shadow_color()) > 0.0f;
       light->is_enabled = has_portal || (light->use_mis && (shader->has_surface_spatial_varying ||
-                                                            has_shadow_color));
+                                                            has_shadow_color || lpe_unoccluded));
       if (light->is_enabled) {
         background_enabled = true;
         background_resolution = light->get_map_resolution();
@@ -700,7 +704,7 @@ void LightManager::device_update_distribution(Device * /*unused*/,
                            scene->default_surface;
 
       if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
-        num_triangles++;
+        num_triangles += object->num_rows();
       }
     }
 
@@ -736,39 +740,43 @@ void LightManager::device_update_distribution(Device * /*unused*/,
     /* Sum area. */
     Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
     const bool transform_applied = mesh->transform_applied;
-    const Transform tfm = object->get_tfm();
     const int visibility_flag = light_object_visibility_flags(object);
 
     const size_t mesh_num_triangles = mesh->num_triangles();
     const packed_float3 *mesh_positions = mesh->get_position();
-    for (size_t i = 0; i < mesh_num_triangles; i++) {
-      const int shader_index = mesh->get_shader()[i];
-      Shader *shader = (shader_index < mesh->get_used_shaders().size()) ?
-                           static_cast<Shader *>(mesh->get_used_shaders()[shader_index]) :
-                           scene->default_surface;
+    /* One entry per row of an instance array. */
+    for (size_t k = 0; k < object->num_rows(); k++) {
+      const int object_id = object->get_device_index(k);
+      const Transform tfm = light_tree_row_tfm(object, object_id);
+      for (size_t i = 0; i < mesh_num_triangles; i++) {
+        const int shader_index = mesh->get_shader()[i];
+        Shader *shader = (shader_index < mesh->get_used_shaders().size()) ?
+                             static_cast<Shader *>(mesh->get_used_shaders()[shader_index]) :
+                             scene->default_surface;
 
-      if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
-        distribution[offset].totarea = totarea;
-        distribution[offset].prim = i + mesh->prim_offset;
-        distribution[offset].visibility_flag = visibility_flag;
-        distribution[offset].object_id = object->index;
-        offset++;
+        if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
+          distribution[offset].totarea = totarea;
+          distribution[offset].prim = i + mesh->prim_offset;
+          distribution[offset].visibility_flag = visibility_flag;
+          distribution[offset].object_id = object_id;
+          offset++;
 
-        const Mesh::Triangle t = mesh->get_triangle(i);
-        if (!t.valid(mesh_positions)) {
-          continue;
+          const Mesh::Triangle t = mesh->get_triangle(i);
+          if (!t.valid(mesh_positions)) {
+            continue;
+          }
+          float3 p1 = mesh_positions[t.v[0]];
+          float3 p2 = mesh_positions[t.v[1]];
+          float3 p3 = mesh_positions[t.v[2]];
+
+          if (!transform_applied) {
+            p1 = transform_point(&tfm, p1);
+            p2 = transform_point(&tfm, p2);
+            p3 = transform_point(&tfm, p3);
+          }
+
+          totarea += triangle_area(p1, p2, p3);
         }
-        float3 p1 = mesh_positions[t.v[0]];
-        float3 p2 = mesh_positions[t.v[1]];
-        float3 p3 = mesh_positions[t.v[2]];
-
-        if (!transform_applied) {
-          p1 = transform_point(&tfm, p1);
-          p2 = transform_point(&tfm, p2);
-          p3 = transform_point(&tfm, p3);
-        }
-
-        totarea += triangle_area(p1, p2, p3);
       }
     }
   }
@@ -910,7 +918,7 @@ static void light_tree_leaf_emitters_copy_and_flatten(LightTreeFlatten &flatten,
 
     if (emitter.is_triangle()) {
       /* Triangle. */
-      Object *object = flatten.scene->objects[emitter.object_id];
+      Object *object = light_tree_object_for_row(flatten.scene, emitter.object_id);
       Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
       Shader *shader = static_cast<Shader *>(
           mesh->get_used_shaders()[mesh->get_shader()[emitter.prim_id]]);
@@ -1179,9 +1187,10 @@ void LightManager::device_update_tree(Device * /*unused*/,
   flatten.object_lookup_offset = dscene->object_lookup_offset.data();
   /* We want to create separate arrays corresponding to triangles and lights,
    * which will be used to index back into the light tree for PDF calculations. */
-  flatten.light_array = dscene->light_to_tree.alloc(scene->objects.size());
+  const size_t num_object_rows = scene->object_manager->get_num_object_rows();
+  flatten.light_array = dscene->light_to_tree.alloc(num_object_rows);
   /* Lights not in the tree have no entry: keep their lookups deterministic. */
-  std::fill_n(flatten.light_array, scene->objects.size(), 0u);
+  std::fill_n(flatten.light_array, num_object_rows, 0u);
   flatten.triangle_array = dscene->triangle_to_tree.alloc(light_tree.num_triangles);
 
   /* Allocate emitters */
@@ -1271,7 +1280,11 @@ void LightManager::device_update_tree(Device * /*unused*/,
     delete old_tree;
     LOG_DEBUG << "Light tree freed in " << time_dt() - free_start << " s.";
   };
-  if (TaskScheduler::max_concurrency() <= 1) {
+  /* The host may also limit TBB to one thread (husk -j 1): without workers the task only runs
+   * when this thread waits, and the destructor waiting on another thread would hang. */
+  if (TaskScheduler::max_concurrency() <= 1 ||
+      tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) <= 1)
+  {
     free_tree();
   }
   else {
@@ -1371,7 +1384,7 @@ bool LightManager::device_update_tree_refit(DeviceScene *dscene, Scene *scene)
       if (kemitter.object_id == OBJECT_NONE) {
         return; /* Mesh instance, below. */
       }
-      const Object *object = scene->objects[kemitter.object_id];
+      const Object *object = light_tree_object_for_row(scene, kemitter.object_id);
       prim_id -= int(static_cast<const Mesh *>(object->get_geometry())->prim_offset);
     }
     const float energy = LightTreeEmitter(scene, prim_id, kemitter.object_id).measure.energy;
@@ -1408,11 +1421,12 @@ bool LightManager::device_update_tree_refit(DeviceScene *dscene, Scene *scene)
   parallel_for(0, int(mesh_emitters.size()), [&](const int j) {
     KernelLightTreeEmitter &kemitter = kemitters[mesh_emitters[j].first];
     float energy = subtree_energy.find(mesh_emitters[j].second)->second;
-    Object *object = scene->objects[kemitter.mesh.object_id];
+    const int object_id = kemitter.mesh.object_id;
+    Object *object = light_tree_object_for_row(scene, object_id);
     Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
     float scale_squared;
     if (!mesh->transform_applied) {
-      if (transform_uniform_scale(object->get_tfm(), scale_squared)) {
+      if (transform_uniform_scale(light_tree_row_tfm(object, object_id), scale_squared)) {
         energy *= scale_squared;
       }
       else {
@@ -1421,7 +1435,7 @@ bool LightManager::device_update_tree_refit(DeviceScene *dscene, Scene *scene)
         const size_t mesh_num_triangles = mesh->num_triangles();
         for (size_t i = 0; i < mesh_num_triangles; i++) {
           if (LightTree::triangle_usable_as_light(mesh, i)) {
-            energy += LightTreeEmitter(scene, i, object->index, true).measure.energy;
+            energy += LightTreeEmitter(scene, i, object_id, true).measure.energy;
           }
         }
       }
@@ -1783,6 +1797,8 @@ void LightManager::device_update_background(Device *device,
                             min(M_PI_F / res.y, M_2PI_F / res.x) :
                             FLT_MAX;
 
+  /* Shader evaluation reads the per row object tables: upload them if still pending. */
+  scene->object_manager->device_upload_row_tables(dscene);
   vector<float3> pixels;
   shade_background_pixels(device, dscene, res.x, res.y, pixels, progress);
 

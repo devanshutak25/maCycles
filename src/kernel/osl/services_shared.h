@@ -656,6 +656,71 @@ ccl_device_forceinline void missingcolor_to_nchannels(const float *missingcolor,
   }
 }
 
+/* Texture info from image properties, used both in the kernel and for constant folding. */
+ccl_device bool osl_shared_get_texture_info_values(const int width,
+                                                   const int height,
+                                                   const int channels,
+                                                   const float4 average_color,
+                                                   DeviceString dataname,
+                                                   const TypeDesc datatype,
+                                                   void *data)
+{
+  if (dataname == DeviceStrings::u_resolution) {
+    if (is_type_int2(datatype)) {
+      int *res = static_cast<int *>(data);
+      res[0] = width;
+      res[1] = height;
+      return true;
+    }
+    if (is_type_float2(datatype)) {
+      float *res = static_cast<float *>(data);
+      res[0] = float(width);
+      res[1] = float(height);
+      return true;
+    }
+    if (is_type_int3(datatype)) {
+      int *res = static_cast<int *>(data);
+      res[0] = width;
+      res[1] = height;
+      res[2] = 1;
+      return true;
+    }
+    if (is_type_float3(datatype)) {
+      float *res = static_cast<float *>(data);
+      res[0] = float(width);
+      res[1] = float(height);
+      res[2] = 1.0f;
+      return true;
+    }
+  }
+  else if (dataname == DeviceStrings::u_channels) {
+    if (datatype == TypeInt) {
+      *static_cast<int *>(data) = channels;
+      return true;
+    }
+  }
+  else if (dataname == DeviceStrings::u_exists) {
+    if (datatype == TypeInt) {
+      *static_cast<int *>(data) = 1;
+      return true;
+    }
+  }
+  else if (dataname == DeviceStrings::u_averagecolor) {
+    if (is_type_float3(datatype) || is_type_float4(datatype)) {
+      float *res = (float *)data;
+      res[0] = average_color.x;
+      res[1] = average_color.y;
+      res[2] = average_color.z;
+      if (is_type_float4(datatype)) {
+        res[3] = average_color.w;
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
 ccl_device bool osl_shared_get_texture_info(KernelGlobals kg,
                                             ccl_private void *texture_handle,
                                             const float2 uv,
@@ -676,96 +741,25 @@ ccl_device bool osl_shared_get_texture_info(KernelGlobals kg,
     float2 local_uv = uv;
     image_texture_id = kernel_image_udim_map(kg, image_texture_or_udim_id, local_uv);
   }
+  else if (image_texture_id < 0) {
+    /* UDIM without UV, use the first tile. */
+    image_texture_id =
+        kernel_data_fetch(image_texture_udims, -image_texture_or_udim_id).image_texture_id;
+  }
   if (image_texture_id == KERNEL_IMAGE_NONE) {
     return false;
   }
 
+  /* Image must be either fully loaded or loaded as tiles on demand. */
   const ccl_global KernelImageTexture &tex = kernel_data_fetch(image_textures, image_texture_id);
-  if (tex.image_info_id == KERNEL_IMAGE_NONE) {
+  if (tex.image_info_id == KERNEL_IMAGE_NONE &&
+      tex.tile_descriptor_offset == KERNEL_TILE_LOAD_NONE)
+  {
     return false;
   }
 
-  if (dataname == DeviceStrings::u_resolution) {
-    if (is_type_int2(datatype)) {
-      int *res = static_cast<int *>(data);
-      res[0] = int(tex.width);
-      res[1] = int(tex.height);
-      return true;
-    }
-    if (is_type_float2(datatype)) {
-      float *res = static_cast<float *>(data);
-      res[0] = float(tex.width);
-      res[1] = float(tex.height);
-      return true;
-    }
-    if (is_type_int3(datatype)) {
-      int *res = static_cast<int *>(data);
-      res[0] = int(tex.width);
-      res[1] = int(tex.height);
-      res[2] = 1;
-      return true;
-    }
-    if (is_type_float3(datatype)) {
-      float *res = static_cast<float *>(data);
-      res[0] = float(tex.width);
-      res[1] = float(tex.height);
-      res[2] = 1.0f;
-      return true;
-    }
-  }
-  else if (dataname == DeviceStrings::u_channels) {
-    if (datatype == TypeInt) {
-      const int image_info_id = tex.image_info_id;
-      const ccl_global KernelImageInfo &info = kernel_data_fetch(image_info, image_info_id);
-      int channels = 4;
-      switch (info.data_type) {
-        case IMAGE_DATA_TYPE_FLOAT4:
-        case IMAGE_DATA_TYPE_BYTE4:
-        case IMAGE_DATA_TYPE_HALF4:
-        case IMAGE_DATA_TYPE_USHORT4:
-        case IMAGE_DATA_TYPE_NANOVDB_FLOAT4:
-          channels = 4;
-          break;
-        case IMAGE_DATA_TYPE_NANOVDB_FLOAT3:
-          channels = 3;
-          break;
-        case IMAGE_DATA_TYPE_FLOAT:
-        case IMAGE_DATA_TYPE_BYTE:
-        case IMAGE_DATA_TYPE_HALF:
-        case IMAGE_DATA_TYPE_USHORT:
-        case IMAGE_DATA_TYPE_NANOVDB_FLOAT:
-        case IMAGE_DATA_TYPE_NANOVDB_FPN:
-        case IMAGE_DATA_TYPE_NANOVDB_FP16:
-          channels = 1;
-          break;
-        case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
-          channels = 0;
-          break;
-      }
-      *static_cast<int *>(data) = channels;
-      return true;
-    }
-  }
-  else if (dataname == DeviceStrings::u_exists) {
-    if (datatype == TypeInt) {
-      *static_cast<int *>(data) = 1;
-      return true;
-    }
-  }
-  else if (dataname == DeviceStrings::u_averagecolor) {
-    if (is_type_float3(datatype) || is_type_float4(datatype)) {
-      float *res = (float *)data;
-      res[0] = tex.average_color.x;
-      res[1] = tex.average_color.y;
-      res[2] = tex.average_color.z;
-      if (is_type_float4(datatype)) {
-        res[3] = tex.average_color.w;
-      }
-      return true;
-    }
-  }
-
-  return false;
+  return osl_shared_get_texture_info_values(
+      tex.width, tex.height, tex.channels, tex.average_color, dataname, datatype, data);
 }
 
 ccl_device bool osl_shared_texture(KernelGlobals kg,
@@ -812,7 +806,7 @@ ccl_device bool osl_shared_texture(KernelGlobals kg,
       if (nchannels >= 3 && state != nullptr) {
         const int num_samples = int(s);
         const float radius = t;
-        const float3 N = svm_bevel(kg, state, sd, radius, num_samples);
+        const float3 N = svm_bevel(kg, state, sd, radius, num_samples, 0);
         result[0] = N.x;
         result[1] = N.y;
         result[2] = N.z;
@@ -846,7 +840,7 @@ ccl_device bool osl_shared_texture(KernelGlobals kg,
         if (opt->tblur) {
           flags |= NODE_AO_GLOBAL_RADIUS;
         }
-        result[0] = svm_ao(kg, state, sd, N, radius, num_samples, flags);
+        result[0] = svm_ao(kg, state, sd, N, radius, num_samples, flags, 0);
         status = true;
       }
 #else
@@ -886,6 +880,10 @@ ccl_device bool osl_shared_texture3d(KernelGlobals kg,
 
   switch (type) {
     case OSLTextureHandleType::IMAGE: {
+      if (image_texture_id < 0) {
+        /* UDIM not supported for 3D lookups. */
+        break;
+      }
       const float4 rgba = kernel_image_interp_3d(
           kg, sg->sd, image_texture_id, P, INTERPOLATION_NONE, false);
 
@@ -1041,6 +1039,12 @@ ccl_device_inline bool osl_shared_get_background_attribute(KernelGlobals kg,
   if (name == DeviceStrings::u_path_ray_length) {
     /* Ray Length */
     const float f = sd->ray_length;
+    return set_attribute(f, type, derivatives, val);
+  }
+  if (name == DeviceStrings::u_path_ray_origin) {
+    /* Ray Origin, as the SVM Geometry node output: rays without a length (background, distant
+     * lights) store their origin. */
+    const float3 f = (sd->ray_length == FLT_MAX) ? sd->ray_P : sd->P + sd->wi * sd->ray_length;
     return set_attribute(f, type, derivatives, val);
   }
   if (name == DeviceStrings::u_path_ray_depth) {

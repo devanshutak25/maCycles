@@ -48,6 +48,10 @@ class PointCloud : public Geometry {
 
   NODE_SOCKET_API_ARRAY(array<int>, shader)
 
+  /* Bounds of Gaussian splat i at the center motion step: its ellipsoid cut at the response of
+   * the bounding radius, much tighter than the radius' sphere for flat or elongated splats. */
+  BoundBox gsplat_bounds(size_t i) const;
+
   /* Constructor/Destructor */
   PointCloud();
   ~PointCloud() override;
@@ -102,6 +106,11 @@ class PointCloud : public Geometry {
   void create_missing_gsplat_attributes();
 
   NODE_SOCKET_API(RenderAs, render_as)
+  NODE_SOCKET_API(PointShapeType, point_shape)
+
+  /* The point shape the BVH and kernel use: oriented discs without float3 vertex normals face the
+   * ray. */
+  PointShapeType traced_point_shape() const;
 
  private:
   void add_builtin_attributes();

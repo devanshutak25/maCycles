@@ -19,6 +19,7 @@ set(SRC
   constant_fold.cpp
   devicescene.cpp
   film.cpp
+  film_lpe.cpp
   geometry.cpp
   geometry_attributes.cpp
   geometry_bvh.cpp
@@ -28,6 +29,7 @@ set(SRC
   image_cache.cpp
   image_loader.cpp
   image_oiio.cpp
+  image_ptex.cpp
   image_sky.cpp
   image_vdb.cpp
   integrator.cpp
@@ -72,6 +74,7 @@ set(SRC_HEADERS
   image_cache.h
   image_loader.h
   image_oiio.h
+  image_ptex.h
   image_sky.h
   image_vdb.h
   integrator.h
@@ -118,6 +121,15 @@ endif()
 if(WITH_CYCLES_OSL)
   list(APPEND LIB
     PRIVATE cycles_kernel_osl
+  )
+endif()
+
+if(WITH_CYCLES_PTEX)
+  list(APPEND INC_SYS
+    ${PTEX_INCLUDE_DIR}
+  )
+  list(APPEND LIB
+    PRIVATE ${PTEX_LIBRARY}
   )
 endif()
 

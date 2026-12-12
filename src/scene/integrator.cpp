@@ -82,6 +82,8 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(volume_ray_marching, "Biased", false);
   SOCKET_INT(volume_max_steps, "Volume Max Steps", 1024);
   SOCKET_INT(dielectric_default_priority, "Dielectric Default Priority", 0);
+  SOCKET_BOOLEAN(thin_wall_at_transmission_limit, "Thin Wall at Transmission Limit", true);
+  SOCKET_BOOLEAN(use_gsplat_peeling, "Depth Peel Gaussian Splats", true);
   SOCKET_FLOAT(volume_step_rate, "Volume Step Rate", 1.0f);
 
   static NodeEnum guiding_distribution_enum;
@@ -211,7 +213,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     }
   });
 
-  if (use_denoise && denoiser_type == DENOISER_DLSS) {
+  /* hdCycles: not in background (final) renders, which accumulate their samples with the pixel
+   * filter and denoise once at the end. */
+  if (use_denoise && denoiser_type == DENOISER_DLSS && !scene->params.background) {
     use_pixel_jitter = true;
   }
 
@@ -267,6 +271,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->volume_ray_marching = volume_ray_marching;
   kintegrator->volume_max_steps = volume_max_steps;
   kintegrator->dielectric_default_priority = max(dielectric_default_priority, 0);
+  kintegrator->thin_wall_at_transmission_limit = thin_wall_at_transmission_limit;
 
   kintegrator->caustics_reflective = caustics_reflective;
   kintegrator->caustics_refractive = caustics_refractive;
@@ -335,8 +340,11 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     kintegrator->blue_noise_sequence_length -= 1;
   }
 
-  /* Randomize the seed every frame when applying pixel jitter. */
-  if (use_pixel_jitter) {
+  /* Randomize the seed every frame when applying pixel jitter.
+   * hdCycles: not in background (final) renders with a custom jitter: the host sets one jitter per
+   * frame (DLSS upscale), the update runs again at every render iteration
+   * (Scene::update_camera_resolution) and the seed must stay the frame's (Animated Seed). */
+  if (use_pixel_jitter && !(use_custom_pixel_jitter_sample && scene->params.background)) {
     if (use_custom_pixel_jitter_sample) {
       kintegrator->seed = hash_uint2(seed, pixel_jitter_frame);
     }
@@ -400,13 +408,18 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       ++pixel_jitter_frame;
     }
     else {
-      kintegrator->pixel_jitter = pixel_jitter_state.next();
+      /* hdCycles: the camera samples at raster - pixel_jitter, and the pixel centre is at +0.5
+       * (the filter table is centred there). Shift by half a pixel so the Halton offsets stay inside
+       * the pixel, around its centre, as DLSS expects. */
+      kintegrator->pixel_jitter = pixel_jitter_state.next() - make_float2(0.5f, 0.5f);
     }
   }
   else {
     kintegrator->pixel_jitter = make_float2(FLT_MAX);
     pixel_jitter_state.reset();
   }
+  kintegrator->pixel_jitter_filter = use_pixel_jitter && use_custom_pixel_jitter_sample &&
+                                     custom_pixel_jitter_filter;
 
   dscene->sample_pattern_lut.clear_modified();
   clear_modified();
@@ -550,6 +563,8 @@ DenoiseParams Integrator::get_denoise_params() const
   denoise_params.quality = denoiser_quality;
   denoise_params.upscale_factor = denoiser_upscale_factor;
   denoise_params.history_id = denoise_history_id;
+  denoise_params.temporally_stable = denoise_temporal;
+  denoise_params.frame = denoise_frame;
 
   if (scene_has_shadow_catcher_) {
     /* Disable upscaling with shadow catcher, since not all passes required for shadow catcher

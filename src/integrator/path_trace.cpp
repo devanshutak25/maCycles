@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <atomic>
+
 #include "integrator/path_trace.h"
 
 #include "device/cpu/device.h"
@@ -165,6 +167,7 @@ void PathTrace::render(const RenderWork &render_work)
   {
     const thread_scoped_lock lock(render_cancel_.mutex);
     if (render_cancel_.is_requested) {
+      render_cancel_.last_work_canceled = true;
       return;
     }
     render_cancel_.is_rendering = true;
@@ -176,6 +179,7 @@ void PathTrace::render(const RenderWork &render_work)
    * on. */
   {
     const thread_scoped_lock lock(render_cancel_.mutex);
+    render_cancel_.last_work_canceled |= render_cancel_.is_requested;
     render_cancel_.is_rendering = false;
     render_cancel_.condition.notify_one();
   }
@@ -439,11 +443,35 @@ void PathTrace::init_render_buffers(const RenderWork &render_work)
 {
   update_work_buffer_params_if_needed(render_work);
 
+  bool zero_render_buffers = render_work.init_render_buffers;
+
+  /* Continue from the buffers of set_resume_render_buffers(), unless the render was reset since:
+   * then the scheduler initializes the buffers again. */
+  const unique_ptr<RenderBuffers> resume_buffers = std::move(resume_render_buffers_);
+  if (resume_buffers && !render_work.init_render_buffers) {
+    const BufferParams &params = render_state_.effective_big_tile_params;
+    if (resume_buffers->params.width == params.width &&
+        resume_buffers->params.height == params.height &&
+        resume_buffers->params.pass_stride == params.pass_stride)
+    {
+      copy_from_render_buffers(resume_buffers.get());
+      const thread_scoped_lock lock(render_cancel_.mutex);
+      render_cancel_.last_work_canceled = false;
+      return;
+    }
+    LOG_ERROR << "Render buffers to resume from do not match the render tile, ignoring them.";
+    zero_render_buffers = true;
+  }
+
   /* Handle initialization scheduled by the render scheduler. */
-  if (render_work.init_render_buffers) {
+  if (zero_render_buffers) {
     parallel_for_each(path_trace_works_, [&](unique_ptr<PathTraceWork> &path_trace_work) {
       path_trace_work->zero_render_buffers();
     });
+    {
+      const thread_scoped_lock lock(render_cancel_.mutex);
+      render_cancel_.last_work_canceled = false;
+    }
 
     tile_buffer_read();
   }
@@ -518,20 +546,20 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
 
     const double start_time = time_dt();
 
-    uint num_active_pixels = 0;
+    std::atomic<uint> num_active_pixels = 0;
     parallel_for_each(path_trace_works_, [&](unique_ptr<PathTraceWork> &path_trace_work) {
       const uint num_active_pixels_in_work =
           path_trace_work->adaptive_sampling_converge_filter_count_active(
               render_work.adaptive_sampling.threshold, render_work.adaptive_sampling.reset);
       if (num_active_pixels_in_work) {
-        atomic_add_and_fetch_u(&num_active_pixels, num_active_pixels_in_work);
+        num_active_pixels.fetch_add(num_active_pixels_in_work);
       }
     });
 
     render_scheduler_.report_adaptive_filter_time(
         render_work, time_dt() - start_time, is_cancel_requested());
 
-    if (num_active_pixels == 0) {
+    if (num_active_pixels.load() == 0) {
       LOG_DEBUG << "All pixels converged.";
       if (!render_scheduler_.render_work_reschedule_on_converge(render_work)) {
         break;
@@ -541,7 +569,7 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
     else if (did_reschedule_on_idle) {
       break;
     }
-    else if (num_active_pixels < 128 * 128) {
+    else if (num_active_pixels.load() < 128 * 128) {
       /* NOTE: The hardcoded value of 128^2 is more of an empirical value to keep GPU busy so that
        * there is no performance loss from the progressive noise floor feature.
        *
@@ -794,16 +822,13 @@ void PathTrace::update_display(const RenderWork &render_work)
 
   const double start_time = time_dt();
 
-  /* Output drivers read full resolution tiles: skip the reduced resolution start of viewport
-   * renders, they keep the previous full resolution result until then. hdCycles: not the
-   * denoiser upscale (DLSS), the denoised passes have the full resolution and PathTraceTile
-   * scales up the noisy ones. */
-  if (output_driver_ &&
-      render_state_.effective_denoised_big_tile_params.window_width ==
-          big_tile_params_.window_width &&
-      render_state_.effective_denoised_big_tile_params.window_height ==
-          big_tile_params_.window_height)
-  {
+  /* hdCycles: also the reduced resolutions (the start of viewport renders, Pixel Size, denoiser
+   * upscale): PathTraceTile scales the passes up to the tile. Upstream skips them (output
+   * drivers read full resolution tiles there), which never updated a viewport with a Pixel Size
+   * and hid the low resolution start of the viewport's output driver AOVs. Not when this work
+   * wrote the tile through the output driver right before, with the same pixels (100 LPE AOVs
+   * took 0.1-0.3 s to read once more). */
+  if (output_driver_ && !(render_work.tile.write && !tile_manager_.has_multiple_tiles())) {
     LOG_DEBUG << "Invoke buffer update callback.";
 
     const PathTraceTile tile(*this);
@@ -1096,6 +1121,27 @@ void PathTrace::progress_set_status(const string &status, const string &substatu
   }
 }
 
+unique_ptr<RenderBuffers> PathTrace::copy_render_tile_to_host()
+{
+  {
+    const thread_scoped_lock lock(render_cancel_.mutex);
+    if (render_cancel_.last_work_canceled) {
+      return nullptr;
+    }
+  }
+
+  unique_ptr<RenderBuffers> buffers = make_unique<RenderBuffers>(cpu_device_.get());
+  buffers->reset(render_state_.effective_big_tile_params);
+  copy_to_render_buffers(buffers.get());
+  buffers->params.samples = render_scheduler_.get_num_rendered_samples();
+  return buffers;
+}
+
+void PathTrace::set_resume_render_buffers(unique_ptr<RenderBuffers> buffers)
+{
+  resume_render_buffers_ = std::move(buffers);
+}
+
 void PathTrace::copy_to_render_buffers(RenderBuffers *render_buffers)
 {
   parallel_for_each(path_trace_works_,
@@ -1188,6 +1234,16 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
     /* If GPU should be used is not based on file metadata. */
     denoise_params.use_gpu = render_scheduler_.is_denoiser_gpu_used();
 
+    /* hdCycles: the file has only the sockets. The frame, history and view of a temporal denoiser
+     * (DLSS) are those of the frame just rendered, which the session gave the denoiser. */
+    if (denoiser_) {
+      const DenoiseParams &frame_params = denoiser_->get_params();
+      denoise_params.history_id = frame_params.history_id;
+      denoise_params.frame = frame_params.frame;
+      denoise_params.worldtocamera = frame_params.worldtocamera;
+      denoise_params.cameratondc = frame_params.cameratondc;
+    }
+
     /* Re-use the denoiser as much as possible, avoiding possible device re-initialization.
      *
      * It will not conflict with the regular rendering as:
@@ -1198,7 +1254,12 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
 
     /* Number of samples doesn't matter too much, since the samples count pass will be used. */
     render_state_.has_denoised_result = denoiser_->denoise_buffer(
-        full_frame_buffers.params, full_frame_buffers.params, &full_frame_buffers, 0, false);
+        full_frame_buffers.params,
+        full_frame_buffers.params,
+        &full_frame_buffers,
+        0,
+        false,
+        device_scene_->data.integrator.pixel_jitter);
   }
 
   full_frame_state_.render_buffers = &full_frame_buffers;
@@ -1247,6 +1308,37 @@ bool PathTrace::get_render_tile_pixels(const PassAccessor &pass_accessor,
     if (!path_trace_work->get_render_tile_pixels(
             pass_accessor, destination, use_effective_params))
     {
+      success = false;
+    }
+  });
+
+  return success;
+}
+
+bool PathTrace::get_render_tile_pixels(const vector<const PassAccessor *> &accessors,
+                                       const vector<PassAccessor::Destination> &destinations)
+{
+  if (full_frame_state_.render_buffers) {
+    return PassAccessor::get_render_tile_pixels(
+        accessors, destinations, full_frame_state_.render_buffers);
+  }
+
+  if (big_tile_denoise_work_ && render_state_.has_denoised_result) {
+    /* The denoised passes come from another buffer: one by one. */
+    bool success = true;
+    for (size_t i = 0; i < accessors.size(); i++) {
+      success &= get_render_tile_pixels(*accessors[i], destinations[i]);
+    }
+    return success;
+  }
+
+  bool success = true;
+
+  parallel_for_each(path_trace_works_, [&](unique_ptr<PathTraceWork> &path_trace_work) {
+    if (!success) {
+      return;
+    }
+    if (!path_trace_work->get_render_tile_pixels(accessors, destinations)) {
       success = false;
     }
   });
@@ -1313,6 +1405,15 @@ const BufferParams &PathTrace::get_effective_render_tile_params() const
   }
 
   return render_state_.effective_big_tile_params;
+}
+
+const BufferParams &PathTrace::get_effective_denoised_render_tile_params() const
+{
+  if (full_frame_state_.render_buffers) {
+    return full_frame_state_.render_buffers->params;
+  }
+
+  return render_state_.effective_denoised_big_tile_params;
 }
 
 bool PathTrace::has_denoised_result() const

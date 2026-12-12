@@ -12,6 +12,7 @@
 #include "hydra/render_buffer.h"
 #include "hydra/render_delegate.h"
 #include "hydra/session.h"
+#include "hydra/si_observer.h"
 
 #ifdef WITH_HYDRA_DISPLAY_DRIVER
 #  include "hydra/display_driver.h"
@@ -48,8 +49,10 @@
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/utils.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -63,6 +66,21 @@ static HdCyclesRenderPass *activePass = nullptr;
 static std::atomic<HdCyclesRenderCallback> renderCallback = nullptr;
 
 namespace {
+
+/* Point `index` (from 1) of the Halton (2, 3) sequence, in [0, 1). */
+float2 HaltonPoint(const unsigned index)
+{
+  const auto radicalInverse = [](unsigned i, const unsigned base) {
+    float result = 0.0f;
+    float scale = 1.0f;
+    for (; i != 0; i /= base) {
+      scale /= float(base);
+      result += scale * float(i % base);
+    }
+    return result;
+  };
+  return make_float2(radicalInverse(index, 2), radicalInverse(index, 3));
+}
 
 /* Names of the modified sockets of a node. */
 std::string ModifiedSockets(const Node *node)
@@ -232,6 +250,17 @@ bool HdCyclesRenderPass::IsConverged() const
   {
     return false;
   }
+  /* A click, or the focus box, which the whole image follows at an execute. */
+  if (_focusBox != GfVec2i(0) || _renderParam->GetFocus().second != _lastFocusVersion) {
+    return false;
+  }
+  /* New light mix weights, which the next execute shows, and gives to the lights once settled,
+   * or the mix turned on or off. */
+  if (_renderParam->LightMixPending() || _renderParam->LightMixRestartPending() ||
+      _renderParam->lightMixChanged)
+  {
+    return false;
+  }
 
   /* The viewport does not wait for the AOV bindings lock, which the output driver holds for a
    * whole update. husk does: the final write marks the buffers converged under it, so _Execute
@@ -299,13 +328,21 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     const bool denoiseAovsChanged = _renderParam->denoiseAovsChanged.exchange(false);
     // The host's final AOVs render in final frames only (final_aovs.h)
     _renderParam->finalAovs = callback ? FinalAovsVersion() : 0;
+    const bool deepChanged = _renderParam->deepChanged.exchange(false);
+    /* The light mix turned on or off, or a light group added or renamed while it is on (an edit,
+     * which restarts the render anyway). */
+    const bool lightMixChanged = _renderParam->lightMixChanged.exchange(false) ||
+                                 ((_renderParam->sceneChanged || scene->need_reset()) &&
+                                  _renderParam->LightMixGroupsChanged());
     if (_renderParam->GetAovBindings() != aovBindings ||
         _renderParam->finalAovs != _renderParam->syncedFinalAovs ||
         // Need to resync passes when denoising is enabled or disabled to update the pass mode
         // (also of the light groups, which DLSS and the denoiser upscale leave noisy)
         _renderParam->AovDenoiseChanged() ||
         // and for the bake input passes, and the light groups Karma's denoise filter names
-        bakeChanged || denoiseAovsChanged)
+        bakeChanged || denoiseAovsChanged || lightMixChanged ||
+        // and for the deep output passes
+        deepChanged)
     {
       if (_renderParam->SyncAovBindings(aovBindings)) {
         // Every shader writes the primvar AOVs: rebuild the shaders, then export the primvars
@@ -335,20 +372,68 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       }
     }
 
+    /* Houdini's Render Region tool sets the data window in the viewport: NDC of the render
+     * buffers (y up), clamped to them. */
+    GfVec4f region(0.0f, 0.0f, 1.0f, 1.0f);
+    if (_renderParam->IsViewport()) {
+      const GfVec4f ndc = renderDelegate
+                              ->GetRenderSetting(HdCyclesRenderSettingsTokens->dataWindowNDC)
+                              .GetWithDefault<GfVec4f>(region);
+      const GfVec4f clamped(std::max(ndc[0], 0.0f),
+                            std::max(ndc[1], 0.0f),
+                            std::min(ndc[2], 1.0f),
+                            std::min(ndc[3], 1.0f));
+      if (clamped[2] > clamped[0] && clamped[3] > clamped[1]) {
+        region = clamped;
+      }
+    }
+    const bool hasRegion = region != GfVec4f(0.0f, 0.0f, 1.0f, 1.0f);
+
+    /* Click-to-focus: a box around the clicked pixel renders first, until it has the samples of
+     * a quick preview (or is done), then the whole region again. Cycles renders all pixels at
+     * once, so it cannot render the clicked area first within one render like Karma's buckets.
+     * The box's samples are not kept. */
+    const auto [focusPixel, focusVersion] = _renderParam->GetFocus();
+    bool focus = _focusBox != GfVec2i(0);
+    if (focusVersion != _lastFocusVersion) {
+      _lastFocusVersion = focusVersion;
+      focus = _renderParam->IsViewport() && focusPixel.x >= 0 && focusPixel.y >= 0;
+      _renderParam->SetWrittenSamples(make_int2(0, 0), 0);  // Not the last box's
+    }
+    else if (focus) {
+      const auto [writtenSize, writtenSamples] = _renderParam->GetWrittenSamples();
+      focus = !_renderParam->AovBindingsConverged() &&
+              !(writtenSize.x == _focusBox[0] && writtenSize.y == _focusBox[1] &&
+                writtenSamples >= std::min(16, session->params.samples));
+    }
+    _focusBox = GfVec2i(0);
+
     bool displayChanged = false;
     if (renderDelegate->IsDisplaySupported()) {
       /* The display driver draws the first requested color AOV into an OpenGL texture. Houdini
        * draws the environment map of a dome light over AOVs given as textures (its viewport
        * shows only the dome then), so with a dome light the output driver writes that AOV
-       * like the others, as Houdini expects from Karma. */
+       * like the others, as Houdini expects from Karma. Houdini also composites a color texture
+       * without the depth AOV (light guides and the grid drawn over the render), so with depth
+       * bound the output driver writes both. A Render Region or focus box goes there too: the
+       * display driver draws only a render of the whole buffer. So does the light mix, which
+       * adds the light group passes to it. */
       // From the render index: the scene's light state lags one reset behind
+      const HdCyclesSceneIndexObserver *observer = renderDelegate->GetSceneIndexObserver();
       const bool hasDomeLight = !GetRenderIndex()
                                      ->GetSprimSubtree(HdPrimTypeTokens->domeLight,
                                                        SdfPath::AbsoluteRootPath())
-                                     .empty();
+                                     .empty() ||
+                                (observer &&
+                                 !observer->GetPaths(HdPrimTypeTokens->domeLight).empty());
+      const bool hasDepthAov = std::any_of(
+          aovBindings.begin(), aovBindings.end(), [](const HdRenderPassAovBinding &aovBinding) {
+            return aovBinding.aovName == HdAovTokens->depth && aovBinding.renderBuffer;
+          });
       HdRenderPassAovBinding displayAovBinding;
       if (!aovBindings.empty() && aovBindings.front().aovName == HdAovTokens->color &&
-          aovBindings.front().renderBuffer && !hasDomeLight)
+          aovBindings.front().renderBuffer && !hasDomeLight && !hasDepthAov && !hasRegion &&
+          !focus && !_renderParam->lightMixActive)
       {
         displayAovBinding = aovBindings.front();
       }
@@ -361,6 +446,25 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         _renderParam->SetDisplayAovBinding(displayAovBinding);
         // The new target got none of the updates so far (black once the render converged)
         displayChanged = true;
+      }
+    }
+
+    /* A final render whose render settings camera does not exist (husk then sends none) looked
+     * through an identity view with inverted clipping: every image and AOV black. Like Karma,
+     * render through a camera of the scene instead (the first by path), with a warning. */
+    if (!renderPassState->GetCamera() && !_renderParam->IsViewport()) {
+      const SdfPathVector cameras = renderIndex->GetSprimSubtree(HdPrimTypeTokens->camera,
+                                                                 SdfPath::AbsoluteRootPath());
+      if (!cameras.empty()) {
+        renderPassState->SetCamera(static_cast<const HdCamera *>(
+            renderIndex->GetSprim(HdPrimTypeTokens->camera, cameras.front())));
+        const std::string message = "The render camera does not exist: rendering through " +
+                                    cameras.front().GetString();
+        if (_renderParam->AddMaterialWarning("Render camera", message, message)) {
+          TF_WARN("%s", message.c_str());
+          /* husk hides TF warnings, the Cycles log reaches its output. */
+          LOG_WARNING << message;
+        }
       }
     }
 
@@ -409,7 +513,28 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         }
       }
 
-      framing = CameraUtilFraming(GfRect2i(GfVec2i(0), size[0], size[1]));
+      // The Render Region's pixels, y down like the framing's windows
+      GfRect2i dataWindow(GfVec2i(0), size[0], size[1]);
+      if (hasRegion && size[0] > 0 && size[1] > 0) {
+        const int x0 = int(std::floor(region[0] * size[0]));
+        const int x1 = std::max(int(std::ceil(region[2] * size[0])), x0 + 1);
+        const int y0 = int(std::floor((1.0f - region[3]) * size[1]));
+        const int y1 = std::max(int(std::ceil((1.0f - region[1]) * size[1])), y0 + 1);
+        dataWindow = GfRect2i(GfVec2i(x0, y0), x1 - x0, y1 - y0);
+      }
+      // The focus box: half the region's width and height around the click, inside the region
+      if (focus && size[0] > 0 && size[1] > 0) {
+        _focusBox = GfVec2i(std::max(dataWindow.GetWidth() / 2, 1),
+                            std::max(dataWindow.GetHeight() / 2, 1));
+        const int x = std::clamp(focusPixel.x - _focusBox[0] / 2,
+                                 dataWindow.GetMinX(),
+                                 dataWindow.GetMaxX() + 1 - _focusBox[0]);
+        const int y = std::clamp(size[1] - 1 - focusPixel.y - _focusBox[1] / 2,
+                                 dataWindow.GetMinY(),
+                                 dataWindow.GetMaxY() + 1 - _focusBox[1]);
+        dataWindow = GfRect2i(GfVec2i(x, y), _focusBox[0], _focusBox[1]);
+      }
+      framing = CameraUtilFraming(GfRange2f(GfVec2f(0.0f), GfVec2f(size)), dataWindow, 1.0f);
     }
     else {
       // The camera window is conformed to the display window, with non-square pixels
@@ -465,6 +590,39 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         ++scene->integrator->denoise_history_id;
       }
     }
+    /* OptiX temporal denoising and DLSS in final renders: the frame whose result the denoiser
+     * keeps for the next one. With motion blur the motion vectors come from the shutter. */
+    const bool dlssFinal = _renderParam->UseDlssFinal();
+    scene->integrator->denoise_temporal = _renderParam->UseTemporalDenoise() || dlssFinal;
+    scene->integrator->denoise_frame = int(_renderParam->temporalDenoiseFrame);
+    /* DLSS upscaling a final render: every sample of a frame at one sub-pixel offset, which
+     * moves from frame to frame (Halton, 8 x factor^2 phases as NVIDIA advises) so DLSS gathers
+     * the detail of the full resolution over the sequence. From the frame number, so a frame
+     * renders the same alone. The viewport jitters every sample (Integrator::device_update). */
+    if (!_renderParam->IsViewport()) {
+      Integrator *const integrator = scene->integrator;
+      const float factor = integrator->get_denoiser_upscale_factor();
+      const bool jitter = dlssFinal && factor != 1.0f;
+      if (jitter) {
+        const int64_t phases = int64_t(std::ceil(8.0f * factor * factor));
+        const int frame = integrator->denoise_frame == INT_MIN ? 0 : integrator->denoise_frame;
+        /* Same convention as the viewport's: the pixel centre is at +0.5. */
+        const float2 offset = HaltonPoint(unsigned(1 + (frame % phases + phases) % phases)) -
+                              make_float2(0.5f, 0.5f);
+        array<float> sample(2);
+        sample[0] = offset.x;
+        sample[1] = offset.y;
+        integrator->set_custom_pixel_jitter_sample(sample);
+      }
+      integrator->set_use_pixel_jitter(jitter);
+      integrator->set_use_custom_pixel_jitter_sample(jitter);
+      /* Final Upscale Filter: a point at the offset (default), or the pixel filter around it. */
+      const VtValue filter = renderDelegate->GetRenderSetting(
+          HdCyclesRenderSettingsTokens->denoisingDlssFinalUpscaleFilter);
+      integrator->custom_pixel_jitter_filter =
+          (filter.IsHolding<TfToken>() ? filter.UncheckedGet<TfToken>().GetString() :
+                                         filter.GetWithDefault<std::string>("")) == "pixel_filter";
+    }
     /* The interactive motion pass moves the camera from motion[0]: after a cut that is the other
      * camera, after motion blur a shutter sample. Start without camera motion then. */
     const bool interactiveMotion = scene->need_motion() == Scene::MOTION_PASS_INTERACTIVE;
@@ -504,6 +662,8 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     HdCyclesSession::RenderCamera renderCamera;
     renderCamera.perspective = scene->camera->get_camera_type() == CAMERA_PERSPECTIVE;
     renderCamera.nearclip = scene->camera->get_nearclip();
+    renderCamera.farclip = scene->camera->get_farclip();
+    renderCamera.worldToCamera = renderPassState->GetWorldToViewMatrix();
     if (const auto shutter = _renderParam->GetShutterSetting()) {
       renderCamera.shutterOpen = shutter->first;
       renderCamera.shutterClose = shutter->second;
@@ -512,13 +672,41 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       renderCamera.shutterOpen = float(camera->GetShutterOpen());
       renderCamera.shutterClose = float(camera->GetShutterClose());
     }
+    if (const HdCamera *const camera = renderPassState->GetCamera()) {
+      renderCamera.path = camera->GetId();
+    }
     _renderParam->SetRenderCamera(renderCamera);
+
+    /* Light mix weights that settled: the lights sync them, and the render restarts after. Mix
+     * off: the lights back to their own strength. */
+    if (_renderParam->GetLightMix() ? _renderParam->ApplyLightMixScene(scene) :
+                                      _renderParam->ClearLightMixScene())
+    {
+      renderDelegate->ResyncLights();
+    }
 
     // Reset session if the session, scene, camera or AOV bindings changed. The session thread may
     // have updated the scene since the sync changed it (sceneChanged).
     const bool sceneChanged = _renderParam->sceneChanged.exchange(false);
-    const bool reset = scene->need_reset() || sceneChanged ||
-                       settingsVersion != _lastSettingsVersion || displayChanged;
+    /* The session thread loads kernels with the scene unlocked, the update tags it applies still
+     * set: no new change. Resetting for them restarted the render at every redraw until the
+     * kernels loaded (minutes for the first OptiX shader raytrace kernel, e.g. outlines). The
+     * update applies the changes of this execute again after loading. The first three restarts of
+     * a load still happen: without them at the viewport start (a short load of cached kernels)
+     * Houdini did not report edits of the COPs of op: images (houdini:cop_texture_changed). */
+    bool needReset = scene->need_reset();
+    if (!scene->loading_kernels) {
+      _kernelLoadResets = 0;
+    }
+    else if (needReset && ++_kernelLoadResets > 3) {
+      scene->scene_updated_while_loading_kernels = true;
+      needReset = false;
+    }
+    /* The light mix on or off also from the Cycles Light Mixer panel, which bumps no settings
+     * version. */
+    const bool reset = needReset || sceneChanged ||
+                       settingsVersion != _lastSettingsVersion || displayChanged ||
+                       framing.dataWindow != _lastDataWindow || lightMixChanged;
     if (reset) {
       static const bool debugRestart = TfGetenvBool("HD_CYCLES_DEBUG_RESTART", false);
       if (debugRestart) {
@@ -526,14 +714,18 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
             scene, sceneChanged, settingsVersion != _lastSettingsVersion, displayChanged);
       }
       _lastSettingsVersion = settingsVersion;
+      _lastDataWindow = framing.dataWindow;
 
       /* Simplify's Camera and Distance Culling for this camera, again after every sync, which
        * may move objects or change their visibility. Culling only changes when the camera, the
        * objects or the settings did, which all reset. */
       _renderParam->CullObjects(scene);
+      /* Override Lighting Headlight: along this camera, which moved or changed (reset). */
+      _renderParam->UpdateHeadlight(scene);
 
       // Reset convergence state of all render buffers
       _renderParam->ResetConverged();
+      _renderParam->LightMixSceneRendered();
 
       // The buffer holds the data window, placed at its offset in the camera's raster (the
       // display window). The window is the whole buffer: Cycles' window is the part of the
@@ -556,6 +748,14 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       buffer_params.width = buffer_params.window_width;
       buffer_params.height = buffer_params.window_height;
 
+      _renderParam->SetRenderWindow({make_int2(buffer_params.full_x, buffer_params.full_y),
+                                     make_int2(displaySize[0], displaySize[1]),
+                                     _renderParam->IsViewport()});
+
+      // A checkpoint product's interval, and the file to resume from, before the reset applies them
+      if (session->params.background) {
+        _renderParam->UpdateCheckpoint(renderDelegate->GetCheckpointSettings());
+      }
       session->reset(session->params, buffer_params);
       // Background sessions do not restart the clock at a reset (total time per husk frame)
       if (session->params.background) {
@@ -564,6 +764,15 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     }
 
     scene->mutex.unlock();
+
+    /* New light mix weights without a restart: the shown image again from the last passes read.
+     * While the output driver writes, it applies them itself. */
+    if (_renderParam->LightMixPending()) {
+      const auto bindingsLock = _renderParam->TryLockAovBindings();
+      if (bindingsLock.owns_lock()) {
+        WriteLightMix(_renderParam);
+      }
+    }
 
     // Start Cycles render thread if not already running. A background session's thread stops
     // when the render is done: start it again only until the new render is done (restarting a

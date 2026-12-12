@@ -973,7 +973,8 @@ void VolumeManager::initialize_octree(const Scene *scene, Progress &progress)
   /* Loop through the volume objects to initialize their root nodes. */
   for (const Object *object : scene->objects) {
     const Geometry *geom = object->get_geometry();
-    if (!geom->has_volume) {
+    /* Instance arrays are never volumes, see ObjectManager::device_update_flags. */
+    if (!geom->has_volume || object->is_instance_array()) {
       continue;
     }
 
@@ -1101,7 +1102,8 @@ void VolumeManager::update_root_indices(DeviceScene *dscene, const Scene *scene)
   /* Keep track of the root index of the unique octrees. */
   std::map<const Octree *, int> octree_root_indices;
 
-  int *roots = dscene->volume_tree_root_ids.alloc(scene->objects.size());
+  /* Per kernel object row. Instance arrays have no volumes, their rows are not set. */
+  int *roots = dscene->volume_tree_root_ids.alloc(scene->object_manager->get_num_object_rows());
 
   int root_index = 0;
   for (const auto &it : object_octrees_) {
@@ -1227,14 +1229,14 @@ void VolumeManager::update_step_size(const Scene *scene, DeviceScene *dscene, Pr
   }
 
   if (dscene->volume_step_size.need_realloc()) {
-    dscene->volume_step_size.alloc(scene->objects.size());
+    dscene->volume_step_size.alloc(scene->object_manager->get_num_object_rows());
   }
 
   float *volume_step_size = dscene->volume_step_size.data();
 
   for (const Object *object : scene->objects) {
     const Geometry *geom = object->get_geometry();
-    if (!geom->has_volume) {
+    if (!geom->has_volume || object->is_instance_array()) {
       continue;
     }
 
@@ -1269,6 +1271,8 @@ void VolumeManager::device_update(Device *device,
     device->const_copy_to("data", &dscene->data, sizeof(dscene->data));
 
     initialize_octree(scene, progress);
+    /* Shader evaluation reads the per row object tables: upload them if still pending. */
+    scene->object_manager->device_upload_row_tables(dscene);
     build_octree(device, progress);
     flatten_octree(dscene, scene);
 

@@ -203,7 +203,9 @@ static_assert(sizeof(SVMNodePointInfo) % sizeof(uint) == 0);
 struct SVMNodeLightPath {
   NodeLightPath path_type;
   SVMStackOffset out_offset;
-  uint8_t _pad[3];
+  /* NODE_LP_filter_link: the bit of KernelObject::filter_link_bits. */
+  uint8_t filter_bit;
+  uint8_t _pad[2];
 };
 static_assert(alignof(SVMNodeLightPath) <= alignof(uint));
 static_assert(sizeof(SVMNodeLightPath) % sizeof(uint) == 0);
@@ -779,6 +781,27 @@ struct SVMNodeTexImageBox {
 static_assert(alignof(SVMNodeTexImageBox) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexImageBox) % sizeof(uint) == 0);
 
+/* NODE_TEX_PTEX */
+struct SVMNodeTexPtex {
+  int atlas_id;
+  int table_id;
+  int table_width;
+  int num_faces;
+  SVMInputFloat3 missing;
+  SVMInputFloat missing_alpha;
+  float bump_filter_width;
+  uint8_t flags;
+  NodeBumpOffset bump_offset;
+  SVMStackOffset out_offset;
+  SVMStackOffset alpha_offset;
+  /* Triangle mesh type file: the face id attribute holds -(face + 2) on polygon meshes (see
+   * hydra/mesh.cpp) and the sub-face 3 face + corner on subdivided ones, see svm_node_tex_ptex. */
+  uint8_t triangle;
+  uint8_t _pad[3];
+};
+static_assert(alignof(SVMNodeTexPtex) <= alignof(uint));
+static_assert(sizeof(SVMNodeTexPtex) % sizeof(uint) == 0);
+
 /* NODE_TEX_ENVIRONMENT / NODE_TEX_ENVIRONMENT_DERIVATIVE */
 struct SVMNodeTexEnvironment {
   int id;
@@ -1057,7 +1080,8 @@ struct SVMNodeDiffuseBsdfData {
   SVMInputFloat3 color;
   SVMInputFloat roughness;
   SVMStackOffset normal_offset;
-  uint8_t _pad[3];
+  uint8_t energy_compensation;
+  uint8_t _pad[2];
 };
 static_assert(alignof(SVMNodeDiffuseBsdfData) <= alignof(uint));
 static_assert(sizeof(SVMNodeDiffuseBsdfData) % sizeof(uint) == 0);
@@ -1153,6 +1177,23 @@ struct SVMNodeHairBsdfData {
 static_assert(alignof(SVMNodeHairBsdfData) <= alignof(uint));
 static_assert(sizeof(SVMNodeHairBsdfData) % sizeof(uint) == 0);
 
+/* Layered BSDF. */
+struct SVMNodeLayeredBsdfData {
+  SVMInputFloat3 base_color;
+  SVMInputFloat base_roughness;
+  SVMInputFloat diffuse_roughness;
+  SVMInputFloat coat_roughness;
+  SVMInputFloat coat_ior;
+  SVMInputFloat3 coat_tint;
+  SVMInputFloat coat_scatter;
+  SVMStackOffset normal_offset;
+  uint8_t base_metal;
+  uint8_t coat_energy_compensation;
+  uint8_t _pad[1];
+};
+static_assert(alignof(SVMNodeLayeredBsdfData) <= alignof(uint));
+static_assert(sizeof(SVMNodeLayeredBsdfData) % sizeof(uint) == 0);
+
 /* Bssrdf. */
 struct SVMNodeBssrdfData {
   SVMInputFloat3 radius;
@@ -1185,7 +1226,7 @@ struct SVMNodePrincipledBsdfData {
   SVMStackOffset normal_offset;
   SVMStackOffset tangent_offset;
   SVMStackOffset coat_normal_offset;
-  uint8_t _pad[1];
+  uint8_t diffuse_energy_compensation;
   /* Specular. */
   SVMInputFloat3 specular_tint;
   SVMInputFloat specular_ior_level;
@@ -1193,6 +1234,7 @@ struct SVMNodePrincipledBsdfData {
   SVMInputFloat anisotropic_rotation;
   SVMInputFloat retroreflectivity;
   /* Transmission. */
+  SVMInputFloat transmission_roughness;
   SVMInputFloat transmission_dispersion_scale;
   SVMInputFloat transmission_dispersion_abbe_number;
   /* Emission. */
@@ -1216,6 +1258,11 @@ struct SVMNodePrincipledBsdfData {
   SVMInputFloat thin_film_ior;
   /* Thin wall. */
   SVMInputInt thin_wall;
+  /* Metal as a physical conductor of MaterialX's artistic_ior. */
+  uint8_t metallic_artistic_ior;
+  /* Coat tint as a constant tint of the layers below (MaterialX), not a path length absorption. */
+  uint8_t coat_constant_tint;
+  uint8_t _pad[2];
 };
 static_assert(alignof(SVMNodePrincipledBsdfData) <= alignof(uint));
 static_assert(sizeof(SVMNodePrincipledBsdfData) % sizeof(uint) == 0);
@@ -1233,6 +1280,9 @@ struct SVMNodeOpenPBRBsdfData {
   SVMInputFloat specular_roughness;
   SVMInputFloat specular_roughness_anisotropy;
   SVMInputFloat specular_ior;
+  SVMInputFloat specular_haze;
+  SVMInputFloat specular_haze_spread;
+  SVMInputFloat specular_retroreflectivity;
   /* Transmission */
   SVMInputFloat transmission_weight;
   SVMInputFloat3 transmission_color;
@@ -1260,6 +1310,7 @@ struct SVMNodeOpenPBRBsdfData {
   SVMInputFloat thin_film_thickness;
   SVMInputFloat thin_film_ior;
   /* Emission */
+  SVMInputFloat emission_weight;
   SVMInputFloat emission_luminance;
   SVMInputFloat3 emission_color;
   /* Geometry */
@@ -1306,6 +1357,7 @@ struct SVMNodeBevel {
   SVMStackOffset normal_offset;
   SVMStackOffset out_offset;
   uint8_t _pad[1];
+  uint trace_set_mask;
 };
 static_assert(alignof(SVMNodeBevel) <= alignof(uint));
 static_assert(sizeof(SVMNodeBevel) % sizeof(uint) == 0);
@@ -1320,6 +1372,7 @@ struct SVMNodeAmbientOcclusion {
   SVMStackOffset out_ao_offset;
   SVMStackOffset out_color_offset;
   uint8_t _pad[3];
+  uint trace_set_mask;
 };
 static_assert(alignof(SVMNodeAmbientOcclusion) <= alignof(uint));
 static_assert(sizeof(SVMNodeAmbientOcclusion) % sizeof(uint) == 0);
@@ -1337,6 +1390,7 @@ struct SVMNodeRaycast {
   SVMStackOffset hit_distance_offset;
   SVMStackOffset hit_position_offset;
   SVMStackOffset hit_normal_offset;
+  uint trace_set_mask;
 };
 static_assert(alignof(SVMNodeRaycast) <= alignof(uint));
 static_assert(sizeof(SVMNodeRaycast) % sizeof(uint) == 0);

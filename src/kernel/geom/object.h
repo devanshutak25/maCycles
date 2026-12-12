@@ -35,18 +35,19 @@ ccl_device_inline Transform object_fetch_transform(KernelGlobals kg,
                                                    enum ObjectTransform type)
 {
   if (type == OBJECT_INVERSE_TRANSFORM) {
-    return kernel_data_fetch(objects, object).itfm;
+    return kernel_object_row(object).itfm;
   }
-  return kernel_data_fetch(objects, object).tfm;
+  return kernel_object_row(object).tfm;
 }
 
-/* Object to world space transformation for motion vectors */
+/* Object to world space transformation for motion vectors, by the row's motion_pass_offset (not
+ * OBJECT_MOTION_PASS_NONE). */
 
 ccl_device_inline Transform object_fetch_motion_pass_transform(KernelGlobals kg,
-                                                               const int object,
+                                                               const uint motion_pass_offset,
                                                                enum ObjectVectorTransform type)
 {
-  const int offset = object * OBJECT_MOTION_PASS_SIZE + (int)type;
+  const uint offset = motion_pass_offset * OBJECT_MOTION_PASS_SIZE + (uint)type;
   return kernel_data_fetch(object_motion_pass, offset);
 }
 
@@ -57,9 +58,9 @@ ccl_device_inline Transform object_fetch_transform_motion(KernelGlobals kg,
                                                           const int object,
                                                           const float time)
 {
-  const uint motion_offset = kernel_data_fetch(objects, object).motion_offset;
+  const uint motion_offset = kernel_object_row(object).motion_offset;
   const ccl_global DecomposedTransform *motion = &kernel_data_fetch(object_motion, motion_offset);
-  const int num_steps = kernel_data_fetch(objects, object).num_tfm_steps;
+  const int num_steps = kernel_object(object).num_tfm_steps;
 
   Transform tfm;
   transform_motion_array_interpolate(&tfm, motion, num_steps, time);
@@ -220,6 +221,43 @@ ccl_device_inline bool object_negative_scale_applied(const uint object_flag)
   return ((object_flag & SD_OBJECT_NEGATIVE_SCALE) && (object_flag & SD_OBJECT_TRANSFORM_APPLIED));
 }
 
+#ifdef __TRACE_SETS__
+/* Trace set mask for a local query, 0 where the BVH cannot filter by set: a CPU device on BVH2
+ * (with CUDA/HIP, the BVH2 debug layout or no Embree) keeps the old local queries, as the GPUs
+ * without trace sets do, so the halves of a multi-device render agree. */
+
+ccl_device_inline uint bvh_trace_set_mask(KernelGlobals kg, const uint trace_set_mask)
+{
+#  ifdef __KERNEL_OPTIX__
+  (void)kg;
+  return trace_set_mask;
+#  elif defined(__EMBREE__)
+  /* Same test as scene_intersect_local's choice between Embree and BVH2. */
+  return kernel_data.device_bvh ? trace_set_mask : 0u;
+#  else
+  (void)kg;
+  (void)trace_set_mask;
+  return 0u;
+#  endif
+}
+#endif
+
+/* SSS trace set mask: subsurface sees the members of these sets and the object itself,
+ * 0 = only the object itself. */
+
+ccl_device_inline uint object_sss_trace_set(KernelGlobals kg, const int object)
+{
+#ifdef __TRACE_SETS__
+  return kernel_data.bvh.have_trace_sets ?
+             bvh_trace_set_mask(kg, kernel_data_fetch(object_trace_sets, object).y) :
+             0u;
+#else
+  (void)kg;
+  (void)object;
+  return 0u;
+#endif
+}
+
 /* Transform direction vector from object to world space */
 
 ccl_device_inline void object_dir_transform(KernelGlobals kg,
@@ -280,8 +318,8 @@ ccl_device_inline float3 object_color(KernelGlobals kg, const int object)
     return make_float3(0.0f, 0.0f, 0.0f);
   }
 
-  const ccl_global KernelObject *kobject = &kernel_data_fetch(objects, object);
-  return make_float3(kobject->color[0], kobject->color[1], kobject->color[2]);
+  const ccl_global KernelObjectRow *krow = &kernel_object_row(object);
+  return make_float3(krow->color[0], krow->color[1], krow->color[2]);
 }
 
 /* Alpha of the object */
@@ -292,7 +330,7 @@ ccl_device_inline float object_alpha(KernelGlobals kg, const int object)
     return 0.0f;
   }
 
-  return kernel_data_fetch(objects, object).alpha;
+  return kernel_object_row(object).alpha;
 }
 
 /* Pass ID number of object */
@@ -303,7 +341,7 @@ ccl_device_inline float object_pass_id(KernelGlobals kg, const int object)
     return 0.0f;
   }
 
-  return kernel_data_fetch(objects, object).pass_id;
+  return kernel_object(object).pass_id;
 }
 
 /* Light-group of object. */
@@ -314,7 +352,7 @@ ccl_device_inline int object_lightgroup(KernelGlobals kg, const int object)
     return LIGHTGROUP_NONE;
   }
 
-  return kernel_data_fetch(objects, object).lightgroup;
+  return kernel_object(object).lightgroup;
 }
 
 /* Per object random number for shader variation */
@@ -325,7 +363,7 @@ ccl_device_inline float object_random_number(KernelGlobals kg, const int object)
     return 0.0f;
   }
 
-  return kernel_data_fetch(objects, object).random_number;
+  return kernel_object_row(object).random_number;
 }
 
 /* Particle ID from which this object was generated */
@@ -336,7 +374,7 @@ ccl_device_inline int object_particle_id(KernelGlobals kg, const int object)
     return 0;
   }
 
-  return kernel_data_fetch(objects, object).particle_index;
+  return kernel_object(object).particle_index;
 }
 
 /* Generated texture coordinate on surface from where object was instanced */
@@ -347,7 +385,7 @@ ccl_device_inline float3 object_dupli_generated(KernelGlobals kg, const int obje
     return make_float3(0.0f, 0.0f, 0.0f);
   }
 
-  const ccl_global KernelObject *kobject = &kernel_data_fetch(objects, object);
+  const ccl_global KernelObject *kobject = &kernel_object(object);
   return make_float3(
       kobject->dupli_generated[0], kobject->dupli_generated[1], kobject->dupli_generated[2]);
 }
@@ -360,7 +398,7 @@ ccl_device_inline float3 object_dupli_uv(KernelGlobals kg, const int object)
     return make_float3(0.0f, 0.0f, 0.0f);
   }
 
-  const ccl_global KernelObject *kobject = &kernel_data_fetch(objects, object);
+  const ccl_global KernelObject *kobject = &kernel_object(object);
   return make_float3(kobject->dupli_uv[0], kobject->dupli_uv[1], 0.0f);
 }
 
@@ -372,8 +410,8 @@ ccl_device_inline float object_volume_density(KernelGlobals kg, const int object
     return 1.0f;
   }
 
-  if (kernel_data_fetch(objects, object).primitive_type & PRIMITIVE_TRIANGLE) {
-    return kernel_data_fetch(objects, object).mesh_volume.volume_density;
+  if (kernel_object(object).primitive_type & PRIMITIVE_TRIANGLE) {
+    return kernel_object(object).mesh_volume.volume_density;
   }
 
   return 1.0f;
@@ -394,7 +432,7 @@ ccl_device_inline float object_cryptomatte_id(KernelGlobals kg, const int object
     return 0.0f;
   }
 
-  return kernel_data_fetch(objects, object).cryptomatte_object;
+  return kernel_object(object).cryptomatte_object;
 }
 
 ccl_device_inline float object_cryptomatte_asset_id(KernelGlobals kg, const int object)
@@ -403,7 +441,7 @@ ccl_device_inline float object_cryptomatte_asset_id(KernelGlobals kg, const int 
     return 0;
   }
 
-  return kernel_data_fetch(objects, object).cryptomatte_asset;
+  return kernel_object(object).cryptomatte_asset;
 }
 
 /* Particle data from which object was instanced */

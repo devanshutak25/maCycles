@@ -29,6 +29,8 @@ OSL_CLOSURE_STRUCT_BEGIN(OrenNayarDiffuseBSDF, oren_nayar_diffuse_bsdf)
   OSL_CLOSURE_STRUCT_MEMBER(OrenNayarDiffuseBSDF, VECTOR, packed_float3, N, nullptr)
   OSL_CLOSURE_STRUCT_MEMBER(OrenNayarDiffuseBSDF, VECTOR, packed_float3, albedo, nullptr)
   OSL_CLOSURE_STRUCT_MEMBER(OrenNayarDiffuseBSDF, FLOAT, float, roughness, nullptr)
+  /* Inverted so that the zero default of an omitted keyword keeps the compensation. */
+  OSL_CLOSURE_STRUCT_MEMBER(OrenNayarDiffuseBSDF, INT, int, no_energy_compensation, "no_energy_compensation")
 OSL_CLOSURE_STRUCT_END(OrenNayarDiffuseBSDF, oren_nayar_diffuse_bsdf)
 
 OSL_CLOSURE_STRUCT_BEGIN(BurleyDiffuseBSDF, burley_diffuse_bsdf)
@@ -117,6 +119,8 @@ OSL_CLOSURE_STRUCT_BEGIN(GeneralizedSchlickBSDF, generalized_schlick_bsdf)
   OSL_CLOSURE_STRUCT_MEMBER(GeneralizedSchlickBSDF, FLOAT, float, inv_abbe, "inv_abbe")
   OSL_CLOSURE_STRUCT_MEMBER(
       GeneralizedSchlickBSDF, FLOAT, float, retroreflectivity, "retroreflectivity")
+  OSL_CLOSURE_STRUCT_MEMBER(
+      GeneralizedSchlickBSDF, FLOAT, float, reflection_alpha, "reflection_alpha")
 OSL_CLOSURE_STRUCT_END(GeneralizedSchlickBSDF, generalized_schlick_bsdf)
 
 OSL_CLOSURE_STRUCT_BEGIN(ThinGlass, thin_glass)
@@ -193,6 +197,19 @@ OSL_CLOSURE_STRUCT_BEGIN(SheenBSDF, sheen_bsdf)
   OSL_CLOSURE_STRUCT_MEMBER(SheenBSDF, VECTOR, packed_float3, albedo, nullptr)
   OSL_CLOSURE_STRUCT_MEMBER(SheenBSDF, FLOAT, float, roughness, nullptr)
 OSL_CLOSURE_STRUCT_END(SheenBSDF, sheen_bsdf)
+
+OSL_CLOSURE_STRUCT_BEGIN(LayeredBSDF, layered_bsdf)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, VECTOR, packed_float3, N, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, VECTOR, packed_float3, base_color, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, INT, int, base_metal, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, FLOAT, float, base_roughness, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, FLOAT, float, diffuse_roughness, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, FLOAT, float, coat_roughness, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, FLOAT, float, coat_ior, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, VECTOR, packed_float3, coat_tint, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, FLOAT, float, coat_scatter, nullptr)
+  OSL_CLOSURE_STRUCT_MEMBER(LayeredBSDF, INT, int, coat_energy_compensation, nullptr)
+OSL_CLOSURE_STRUCT_END(LayeredBSDF, layered_bsdf)
 
 OSL_CLOSURE_STRUCT_BEGIN(DiffuseToon, diffuse_toon)
   OSL_CLOSURE_STRUCT_MEMBER(DiffuseToon, VECTOR, packed_float3, N, nullptr)

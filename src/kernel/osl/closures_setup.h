@@ -15,6 +15,7 @@
 
 #include "kernel/geom/object.h"
 
+#include "kernel/osl/strings.h"
 #include "kernel/osl/types.h"
 
 CCL_NAMESPACE_BEGIN
@@ -143,7 +144,8 @@ ccl_device void osl_closure_oren_nayar_diffuse_bsdf_setup(
   const float3 N = safe_normalize_fallback(closure->N, sd->N);
   const Spectrum closure_weight = rgb_to_spectrum(weight * closure->albedo);
   const Spectrum color = rgb_to_spectrum(closure->albedo);
-  bsdf_oren_nayar_setup(sd, N, closure_weight, closure->roughness, color);
+  bsdf_oren_nayar_setup(
+      sd, N, closure_weight, closure->roughness, color, !closure->no_energy_compensation);
 }
 
 ccl_device void osl_closure_burley_diffuse_bsdf_setup(
@@ -387,8 +389,9 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
   bsdf->T = closure->T;
   bsdf->retroreflectivity = closure->retroreflectivity;
 
-  const bool beckmann = closure->distribution == make_string("beckmann", 14712237670914973463ull);
-  const bool multiggx = closure->distribution == make_string("multi_ggx", 16842698693386468366ull);
+  const bool beckmann = closure->distribution == DeviceStrings::u_beckmann;
+  const bool multiggx = (closure->distribution == DeviceStrings::u_multi_ggx) ||
+                        (closure->distribution == DeviceStrings::u_ggx);
 
   fresnel->thin_film = {closure->thinfilm_thickness, closure->thinfilm_ior, 1.0f};
   fresnel->tint = {rgb_to_spectrum(closure->reflection_tint),
@@ -443,13 +446,14 @@ ccl_device void osl_closure_conductor_bsdf_setup(KernelGlobals kg,
   bool preserve_energy = false;
 
   /* Beckmann */
-  if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
+  if (closure->distribution == DeviceStrings::u_beckmann) {
     sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf, sd);
   }
   /* GGX (either single- or multi-scattering) */
   else {
     sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
-    preserve_energy = (closure->distribution == make_string("multi_ggx", 16842698693386468366ull));
+    preserve_energy = ((closure->distribution == DeviceStrings::u_multi_ggx) ||
+                       (closure->distribution == DeviceStrings::u_ggx));
   }
 
   fresnel->thin_film.thickness = closure->thinfilm_thickness;
@@ -536,7 +540,7 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
   bool preserve_energy = false;
 
   /* Beckmann */
-  if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
+  if (closure->distribution == DeviceStrings::u_beckmann) {
     if (has_reflection && has_transmission) {
       sd->runtime_flag |= bsdf_microfacet_beckmann_glass_setup(bsdf, sd);
     }
@@ -559,7 +563,8 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
       sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
     }
 
-    preserve_energy = (closure->distribution == make_string("multi_ggx", 16842698693386468366ull));
+    preserve_energy = ((closure->distribution == DeviceStrings::u_multi_ggx) ||
+                       (closure->distribution == DeviceStrings::u_ggx));
   }
 
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
@@ -582,6 +587,13 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
     adjust_thin_film_ior_at_backface(fresnel->thin_film.ior, bsdf->ior);
   }
   bsdf_microfacet_setup_fresnel_generalized_schlick(kg, bsdf, sd->wi, fresnel, preserve_energy);
+  /* Refraction of a glass split by its roughness: reflection_alpha is the reflection's. */
+  if (closure->reflection_alpha > 0.0f && has_transmission && !has_reflection &&
+      closure->exponent < 0.0f)
+  {
+    microfacet_split_glass_refraction_scale(
+        kg, bsdf, sd->wi, fresnel, sqrtf(closure->reflection_alpha));
+  }
 
   if (layer_albedo != nullptr) {
     if (has_reflection && !has_transmission) {
@@ -638,6 +650,7 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
                                                      tint,
                                                      rgb_to_spectrum(weight),
                                                      valid_reflection_N,
+                                                     closure->alpha,
                                                      closure->alpha,
                                                      closure->ior,
                                                      closure->retroreflectivity,
@@ -710,7 +723,7 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
   bsdf->retroreflectivity = closure->retroreflectivity;
 
   /* Beckmann */
-  if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
+  if (closure->distribution == DeviceStrings::u_beckmann) {
     if (closure->refract == 1) {
       sd->runtime_flag |= bsdf_microfacet_beckmann_refraction_setup(bsdf);
     }
@@ -722,7 +735,7 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
     }
   }
   /* Ashikhmin-Shirley */
-  else if (closure->distribution == make_string("ashikhmin_shirley", 11318482998918370922ull)) {
+  else if (closure->distribution == DeviceStrings::u_ashikhmin_shirley) {
     sd->runtime_flag |= bsdf_ashikhmin_shirley_setup(bsdf, sd);
   }
   /* GGX (either single- or multi-scattering) */
@@ -737,7 +750,9 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
       sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
     }
 
-    if (closure->distribution == make_string("multi_ggx", 16842698693386468366ull)) {
+    if ((closure->distribution == DeviceStrings::u_multi_ggx) ||
+        (closure->distribution == DeviceStrings::u_ggx))
+    {
       /* Since there's no dedicated color input, the weight is the best we got. */
       bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(weight));
     }
@@ -790,13 +805,14 @@ ccl_device void osl_closure_microfacet_f82_tint_setup(
   bool preserve_energy = false;
 
   /* Beckmann */
-  if (closure->distribution == make_string("beckmann", 14712237670914973463ull)) {
+  if (closure->distribution == DeviceStrings::u_beckmann) {
     sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf, sd);
   }
   /* GGX (either single- or multi-scattering) */
   else {
     sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
-    preserve_energy = (closure->distribution == make_string("multi_ggx", 16842698693386468366ull));
+    preserve_energy = ((closure->distribution == DeviceStrings::u_multi_ggx) ||
+                       (closure->distribution == DeviceStrings::u_ggx));
   }
 
   fresnel->f0 = rgb_to_spectrum(closure->f0);
@@ -935,6 +951,35 @@ ccl_device void osl_closure_sheen_bsdf_setup(KernelGlobals kg,
   if (layer_albedo) {
     *layer_albedo = spectrum_to_rgb(albedo);
   }
+}
+
+/* Layered BSDF, set up like the SVM node. The stack is opaque: the layer albedo stays 1. */
+ccl_device void osl_closure_layered_bsdf_setup(KernelGlobals /*kg*/,
+                                               ccl_private ShaderData *sd,
+                                               const PathRayVisibility /*path_visibility*/,
+                                               const uint32_t /*path_flag*/,
+                                               const float3 weight,
+                                               const ccl_private LayeredBSDFClosure *closure,
+                                               float3 * /*layer_albedo*/)
+{
+  ccl_private LayeredBsdf *bsdf = (ccl_private LayeredBsdf *)bsdf_alloc(
+      sd, sizeof(LayeredBsdf), rgb_to_spectrum(weight));
+  if (!bsdf) {
+    return;
+  }
+
+  bsdf->N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
+  sd->runtime_flag |= bsdf_layered_setup(bsdf,
+                                         sd->wi,
+                                         rgb_to_spectrum(closure->base_color),
+                                         closure->base_metal != 0,
+                                         closure->base_roughness,
+                                         closure->diffuse_roughness,
+                                         closure->coat_roughness,
+                                         closure->coat_ior,
+                                         rgb_to_spectrum(closure->coat_tint),
+                                         closure->coat_scatter,
+                                         closure->coat_energy_compensation != 0);
 }
 
 ccl_device void osl_closure_diffuse_toon_setup(KernelGlobals kg,
@@ -1144,16 +1189,16 @@ ccl_device void osl_closure_bssrdf_setup(KernelGlobals /*kg*/,
                                          float3 * /*layer_albedo*/)
 {
   ClosureType type;
-  if (closure->method == make_string("burley", 186330084368958868ull)) {
+  if (closure->method == DeviceStrings::u_burley) {
     type = CLOSURE_BSSRDF_BURLEY_ID;
   }
-  else if (closure->method == make_string("random_walk", 11360609267673527222ull)) {
+  else if (closure->method == DeviceStrings::u_random_walk) {
     type = CLOSURE_BSSRDF_RANDOM_WALK_ID;
   }
-  else if (closure->method == make_string("random_walk_skin", 3096325052680726300ull)) {
+  else if (closure->method == DeviceStrings::u_random_walk_skin) {
     type = CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID;
   }
-  else if (closure->method == make_string("random_walk_legacy", 3162086485308246001ull)) {
+  else if (closure->method == DeviceStrings::u_random_walk_legacy) {
     type = CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID;
   }
   else {
@@ -1346,7 +1391,7 @@ ccl_device void osl_closure_hair_huang_setup(KernelGlobals kg,
     const KernelCurve kcurve = kernel_data_fetch(curves, sd->prim);
     const int k0 = kcurve.first_key + PRIMITIVE_UNPACK_SEGMENT(sd->type);
     const int k1 = k0 + 1;
-    const int position_offset = kernel_data_fetch(objects, sd->object).position_offset;
+    const int position_offset = kernel_object(sd->object).position_offset;
     const float radius = mix(kernel_data_fetch(curve_keys, position_offset + k0).w,
                              kernel_data_fetch(curve_keys, position_offset + k1).w,
                              sd->u);

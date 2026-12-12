@@ -19,7 +19,7 @@ if(pxr_FOUND)
   # USD
   set(USD_INCLUDE_DIR ${PXR_INCLUDE_DIRS})
   set(USD_INCLUDE_DIRS ${PXR_INCLUDE_DIRS})
-  set(USD_LIBRARIES ar geomUtil hd hdGp hdsi hgi hgiGL usd usdImaging usdGeom usdLux)
+  set(USD_LIBRARIES ar geomUtil hd hdGp hdsi hgi hgiGL sdr usd usdImaging usdGeom usdLux)
   if(TARGET hdMtlx)
     list(APPEND USD_LIBRARIES hdMtlx)
   endif()

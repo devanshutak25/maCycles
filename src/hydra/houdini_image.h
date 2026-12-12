@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2026 Blender Foundation
+/* SPDX-FileCopyrightText: 2026 Devanshu Tak
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -15,6 +15,11 @@ namespace HdCycles {
  * when their COP node changed, named by their content. Other file names, and files that fail to
  * convert, are returned as they are. */
 std::string ResolveHoudiniImage(const std::string &filename);
+
+/* The "swrap" texture option of a .rat file (black, clamp, periodic or mirror; Karma's
+ * texture:swrap), read from the header, or "" for other files and files without it. The TIFF
+ * copy of ResolveHoudiniImage() does not keep it. */
+std::string HoudiniImageWrap(const std::string &filename);
 
 /* Convert the op: images again on the next call, also unchanged COP nodes (time dependent ones
  * keep their version on frame changes). */

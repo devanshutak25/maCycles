@@ -6,6 +6,8 @@
 
 #include <atomic>
 
+#include <OpenImageIO/filesystem.h>
+
 #include "graph/node.h"
 #include "scene/background.h"
 #include "scene/bake.h"
@@ -31,6 +33,7 @@ static const char *ATTR_PASSES_COUNT = "cycles.passes.count";
 static const char *ATTR_PASS_SOCKET_PREFIX_FORMAT = "cycles.passes.%d.";
 static const char *ATTR_BUFFER_SOCKET_PREFIX = "cycles.buffer.";
 static const char *ATTR_DENOISE_SOCKET_PREFIX = "cycles.denoise.";
+static const char *ATTR_HOST_DATA = "cycles.host_data";
 
 /* Global counter of ToleManager object instances. */
 static std::atomic<uint64_t> g_instance_index = 0;
@@ -163,10 +166,14 @@ static bool node_socket_from_image_spec_atttributes(Node *node,
       return true;
     }
 
-    case SocketType::STRING:
+    case SocketType::STRING: {
       /* TODO(sergey): Avoid construction of `ustring` by using `string_view` in the Node API. */
-      node->set(socket, ustring(image_spec.get_string_attribute(attr_name, "")));
+      /* Empty strings are not stored. Read them back as the default `ustring()`: `ustring("")`
+       * compares unequal to it, so resumed passes would never match the render passes. */
+      const string value = image_spec.get_string_attribute(attr_name, "");
+      node->set(socket, value.empty() ? ustring() : ustring(value));
       return true;
+    }
 
     case SocketType::INT:
       node->set(socket, image_spec.get_int_attribute(attr_name, 0));
@@ -627,7 +634,8 @@ void TileManager::finish_write_tiles()
 
 bool TileManager::read_full_buffer_from_disk(const string_view filename,
                                              RenderBuffers *buffers,
-                                             DenoiseParams *denoise_params)
+                                             DenoiseParams *denoise_params,
+                                             string *host_data)
 {
   unique_ptr<ImageInput> in(ImageInput::open(filename));
   if (!in) {
@@ -647,6 +655,10 @@ bool TileManager::read_full_buffer_from_disk(const string_view filename,
     return false;
   }
 
+  if (host_data) {
+    *host_data = image_spec.get_string_attribute(ATTR_HOST_DATA, "");
+  }
+
   const int num_channels = in->spec().nchannels;
   if (!in->read_image(0, 0, 0, num_channels, TypeDesc::FLOAT, buffers->buffer.data())) {
     LOG_ERROR << "Error reading pixels from the tile file " << in->geterror();
@@ -655,6 +667,50 @@ bool TileManager::read_full_buffer_from_disk(const string_view filename,
 
   if (!in->close()) {
     LOG_ERROR << "Error closing tile file " << in->geterror();
+    return false;
+  }
+
+  return true;
+}
+
+bool TileManager::write_full_buffer_to_disk(const string_view filename,
+                                            const RenderBuffers &buffers,
+                                            const DenoiseParams &denoise_params,
+                                            const string_view host_data)
+{
+  ImageSpec image_spec;
+  if (!configure_image_spec_from_buffer(&image_spec, buffers.params) ||
+      !node_to_image_spec_atttributes(&image_spec, &denoise_params, ATTR_DENOISE_SOCKET_PREFIX))
+  {
+    LOG_ERROR << "Error configuring image specification for " << filename;
+    return false;
+  }
+  if (!host_data.empty()) {
+    image_spec.attribute(ATTR_HOST_DATA, host_data);
+  }
+
+  /* Always EXR: the name may have any extension (a host's own checkpoint naming). Reading
+   * detects the format from the file content then. */
+  const string temp_filename = string(filename) + ".tmp";
+  unique_ptr<ImageOutput> out = ImageOutput::create("openexr");
+  if (!out || !out->open(temp_filename, image_spec)) {
+    LOG_ERROR << "Error opening full buffer file " << temp_filename;
+    return false;
+  }
+
+  const bool written = out->write_image(TypeDesc::FLOAT, buffers.buffer.data());
+  if (!written) {
+    LOG_ERROR << "Error writing full buffer file " << out->geterror();
+  }
+  if (!out->close() || !written) {
+    path_remove(temp_filename);
+    return false;
+  }
+
+  string error;
+  if (!OIIO::Filesystem::rename(temp_filename, string(filename), error)) {
+    LOG_ERROR << "Error renaming full buffer file to " << filename << ": " << error;
+    path_remove(temp_filename);
     return false;
   }
 

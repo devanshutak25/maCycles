@@ -188,17 +188,19 @@ class OIDNDenoiseContext {
         continue;
       }
       const BufferPass *noisy_pass = buffer_params_.find_pass(
-          pass.type, PassMode::NOISY, pass.lightgroup);
+          pass.type, PassMode::NOISY, pass.lightgroup, pass.lpe);
       if (noisy_pass == nullptr ||
           (noisy_pass->offset == PASS_UNUSED && noisy_pass->get_info().is_written))
       {
         LOG_DFATAL << "Missing noisy pass " << pass_type_as_string(pass.type) << " of light group "
-                   << pass.lightgroup;
+                   << pass.lightgroup << " " << pass.lpe;
         return false;
       }
       OIDNPass oidn_color_pass(*noisy_pass, "color");
-      /* Read the way the denoised pass is read: with or without the color. */
-      oidn_color_pass.include_albedo = pass.include_albedo;
+      /* Read with the color, which the pass accessor divides out of the denoised pass. Without it
+       * a light pass has no coverage at silhouettes, which the albedo and normal have, and OIDN
+       * adds halos there. */
+      oidn_color_pass.include_albedo = true;
       OIDNPass oidn_output_pass(pass, "output");
       if (!denoise_pass(oidn_color_pass, oidn_output_pass)) {
         return false;

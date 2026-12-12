@@ -27,6 +27,9 @@ class HdCyclesOutputDriver final : public CCL_NS::OutputDriver {
   bool read_render_tile(const Tile &tile) override;
 
   void update_render_buffers(const Tile &tile, bool final);
+  // The light mix into the shown beauty (`data`), keeping the passes read for WriteLightMix
+  void update_light_mix(
+      const Tile &tile, CCL_NS::int2 offset, bool final, float *data, size_t channels);
   // The viewport depth with 0 for the background, Karma's pixel samples as a count
   void convert_units(const PXR_NS::HdRenderPassAovBinding &aovBinding,
                      const Tile &tile,
@@ -39,8 +42,18 @@ class HdCyclesOutputDriver final : public CCL_NS::OutputDriver {
   std::mutex _bakeMeshMutex;
   BakeMesh _bakeMesh;
   BakeSettings _bakeMeshSettings;
-  // Time of the last progressive viewport update of the AOVs that are not displayed
+  // Time of the last progressive viewport update of the AOVs that are not displayed, or of the
+  // last batch render update of all AOVs
   double _aovsUpdateTime = 0.0;
+  // How long the last batch render update of all AOVs took
+  double _aovsUpdateCost = 0.0;
+  // The light mix weights version last checked for unknown group names
+  unsigned int _lightMixWarned = 0;
 };
+
+/* The viewport light mix (rm78): the shown color AOV again from the last passes the output driver
+ * read, with the current weights, for weights changed after the last update. The caller holds
+ * the AOV bindings lock. */
+void WriteLightMix(HdCyclesSession *session);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

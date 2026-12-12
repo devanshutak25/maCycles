@@ -45,6 +45,9 @@ KERNEL_STRUCT_MEMBER(path, uint8_t, mnee, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER(path, int, mnee_shadow_state, KERNEL_FEATURE_MNEE)
 /* Majorant volume optical depth. */
 KERNEL_STRUCT_MEMBER(path, float, optical_depth, KERNEL_FEATURE_PATH_TRACING)
+/* Deep output slot the light of this path goes to, DEEP_SLOT_NONE for none
+ * (film/deep_passes.h). */
+KERNEL_STRUCT_MEMBER(path, uint16_t, deep_slot, KERNEL_FEATURE_DEEP)
 /* Multiple importance sampling
  * The PDF of BSDF sampling at the last scatter point, which is at ray distance
  * zero and distance. Note that transparency and volume attenuation increase
@@ -87,6 +90,12 @@ KERNEL_STRUCT_MEMBER(path,
                      PackedSpectrum,
                      light_mult_glossy_weight,
                      KERNEL_FEATURE_LIGHT_MULTIPLIERS)
+/* Light path expression automaton state (LPE_STATE_DEAD: no expression can match any more), and
+ * the weight of the event classes picked so far (film/lpe.h). */
+KERNEL_STRUCT_MEMBER(path, uint16_t, lpe_state, KERNEL_FEATURE_LPE)
+KERNEL_STRUCT_MEMBER(path, PackedSpectrum, lpe_weight, KERNEL_FEATURE_LPE)
+/* The LpeEventKind the last surface bounce picked (lpe_light_multiplier). */
+KERNEL_STRUCT_MEMBER(path, uint8_t, lpe_kind, KERNEL_FEATURE_LPE)
 /* Denoising. */
 KERNEL_STRUCT_MEMBER(path,
                      SpectrumCompressedOnGPU,
@@ -95,6 +104,10 @@ KERNEL_STRUCT_MEMBER(path,
 /* Shader sorting. */
 /* TODO: compress as uint16? or leave out entirely and recompute key in sorting code? */
 KERNEL_STRUCT_MEMBER(path, uint32_t, shader_sort_key, KERNEL_FEATURE_PATH_TRACING)
+/* Rays the path traced, and its indirect ones, written to the ray count passes when it ends
+ * (write_ray_count). */
+KERNEL_STRUCT_MEMBER(path, uint16_t, num_rays, KERNEL_FEATURE_RAY_COUNT)
+KERNEL_STRUCT_MEMBER(path, uint16_t, num_indirect_rays, KERNEL_FEATURE_RAY_COUNT)
 KERNEL_STRUCT_END(path)
 
 /************************************** Ray ***********************************/

@@ -1,0 +1,204 @@
+/* SPDX-FileCopyrightText: 2026 hdCycles contributors
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#include "testing/testing.h"
+
+#include "scene/film.h"
+
+CCL_NAMESPACE_BEGIN
+
+/* One event, the way the kernel takes it. */
+static uint lpe_walk(const LpeTables &tables, const uint state, const int kind, const int tag = 0)
+{
+  if (state == LPE_STATE_DEAD) {
+    return state;
+  }
+  const int cls = (kind * tables.num_tags() + tag) * tables.num_labels;
+  return tables.transition[state * tables.num_classes() + cls];
+}
+
+/* The pass offsets written in a state. */
+static vector<int> lpe_offsets(const LpeTables &tables, const uint state)
+{
+  vector<int> offsets;
+  if (state != LPE_STATE_DEAD) {
+    const uint2 range = tables.rule_range[state];
+    for (uint i = range.x; i < range.x + range.y; i++) {
+      offsets.push_back(tables.rule[i].x);
+    }
+    std::sort(offsets.begin(), offsets.end());
+  }
+  return offsets;
+}
+
+TEST(scene_lpe, fold)
+{
+  LpeTables tables;
+  lpe_compile({{ustring("C<RD>L"), 10},
+               {ustring("C<RD>.+L"), 20},
+               {ustring("C.*<L.'key'>"), 30},
+               {ustring("CDL"), 40},
+               {ustring("C.*O"), 50}},
+              tables);
+  ASSERT_NE(tables.start, LPE_STATE_DEAD);
+  EXPECT_EQ(tables.num_rules, 5);
+  ASSERT_EQ(tables.tags.size(), 1);
+  EXPECT_EQ(tables.tags[0], ustring("key"));
+  EXPECT_EQ(tables.num_classes(), LPE_EVENT_NUM * 2);
+  const int key = 1;
+
+  const uint rd = lpe_walk(tables, tables.start, LPE_EVENT_RD);
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, rd, LPE_EVENT_L, key)),
+            vector<int>({10, 30, 40}));
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, rd, LPE_EVENT_L)), vector<int>({10, 40}));
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, rd, LPE_EVENT_O)), vector<int>({50}));
+
+  /* D is RD or TD, not RG. */
+  const uint td = lpe_walk(tables, tables.start, LPE_EVENT_TD);
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, td, LPE_EVENT_L)), vector<int>({40}));
+  const uint rg = lpe_walk(tables, tables.start, LPE_EVENT_RG);
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, rg, LPE_EVENT_L)), vector<int>());
+
+  /* Indirect. */
+  const uint rd_rg = lpe_walk(tables, rd, LPE_EVENT_RG);
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, rd_rg, LPE_EVENT_L, key)), vector<int>({20, 30}));
+  const uint rd_v = lpe_walk(tables, rd, LPE_EVENT_V);
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, rd_v, LPE_EVENT_L)), vector<int>({20}));
+
+  /* A path no expression can match any more is dead, and stays dead. */
+  LpeTables direct;
+  lpe_compile({{ustring("C<RD>L"), 0}}, direct);
+  const uint dead = lpe_walk(direct, direct.start, LPE_EVENT_RG);
+  EXPECT_EQ(dead, LPE_STATE_DEAD);
+  EXPECT_EQ(lpe_walk(direct, dead, LPE_EVENT_L), LPE_STATE_DEAD);
+}
+
+TEST(scene_lpe, prefix)
+{
+  LpeTables tables;
+  lpe_compile({{ustring("unoccluded;C<RD>L"), 4}, {ustring("C<RD>L"), 8}}, tables);
+  ASSERT_EQ(tables.num_rules, 2);
+  const uint state = lpe_walk(tables, lpe_walk(tables, tables.start, LPE_EVENT_RD), LPE_EVENT_L);
+  const uint2 range = tables.rule_range[state];
+  ASSERT_EQ(range.y, 2);
+  int flags = 0;
+  for (uint i = range.x; i < range.x + range.y; i++) {
+    flags |= (tables.rule[i].x == 4) ? tables.rule[i].y : 0;
+  }
+  EXPECT_EQ(flags, LPE_RULE_UNOCCLUDED);
+
+  /* `holdout;` (or `holdouts;`) shifts the flags. */
+  LpeTables holdout;
+  lpe_compile({{ustring("holdout;C.*[LO]"), 4}, {ustring("holdouts;unoccluded;CDL"), 8}},
+              holdout);
+  ASSERT_EQ(holdout.num_rules, 2);
+  const uint lit = lpe_walk(holdout, lpe_walk(holdout, holdout.start, LPE_EVENT_RD), LPE_EVENT_L);
+  const uint2 lit_range = holdout.rule_range[lit];
+  ASSERT_EQ(lit_range.y, 2);
+  flags = 0;
+  for (uint i = lit_range.x; i < lit_range.x + lit_range.y; i++) {
+    flags |= holdout.rule[i].y << (holdout.rule[i].x == 8 ? 4 : 0);
+  }
+  EXPECT_EQ(flags, LPE_RULE_HOLDOUT | (LPE_RULE_HOLDOUT_UNOCCLUDED << 4));
+  EXPECT_TRUE(lpe_is_unoccluded(ustring("holdout;unoccluded;CDL")));
+  EXPECT_FALSE(lpe_is_unoccluded(ustring("holdout;CDL")));
+  EXPECT_TRUE(lpe_is_holdout(ustring("holdouts;unoccluded;CDL")));
+  EXPECT_FALSE(lpe_is_holdout(ustring("unoccluded;CDL")));
+
+  /* The holdout coverage rule is in the state after the camera event. */
+  LpeTables coverage;
+  lpe_compile({{ustring("holdoutcoverage;C"), 4}, {ustring("holdout;C.*[LO]"), 8}}, coverage);
+  ASSERT_EQ(coverage.num_rules, 2);
+  const uint2 start_range = coverage.rule_range[coverage.start];
+  ASSERT_EQ(start_range.y, 1);
+  EXPECT_EQ(coverage.rule[start_range.x].x, 4);
+  EXPECT_EQ(coverage.rule[start_range.x].y, LPE_RULE_HOLDOUT_COVERAGE);
+}
+
+/* Albedo and background events reach only the expressions that name A or B (s60: `C<RD>.*` took
+ * the albedos and the background coverage too; Karma's does not). */
+TEST(scene_lpe, named_a_b)
+{
+  LpeTables tables;
+  lpe_compile({{ustring("C<RD>.*"), 4},
+               {ustring("C<RD>A"), 8},
+               {ustring("C<RD>'A'L"), 12},
+               {ustring("C.*B"), 16}},
+              tables);
+  ASSERT_EQ(tables.num_rules, 4);
+  /* The pass offsets an A or B write reaches after RD (the kernel's shifted rule mask). */
+  const auto named = [&](const int kind) {
+    const uint state = lpe_walk(tables, lpe_walk(tables, tables.start, LPE_EVENT_RD), kind);
+    const uint2 range = tables.rule_range[state];
+    int offsets = 0;
+    for (uint i = range.x; i < range.x + range.y; i++) {
+      if (tables.rule[i].y & (LPE_RULE_NORMAL << LPE_RULE_NAMED_SHIFT)) {
+        offsets |= 1 << (tables.rule[i].x / 4);
+      }
+    }
+    return offsets;
+  };
+  EXPECT_EQ(named(LPE_EVENT_A), 1 << 2);
+  EXPECT_EQ(named(LPE_EVENT_B), 1 << 4);
+  for (const int2 &rule : tables.rule) {
+    EXPECT_TRUE(rule.y & LPE_RULE_NORMAL);
+  }
+}
+
+TEST(scene_lpe, errors)
+{
+  LpeTables tables;
+  vector<string> errors;
+  lpe_compile({{ustring("C<RD"), 0},
+               {ustring("shadow;C.*L"), 3},
+               {ustring("!C<TG>*B"), 6},
+               {ustring("CL"), 9}},
+              tables,
+              &errors);
+  /* One entry per expression, empty when it compiled. */
+  ASSERT_EQ(errors.size(), 4);
+  EXPECT_FALSE(errors[0].empty());
+  EXPECT_FALSE(errors[1].empty());
+  EXPECT_TRUE(errors[2].empty());
+  EXPECT_TRUE(errors[3].empty());
+  EXPECT_EQ(tables.num_rules, 2);
+  /* `!X` is accumulated as X. */
+  const uint tg = lpe_walk(tables, tables.start, LPE_EVENT_TG);
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, lpe_walk(tables, tg, LPE_EVENT_TG), LPE_EVENT_B)),
+            vector<int>({6}));
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, tables.start, LPE_EVENT_B)), vector<int>({6}));
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, tg, LPE_EVENT_L)), vector<int>());
+  EXPECT_EQ(lpe_offsets(tables, lpe_walk(tables, tables.start, LPE_EVENT_L)), vector<int>({9}));
+
+  /* Nothing valid: no tables, the path starts dead. */
+  lpe_compile({{ustring("C<RD"), 0}}, tables);
+  EXPECT_EQ(tables.start, LPE_STATE_DEAD);
+  EXPECT_TRUE(tables.transition.empty());
+}
+
+/* Above the cap: left out, one error each. */
+TEST(scene_lpe, cap)
+{
+  vector<std::pair<ustring, int>> lpes;
+  for (int i = 0; i <= LPE_MAX_RULES; i++) {
+    lpes.emplace_back(ustring("C<RD>L"), 3 * i);
+  }
+  LpeTables tables;
+  vector<string> errors;
+  lpe_compile(lpes, tables, &errors);
+  EXPECT_EQ(tables.num_rules, LPE_MAX_RULES);
+  ASSERT_EQ(errors.size(), LPE_MAX_RULES + 1);
+  EXPECT_TRUE(errors[LPE_MAX_RULES - 1].empty());
+  EXPECT_FALSE(errors[LPE_MAX_RULES].empty());
+}
+
+TEST(scene_lpe, quoted_tags)
+{
+  EXPECT_EQ(lpe_quoted_tags(ustring("C<RD>'wall'.*<L.'key light'>")),
+            vector<ustring>({ustring("wall"), ustring("key light")}));
+  EXPECT_EQ(lpe_quoted_tags(ustring("C.*L")), vector<ustring>());
+  EXPECT_EQ(lpe_quoted_tags(ustring("C.*<L.'open")), vector<ustring>());
+}
+
+CCL_NAMESPACE_END

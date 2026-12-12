@@ -7,6 +7,8 @@
 #include "hydra/geometry.inl"
 #include "hydra/util.h"
 #include "scene/pointcloud.h"
+#include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
 #include "util/color.h"
 #include "util/colorspace.h"
 #include "util/hash.h"
@@ -33,6 +35,9 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
     (opacities)
     ((radianceSphericalHarmonicsCoefficients, "radiance:sphericalHarmonicsCoefficients"))
     ((radianceSphericalHarmonicsDegree, "radiance:sphericalHarmonicsDegree"))
+    ((gsplatRelight, "cycles:gsplat:relight"))
+    ((gsplatEmission, "cycles:gsplat:emission"))
+    ((gsplatAlbedo, "gsplat_albedo"))
 );
 // clang-format on
 
@@ -111,7 +116,7 @@ HdDirtyBits HdCyclesPoints::GetInitialDirtyBitsMask() const
 {
   HdDirtyBits bits = HdCyclesGeometry::GetInitialDirtyBitsMask();
   bits |= HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths |
-          HdChangeTracker::DirtyPrimvar;
+          HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals;
   return bits;
 }
 
@@ -121,12 +126,20 @@ HdDirtyBits HdCyclesPoints::_PropagateDirtyBits(HdDirtyBits bits) const
   if (bits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths)) {
     bits |= HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths;
   }
+  /* Splats export the primvars (gsplat_albedo) the material reads only in the primvar update. */
+  if (_gaussianSplats && (bits & HdChangeTracker::DirtyMaterialId)) {
+    bits |= HdChangeTracker::DirtyPrimvar;
+  }
 
   return bits;
 }
 
 void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
 {
+  /* Normals edits only dirty the normals; PopulatePrimvars reads them (oriented discs, shaders). */
+  if (dirtyBits & HdChangeTracker::DirtyNormals) {
+    dirtyBits |= HdChangeTracker::DirtyPrimvar;
+  }
   /* An attribute-only edit (age and life, the lifetime) changes no socket, so Sync would not tag
    * the geometry. It needs no BVH update, like a mesh's. */
   const auto tagAttributeEdit = [&]() {
@@ -135,6 +148,9 @@ void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     }
   };
   if (_gaussianSplats) {
+    if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
+      UpdateRelightShader(sceneDelegate);
+    }
     /* The splat data are primvars ("positions" is not Hydra's points). */
     if (dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyPoints |
                      HdChangeTracker::DirtyWidths))
@@ -147,6 +163,29 @@ void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     }
     tagAttributeEdit();
     return;
+  }
+
+  const PointShapeType shape = _geom->traced_point_shape();
+  /* Karma's Width Scale is a constant primvar, whose edits only dirty the primvars. */
+  if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
+    const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(
+        GetPrim(sceneDelegate, GetId()).dataSource);
+    const float widthScale = KarmaWidthScale(primvars);
+    if (widthScale != _widthScale) {
+      _widthScale = widthScale;
+      dirtyBits |= HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths;
+    }
+    /* Karma's Render Points As of the object, else of the render settings. */
+    static const TfToken pointStyle("karma:object:point_style");
+    VtValue style = ReadPrimvar(primvars, pointStyle);
+    if (style.IsEmpty()) {
+      style = _session->GetKarmaPointStyle();
+    }
+    const HdInterpolation normals = ReadPrimvarInterpolation(primvars, HdTokens->normals);
+    _geom->set_point_shape(
+        KarmaPointShape(style,
+                        normals == HdInterpolationVertex || normals == HdInterpolationVarying,
+                        GetId()));
   }
 
   if (dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths)) {
@@ -173,6 +212,16 @@ void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   if (dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyPrimvar)) {
     PopulatePointRandom(sceneDelegate);
     PopulateLifetime(sceneDelegate);
+  }
+  /* A new shape is a new Embree geometry type, and Embree copies the normals of oriented discs:
+   * rebuild, with the geometry tagged modified (an attribute edit alone builds no BVH).
+   * shortcut: rebuild on every primvar edit of oriented discs; refit if that is slow. */
+  rebuild |= _geom->traced_point_shape() != shape;
+  if (shape == POINT_DISC_ORIENTED &&
+      (dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals)))
+  {
+    rebuild = true;
+    _geom->tag_modified();
   }
   tagAttributeEdit();
 }
@@ -302,12 +351,14 @@ void HdCyclesPoints::PopulateWidths(HdSceneDelegate *sceneDelegate)
   const VtValue value = ReadPrimvar(primvars, HdTokens->widths);
   const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->widths);
 
+  /* Times Karma's Width Scale. */
+  const float halfScale = 0.5f * _widthScale;
   if (!value.IsHolding<VtFloatArray>()) {
     /* Without widths, width 1 like Karma and Storm. */
     if (!value.IsEmpty()) {
       TF_WARN("Invalid widths data for %s", GetId().GetText());
     }
-    std::fill_n(_geom->get_radius_for_write(), _geom->num_points(), 0.5f);
+    std::fill_n(_geom->get_radius_for_write(), _geom->num_points(), halfScale);
     return;
   }
 
@@ -315,7 +366,7 @@ void HdCyclesPoints::PopulateWidths(HdSceneDelegate *sceneDelegate)
   float *radius = _geom->get_radius_for_write();
 
   if (interpolation == HdInterpolationConstant && !widths.empty()) {
-    const float constantRadius = widths[0] * 0.5f;
+    const float constantRadius = widths[0] * halfScale;
 
     for (size_t i = 0; i < _geom->num_points(); ++i) {
       radius[i] = constantRadius;
@@ -324,12 +375,12 @@ void HdCyclesPoints::PopulateWidths(HdSceneDelegate *sceneDelegate)
   else if (widths.size() == _geom->num_points()) {
     /* Vertex, or varying which is the same for points. */
     for (size_t i = 0; i < _geom->num_points(); ++i) {
-      radius[i] = widths[i] * 0.5f;
+      radius[i] = widths[i] * halfScale;
     }
   }
   else {
     TF_WARN("Invalid widths data for %s", GetId().GetText());
-    std::fill_n(radius, _geom->num_points(), 0.5f);
+    std::fill_n(radius, _geom->num_points(), halfScale);
   }
 }
 
@@ -368,7 +419,13 @@ void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       AttributeStandard std = PrimvarStandard(primvars, primvarName, uvName);
-      if (primvarName == HdTokens->normals && interpolation.first == HdInterpolationVertex) {
+      /* Oriented discs face their normals, varying ones too. */
+      const bool discNormals = primvarName == HdTokens->normals &&
+                               _geom->get_point_shape() == POINT_DISC_ORIENTED &&
+                               interpolation.first == HdInterpolationVarying;
+      if ((primvarName == HdTokens->normals && interpolation.first == HdInterpolationVertex) ||
+          discNormals)
+      {
         std = ATTR_STD_VERTEX_NORMAL;
       }
       else if (std == ATTR_STD_VERTEX_COLOR && interpolation.first == HdInterpolationConstant) {
@@ -381,8 +438,14 @@ void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       // Skip attributes that are not needed
-      const std::vector<ustring> names = RequestedPrimvarNames(
+      std::vector<ustring> names = RequestedPrimvarNames(
           _geom, scene, primvars, primvarName, std);
+      const ustring ownName(primvarName.GetString());
+      if (std == ATTR_STD_VERTEX_NORMAL && _geom->get_point_shape() == POINT_DISC_ORIENTED &&
+          std::find(names.begin(), names.end(), ownName) == names.end())
+      {
+        names.push_back(ownName);
+      }
       if (names.empty()) {
         continue;
       }
@@ -390,7 +453,6 @@ void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
         value = PrimvarAsFloat2(value); /* Cycles stores UVs as float2. */
       }
 
-      const ustring ownName(primvarName.GetString());
       for (const ustring &name : names) {
         ApplyPrimvars(_geom->attributes,
                       name,
@@ -404,7 +466,83 @@ void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
 
 Shader *HdCyclesPoints::GetDefaultShader(Scene *scene) const
 {
-  return _gaussianSplats ? scene->default_gsplat : HdCyclesGeometry::GetDefaultShader(scene);
+  if (_gaussianSplats) {
+    return _relight && _relitShader ? _relitShader : scene->default_gsplat;
+  }
+  return HdCyclesGeometry::GetDefaultShader(scene);
+}
+
+void HdCyclesPoints::Finalize(HdRenderParam *renderParam)
+{
+  HdCyclesGeometry::Finalize(renderParam);
+  if (_relitShader) {
+    const SceneLock lock(renderParam);
+    auto *const session = static_cast<HdCyclesSession *>(renderParam);
+    if (!session->keep_nodes) {
+      session->DeleteNode(_relitShader);
+    }
+    _relitShader = nullptr;
+  }
+}
+
+/* Relighting (primvars:cycles:gsplat:relight): splats lit by the scene's lights, their albedo
+ * (gsplat_albedo, view independent) into a Diffuse BSDF, plus their captured radiance times
+ * primvars:cycles:gsplat:emission as emission. Replaces the default splat shader, not a bound
+ * material. Relit splats are hit stochastically, they are not depth peeled. */
+void HdCyclesPoints::UpdateRelightShader(HdSceneDelegate *sceneDelegate)
+{
+  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(
+      GetPrim(sceneDelegate, GetId()).dataSource);
+  const bool relight =
+      VtValue::Cast<bool>(ReadPrimvar(primvars, _tokens->gsplatRelight)).GetWithDefault(false);
+  const float emission = std::max(
+      VtValue::Cast<float>(ReadPrimvar(primvars, _tokens->gsplatEmission)).GetWithDefault(0.0f),
+      0.0f);
+  if (relight == _relight && (!relight || emission == _relightEmission)) {
+    return;
+  }
+
+  Scene *const scene = (Scene *)_geom->get_owner();
+  Shader *const oldDefault = GetDefaultShader(scene);
+  if (relight) {
+    if (!_relitShader) {
+      _relitShader = scene->create_node<Shader>();
+      _relitShader->name = GetId().GetString() + ":gsplat_relight";
+    }
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    AttributeNode *albedo = graph->create_node<AttributeNode>();
+    albedo->set_attribute(ustring(_tokens->gsplatAlbedo.GetString()));
+    DiffuseBsdfNode *diffuse = graph->create_node<DiffuseBsdfNode>();
+    graph->connect(albedo->output("Color"), diffuse->input("Color"));
+    ShaderOutput *surface = diffuse->output("BSDF");
+    if (emission > 0.0f) {
+      AttributeNode *radiance = graph->create_node<AttributeNode>();
+      radiance->set_attribute(ustring("radiance"));
+      EmissionNode *emit = graph->create_node<EmissionNode>();
+      emit->set_strength(emission);
+      graph->connect(radiance->output("Color"), emit->input("Color"));
+      AddClosureNode *add = graph->create_node<AddClosureNode>();
+      graph->connect(surface, add->input("Closure1"));
+      graph->connect(emit->output("Emission"), add->input("Closure2"));
+      surface = add->output("Closure");
+    }
+    graph->connect(surface, graph->output()->input("Surface"));
+    _relitShader->set_graph(std::move(graph));
+    _relitShader->tag_update(scene);
+  }
+  _relight = relight;
+  _relightEmission = emission;
+
+  /* Without a bound material, the geometry uses the new default now (a material binding picks it
+   * in HdCyclesGeometry::Sync). */
+  Shader *const newDefault = GetDefaultShader(scene);
+  const array<Node *> &used = _geom->get_used_shaders();
+  if (used.size() == 1 && used[0] == oldDefault && newDefault != oldDefault) {
+    array<Node *> usedShaders(1);
+    usedShaders[0] = newDefault;
+    newDefault->tag_used(scene);
+    _geom->set_used_shaders(usedShaders);
+  }
 }
 
 /* USD ParticleField3DGaussianSplat: linear opacities and scales, (real, imaginary) orientations,
@@ -523,6 +661,26 @@ void HdCyclesPoints::PopulateGaussianSplats(HdSceneDelegate *sceneDelegate)
     }
   };
   fillBase(ReadSplatFloat(primvars, _tokens->opacities), attr_base->data_for_write<float4>());
+  /* View independent albedo for relighting: the DC term only, decoded like the radiance and back
+   * in scene linear (the authored display color for the display color path), at most 1. Only when
+   * a shader reads it and no primvar of that name is authored. */
+  const ustring albedoName(_tokens->gsplatAlbedo.GetString());
+  if (_geom->need_attribute((Scene *)_geom->get_owner(), albedoName) &&
+      ReadPrimvar(primvars, _tokens->gsplatAlbedo).IsEmpty())
+  {
+    const Transform rec709ToScene = transform_inverse(sceneToRec709);
+    const float4 *base = attr_base->data<float4>();
+    packed_float3 *albedo = _geom->attributes.add(albedoName, TypeColor, ATTR_ELEMENT_VERTEX)
+                                ->data_for_write<packed_float3>();
+    for (size_t i = 0; i < n; ++i) {
+      float3 linear = color_srgb_to_linear_v3(
+          saturate(make_float3(base[i]) * 0.28209479177387814f + make_float3(0.5f)));
+      if (!sceneIsRec709) {
+        linear = transform_direction(&rec709ToScene, linear);
+      }
+      albedo[i] = saturate(linear);
+    }
+  }
   fillScale(ReadSplatFloat3(primvars, _tokens->scales),
             attr_scale->data_for_write<packed_float3>());
   fillRotation(ReadSplatOrientations(primvars), attr_rotation->data_for_write<Quaternion>());

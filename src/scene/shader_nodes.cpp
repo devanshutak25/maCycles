@@ -4,6 +4,7 @@
 
 #include "shader_nodes.h"
 
+#include "kernel/closure/volume_util.h"
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/types.h"
 #include "kernel/types.h"
@@ -11,6 +12,7 @@
 #include "scene/constant_fold.h"
 #include "scene/film.h"
 #include "scene/image.h"
+#include "scene/image_ptex.h"
 #include "scene/image_sky.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
@@ -351,6 +353,7 @@ ShaderNode *ImageTextureNode::clone(ShaderGraph *graph) const
 {
   ImageTextureNode *node = graph->create_node<ImageTextureNode>(*this);
   node->handle = handle;
+  node->ptex_table_handle = ptex_table_handle;
   return node;
 }
 
@@ -429,31 +432,79 @@ void ImageTextureNode::cull_tiles(Scene *scene, ShaderGraph *graph)
   tiles.steal_data(new_tiles);
 }
 
-void ImageTextureNode::attributes(Shader *shader, AttributeRequestSet *attributes)
+bool ImageTextureNode::is_ptex() const
 {
 #ifdef WITH_PTEX
+  return string_endswith(string_to_lower(filename.string()), ".ptx");
+#else
+  return false;
+#endif
+}
+
+void ImageTextureNode::attributes(Shader *shader, AttributeRequestSet *attributes)
+{
   /* todo: avoid loading other texture coordinates when using ptex,
    * and hide texture coordinate socket in the UI */
-  if (shader->has_surface_link() && string_endswith(filename, ".ptx")) {
+  if (shader->has_surface_link() && is_ptex()) {
     /* ptex */
     attributes->add(ATTR_STD_PTEX_FACE_ID);
     attributes->add(ATTR_STD_PTEX_UV);
   }
-#endif
 
   ShaderNode::attributes(shader, attributes);
 }
 
 ShaderNodeType ImageTextureNode::shader_node_type() const
 {
+  if (is_ptex()) {
+    return NODE_TEX_PTEX;
+  }
   if (projection != NODE_IMAGE_PROJ_BOX) {
     return NODE_TEX_IMAGE;
   }
   return NODE_TEX_IMAGE_BOX;
 }
 
+#ifdef WITH_PTEX
+/* Ptex atlas + face table images, shared by the SVM and OSL compilers. */
+static void ptex_add_images(ImageTextureNode &node, ImageManager *image_manager)
+{
+  if (!node.handle.empty()) {
+    return;
+  }
+  /* No UDIM tiles, no texture cache. Cubic (and smart, cubic in the kernel) reads two texels
+   * past the sample, so its atlas has a two texel border. */
+  ImageParams params = node.image_params();
+  params.extension = EXTENSION_EXTEND;
+  const int border = (params.interpolation == INTERPOLATION_CUBIC ||
+                      params.interpolation == INTERPOLATION_SMART) ?
+                         2 :
+                         1;
+  node.handle = image_manager->add_image(
+      make_unique<PtexImageLoader>(node.get_filename().string(), PtexImageLoader::ATLAS, border),
+      params,
+      false);
+
+  ImageParams table_params;
+  table_params.interpolation = INTERPOLATION_CLOSEST;
+  table_params.extension = EXTENSION_EXTEND;
+  table_params.colorspace = u_colorspace_data;
+  node.ptex_table_handle = image_manager->add_image(
+      make_unique<PtexImageLoader>(node.get_filename().string(), PtexImageLoader::TABLE, border),
+      table_params,
+      false);
+}
+#endif
+
 void ImageTextureNode::update_images(const SVMCompiler &compiler)
 {
+#ifdef WITH_PTEX
+  if (is_ptex()) {
+    ptex_add_images(*this, compiler.scene->image_manager.get());
+    return;
+  }
+#endif
+
   if (handle.empty()) {
     ImageManager *image_manager = compiler.scene->image_manager.get();
     const bool use_cache = image_manager->get_use_texture_cache();
@@ -478,6 +529,8 @@ void ImageTextureNode::update_images(const SVMCompiler &compiler)
   }
 }
 
+static NodeBumpOffset shader_bump_to_node_bump_offset(ShaderBump bump);
+
 void ImageTextureNode::compile(SVMCompiler &compiler)
 {
   ShaderInput *vector_in = input("Vector");
@@ -488,6 +541,37 @@ void ImageTextureNode::compile(SVMCompiler &compiler)
   /* All tiles have the same metadata. */
   const ImageMetaData metadata = handle.metadata(compiler.progress);
   const bool compress_as_srgb = metadata.is_compressible_as_srgb;
+
+  if (is_ptex()) {
+    /* Ptex needs no texture coordinates: the Vector input is ignored. */
+    uint flags = compress_as_srgb ? NODE_IMAGE_COMPRESS_AS_SRGB : 0;
+    if (!alpha_out->links.empty() &&
+        !(ColorSpaceManager::colorspace_is_data(colorspace) ||
+          alpha_type == IMAGE_ALPHA_CHANNEL_PACKED ||
+          alpha_type == IMAGE_ALPHA_AUTO_SCENE_LINEAR || alpha_type == IMAGE_ALPHA_IGNORE))
+    {
+      flags |= NODE_IMAGE_ALPHA_UNASSOCIATE;
+    }
+    /* A table that failed to load gives 0 faces: the Missing color everywhere. */
+    const ImageMetaData table = ptex_table_handle.metadata(compiler.progress);
+    compiler.add_node(this,
+                      NODE_TEX_PTEX,
+                      SVMNodeTexPtex{
+                          .atlas_id = handle.kernel_id(),
+                          .table_id = ptex_table_handle.kernel_id(),
+                          .table_width = std::max(int(table.width), 1),
+                          .num_faces = int(table.width * table.height),
+                          .missing = compiler.input_float3("Missing"),
+                          .missing_alpha = compiler.input_float("Missing Alpha"),
+                          .bump_filter_width = bump_filter_width,
+                          .flags = uint8_t(flags),
+                          .bump_offset = shader_bump_to_node_bump_offset(bump),
+                          .out_offset = compiler.output("Color"),
+                          .alpha_offset = compiler.output("Alpha"),
+                          .triangle = uint8_t(table.ptex_triangle),
+                      });
+    return;
+  }
 
   const SVMStackOffset vector_offset = tex_mapping.compile_begin(compiler, vector_in, this);
   uint flags = 0;
@@ -543,7 +627,24 @@ void ImageTextureNode::compile(OSLCompiler &compiler)
 
   tex_mapping.compile(compiler);
 
-  if (handle.empty()) {
+  if (is_ptex()) {
+    /* Same images and lookup as NODE_TEX_PTEX, done by the shader (projection "ptex"). */
+#ifdef WITH_PTEX
+    ptex_add_images(*this, compiler.scene->image_manager.get());
+#endif
+    const ImageMetaData table = ptex_table_handle.metadata(*compiler.progress);
+    compiler.parameter_texture("ptex_table", ptex_table_handle);
+    compiler.parameter("ptex_table_width", std::max(int(table.width), 1));
+    /* A table that failed to load gives 0 faces: the Missing color everywhere. */
+    compiler.parameter("ptex_num_faces", int(table.width * table.height));
+    compiler.parameter("ptex_triangle", int(table.ptex_triangle));
+    compiler.parameter("bump_offset",
+                       (bump == SHADER_BUMP_DX) ? "dx" :
+                       (bump == SHADER_BUMP_DY) ? "dy" :
+                                                  "center");
+    compiler.parameter("bump_filter_width", bump_filter_width);
+  }
+  else if (handle.empty()) {
     cull_tiles(compiler.scene, compiler.current_graph);
     ImageManager *image_manager = compiler.scene->image_manager.get();
     const bool use_cache = image_manager->get_use_texture_cache();
@@ -573,7 +674,12 @@ void ImageTextureNode::compile(OSLCompiler &compiler)
                                    alpha_type == IMAGE_ALPHA_AUTO_SCENE_LINEAR ||
                                    alpha_type == IMAGE_ALPHA_IGNORE);
 
-  compiler.parameter(this, "projection");
+  if (is_ptex()) {
+    compiler.parameter("projection", "ptex");
+  }
+  else {
+    compiler.parameter(this, "projection");
+  }
   compiler.parameter(this, "projection_blend");
   compiler.parameter("compress_as_srgb", compress_as_srgb);
   compiler.parameter("ignore_alpha", alpha_type == IMAGE_ALPHA_IGNORE);
@@ -2289,8 +2395,8 @@ NODE_DEFINE(MetallicBsdfNode)
 
   static NodeEnum distribution_enum;
   distribution_enum.insert("beckmann", CLOSURE_BSDF_MICROFACET_BECKMANN_ID);
-  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_GGX_ID);
-  distribution_enum.insert("multi_ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
+  distribution_enum.insert("single_ggx", CLOSURE_BSDF_MICROFACET_GGX_ID);
+  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
   SOCKET_ENUM(
       distribution, "Distribution", distribution_enum, CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
 
@@ -2395,9 +2501,9 @@ NODE_DEFINE(GlossyBsdfNode)
 
   static NodeEnum distribution_enum;
   distribution_enum.insert("beckmann", CLOSURE_BSDF_MICROFACET_BECKMANN_ID);
-  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_GGX_ID);
+  distribution_enum.insert("single_ggx", CLOSURE_BSDF_MICROFACET_GGX_ID);
   distribution_enum.insert("ashikhmin_shirley", CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID);
-  distribution_enum.insert("multi_ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
+  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
   SOCKET_ENUM(distribution, "Distribution", distribution_enum, CLOSURE_BSDF_MICROFACET_GGX_ID);
 
   SOCKET_IN_VECTOR(tangent, "Tangent", zero_float3(), SocketType::LINK_TANGENT);
@@ -2480,8 +2586,8 @@ NODE_DEFINE(GlassBsdfNode)
 
   static NodeEnum distribution_enum;
   distribution_enum.insert("beckmann", CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID);
-  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
-  distribution_enum.insert("multi_ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
+  distribution_enum.insert("single_ggx", CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
+  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
   SOCKET_ENUM(
       distribution, "Distribution", distribution_enum, CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
 
@@ -2577,7 +2683,7 @@ NODE_DEFINE(RefractionBsdfNode)
 
   static NodeEnum distribution_enum;
   distribution_enum.insert("beckmann", CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID);
-  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID);
+  distribution_enum.insert("single_ggx", CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID);
   SOCKET_ENUM(
       distribution, "Distribution", distribution_enum, CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID);
 
@@ -2707,6 +2813,9 @@ NODE_DEFINE(DiffuseBsdfNode)
   SOCKET_IN_NORMAL(normal, "Normal", zero_float3(), SocketType::LINK_NORMAL);
   SOCKET_IN_FLOAT(surface_mix_weight, "SurfaceMixWeight", 0.0f, SocketType::SVM_INTERNAL);
   SOCKET_IN_FLOAT(roughness, "Roughness", 0.0f);
+  /* Off: MaterialX's qualitative Oren-Nayar without energy compensation (the oren_nayar_diffuse_bsdf
+   * default). Not a UI socket: SVM reads it directly, OSL gets it as a parameter. */
+  SOCKET_BOOLEAN(energy_compensation, "Energy Compensation", true, SocketType::SVM_INTERNAL);
 
   SOCKET_OUT_CLOSURE(BSDF, "BSDF");
 
@@ -2723,11 +2832,13 @@ void DiffuseBsdfNode::compile(SVMCompiler &compiler)
   BsdfNode::compile(compiler,
                     SVMNodeDiffuseBsdfData{.color = compiler.input_float3("Color"),
                                            .roughness = compiler.input_float("Roughness"),
-                                           .normal_offset = compiler.input_link("Normal")});
+                                           .normal_offset = compiler.input_link("Normal"),
+                                           .energy_compensation = energy_compensation});
 }
 
 void DiffuseBsdfNode::compile(OSLCompiler &compiler)
 {
+  compiler.parameter("energy_compensation", energy_compensation);
   compiler.add(this, "node_diffuse_bsdf");
 }
 
@@ -2746,6 +2857,10 @@ NODE_DEFINE(OpenPBRBsdfNode)
   SOCKET_IN_FLOAT(specular_roughness, "Specular Roughness", 0.3f);
   SOCKET_IN_FLOAT(specular_roughness_anisotropy, "Specular Roughness Anisotropy", 0.0f);
   SOCKET_IN_FLOAT(specular_ior, "Specular IOR", 1.5f);
+  /* OpenPBR 1.2 (unreleased). */
+  SOCKET_IN_FLOAT(specular_haze, "Specular Haze", 0.0f);
+  SOCKET_IN_FLOAT(specular_haze_spread, "Specular Haze Spread", 0.3f);
+  SOCKET_IN_FLOAT(specular_retroreflectivity, "Specular Retroreflectivity", 0.0f);
   /* Transmission Component */
   SOCKET_IN_FLOAT(transmission_weight, "Transmission Weight", 0.0f);
   SOCKET_IN_COLOR(transmission_color, "Transmission Color", one_float3());
@@ -2774,6 +2889,8 @@ NODE_DEFINE(OpenPBRBsdfNode)
   SOCKET_IN_COLOR(fuzz_color, "Fuzz Color", one_float3());
   SOCKET_IN_FLOAT(fuzz_roughness, "Fuzz Roughness", 0.5f);
   /* Emission Component */
+  /* OpenPBR 1.2 (unreleased): the default 1 keeps the OpenPBR 1.1 look. */
+  SOCKET_IN_FLOAT(emission_weight, "Emission Weight", 1.0f);
   SOCKET_IN_FLOAT(emission_luminance, "Emission Luminance", 0.0f);
   SOCKET_IN_COLOR(emission_color, "Emission Color", one_float3());
   /* Thin Film Component */
@@ -2843,6 +2960,9 @@ void OpenPBRBsdfNode::compile(SVMCompiler &compiler)
           .specular_roughness = compiler.input_float("Specular Roughness"),
           .specular_roughness_anisotropy = compiler.input_float("Specular Roughness Anisotropy"),
           .specular_ior = compiler.input_float("Specular IOR"),
+          .specular_haze = compiler.input_float("Specular Haze"),
+          .specular_haze_spread = compiler.input_float("Specular Haze Spread"),
+          .specular_retroreflectivity = compiler.input_float("Specular Retroreflectivity"),
           /* Transmission */
           .transmission_weight = compiler.input_float("Transmission Weight"),
           .transmission_color = compiler.input_float3("Transmission Color"),
@@ -2871,6 +2991,7 @@ void OpenPBRBsdfNode::compile(SVMCompiler &compiler)
           .thin_film_thickness = compiler.input_float("Thin Film Thickness"),
           .thin_film_ior = compiler.input_float("Thin Film IOR"),
           /* Emission Component */
+          .emission_weight = compiler.input_float("Emission Weight"),
           .emission_luminance = compiler.input_float("Emission Luminance"),
           .emission_color = compiler.input_float3("Emission Color"),
           /* Geometry Component */
@@ -2907,7 +3028,13 @@ bool OpenPBRBsdfNode::is_thin_wall()
 
 bool OpenPBRBsdfNode::has_surface_emission()
 {
-  return is_possibly_nonzero("Emission Luminance") && is_possibly_nonzero("Emission Color");
+  return is_possibly_nonzero("Emission Weight") && is_possibly_nonzero("Emission Luminance") &&
+         is_possibly_nonzero("Emission Color");
+}
+
+bool OpenPBRBsdfNode::has_specular_haze()
+{
+  return is_possibly_nonzero("Specular Haze");
 }
 
 bool OpenPBRBsdfNode::subsurface_has_positive_weight()
@@ -2928,12 +3055,12 @@ bool OpenPBRBsdfNode::has_surface_bssrdf()
   return subsurface_has_positive_weight();
 }
 
-bool OpenPBRBsdfNode::has_volume()
+bool OpenPBRBsdfNode::has_implicit_volume()
 {
-  /* A thin wall has no interior and ignores the depth (OpenPBR Surface specification v1.1,
-   * Section 3.9). Without this it would lose its transmission color to the volume. */
-  return !is_thin_wall() && is_possibly_nonzero("Transmission Weight") &&
-         is_possibly_nonzero("Transmission Depth");
+  if (is_thin_wall() || output("BSDF")->links.empty()) {
+    return false;
+  }
+  return is_possibly_nonzero("Transmission Weight") && is_possibly_nonzero("Transmission Depth");
 }
 
 bool OpenPBRBsdfNode::has_dispersion()
@@ -2985,6 +3112,7 @@ void OpenPBRBsdfNode::simplify_settings(Scene * /* scene */)
 {
   if (!has_surface_emission()) {
     /* Emission will be zero, so optimize away any connected emission input. */
+    disconnect_unused_input("Emission Weight");
     disconnect_unused_input("Emission Luminance");
     disconnect_unused_input("Emission Color");
   }
@@ -2994,8 +3122,14 @@ void OpenPBRBsdfNode::simplify_settings(Scene * /* scene */)
     disconnect_unused_input("Subsurface Radius Scale");
   }
   else if (!has_surface_bssrdf()) {
-    disconnect_unused_input("Subsurface Weight");
-    disconnect_unused_input("Subsurface Color");
+    /* The has_surface_bssrdf function checks for the subsurface weight, radius and scale to be all
+     * greater zero. When radius or scale are zero and weight is greater zero the BSSRDF closure,
+     * inernally, becomes a diffuse one. Therefore, we still need the sursurface weight and color.
+     */
+    if (!is_possibly_nonzero("Subsurface Weight")) {
+      disconnect_unused_input("Subsurface Weight");
+      disconnect_unused_input("Subsurface Color");
+    }
     disconnect_unused_input("Subsurface Radius");
     disconnect_unused_input("Subsurface Radius Scale");
     disconnect_unused_input("Subsurface Scatter Anisotropy");
@@ -3028,6 +3162,11 @@ void OpenPBRBsdfNode::simplify_settings(Scene * /* scene */)
     disconnect_unused_input("Geometry Tangent");
   }
 
+  if (!has_specular_haze()) {
+    disconnect_unused_input("Specular Haze");
+    disconnect_unused_input("Specular Haze Spread");
+  }
+
   if (!is_possibly_nonzero("Thin Film Weight") || !is_possibly_nonzero("Thin Film Thickness")) {
     disconnect_unused_input("Thin Film Weight");
     disconnect_unused_input("Thin Film Thickness");
@@ -3051,7 +3190,7 @@ void OpenPBRBsdfNode::simplify_settings(Scene * /* scene */)
  * When the sockets are linked, we create math nodes that give the equivalent conversion. */
 void OpenPBRBsdfNode::expand(ShaderGraph *graph)
 {
-  if (!has_volume() || output("BSDF")->links.empty()) {
+  if (!has_implicit_volume()) {
     return;
   }
 
@@ -3063,10 +3202,10 @@ void OpenPBRBsdfNode::expand(ShaderGraph *graph)
   ShaderInput *depth_in = input("Transmission Depth");
   ShaderInput *color_in = input("Transmission Color");
 
-  ShaderOutput *color_out = nullptr;
   ShaderOutput *depth_out = nullptr;
+  ShaderOutput *scatter_out = nullptr;
 
-  /* Clamp input values to valid range. */
+  /* Clamp transmission depth to valid range. */
   if (!depth_in->link) {
     transmission_depth = max(transmission_depth, 0.0f);
   }
@@ -3079,119 +3218,57 @@ void OpenPBRBsdfNode::expand(ShaderGraph *graph)
     depth_out = max->output("Value");
   }
 
-  if (!scatter_in->link) {
-    transmission_scatter = saturate(transmission_scatter);
-  }
+  ShaderOutput *color_link = color_in->link;
 
-  if (!color_in->link) {
-    transmission_color = -log(clamp(transmission_color, make_float3(1e-5f), one_float3()));
-  }
-  else {
-    /* Clamp. */
-    VectorMathNode *min = graph->create_node<VectorMathNode>();
-    min->set_math_type(NODE_VECTOR_MATH_MINIMUM);
-    graph->connect(color_in->link, min->input("Vector1"));
-    graph->disconnect(color_in);
-    min->set_vector2(one_float3());
-
-    VectorMathNode *max = graph->create_node<VectorMathNode>();
-    max->set_math_type(NODE_VECTOR_MATH_MAXIMUM);
-    graph->connect(min->output("Vector"), max->input("Vector1"));
-    max->set_vector2(make_float3(1e-5f));
-
-    /* Log. */
-    VectorMathNode *log = graph->create_node<VectorMathNode>();
-    log->set_math_type(NODE_VECTOR_MATH_LOGARITHM);
-    graph->connect(max->output("Vector"), log->input("Vector1"));
-
-    VectorMathNode *neg = graph->create_node<VectorMathNode>();
-    neg->set_math_type(NODE_VECTOR_MATH_SUBTRACT);
-    graph->connect(log->output("Vector"), neg->input("Vector2"));
-    neg->set_vector1(zero_float3());
-
-    color_out = neg->output("Vector");
-  }
-
-  if (!(scatter_in->link || depth_out || color_out)) {
-    const float3 sigma_s = transmission_scatter / transmission_depth;
-    const float3 sigma_t = transmission_color / transmission_depth;
-    float3 sigma_a = sigma_t - sigma_s;
-    const float sigma_a_min = reduce_min(sigma_a);
-    if (sigma_a_min < 0.0f) {
-      sigma_a = sigma_a - sigma_a_min;
-    }
+  /* Scatter coefficients. */
+  float3 sigma_s = zero_float3();
+  if (!scatter_in->link && !depth_out) {
+    sigma_s = interior_volume_scatter(transmission_scatter, transmission_depth);
     volume->set_scatter_coeffs(sigma_s);
-    volume->set_absorption_coeffs(sigma_a);
   }
   else {
-    /* Scatter Coefficients. */
-    MixColorNode *sigma_s = graph->create_node<MixColorNode>();
-    sigma_s->set_blend_type(NODE_MIX_DIV);
-    sigma_s->set_use_clamp(true);
-    sigma_s->set_fac(1.0f);
-    graph->relink(scatter_in, sigma_s->input("A"));
-    if (depth_out) {
-      graph->connect(depth_out, sigma_s->input("B"));
-    }
-    else {
-      sigma_s->set_b(make_float3(transmission_depth));
-    }
-    graph->connect(sigma_s->output("Result"), volume->input("Scatter Coefficients"));
+    VectorMathNode *sigma_s = graph->create_node<VectorMathNode>();
+    sigma_s->set_math_type(NODE_VECTOR_MATH_INTERIOR_VOLUME_SCATTER);
+    graph->relink(scatter_in, sigma_s->input("Vector1"), false);
+    depth_out ? graph->connect(depth_out, sigma_s->input("Scale")) :
+                sigma_s->set_scale(transmission_depth);
+    scatter_out = sigma_s->output("Vector");
+    graph->connect(scatter_out, volume->input("Scatter Coefficients"));
+  }
 
-    /* Extinction Coefficients. */
-    VectorMathNode *sigma_t = graph->create_node<VectorMathNode>();
-    sigma_t->set_math_type(NODE_VECTOR_MATH_DIVIDE);
-
-    if (color_out) {
-      graph->connect(color_out, sigma_t->input("Vector1"));
-    }
-    else {
-      sigma_t->set_vector1(transmission_color);
-    }
-    if (depth_out) {
-      graph->connect(depth_out, sigma_t->input("Vector2"));
-    }
-    else {
-      sigma_t->set_vector2(make_float3(transmission_depth));
-    }
-
-    /* Absorption Coefficients. */
+  /* Absorption Coefficients. */
+  if (scatter_out || color_in->link) {
     VectorMathNode *sigma_a = graph->create_node<VectorMathNode>();
-    sigma_a->set_math_type(NODE_VECTOR_MATH_SUBTRACT);
-    graph->connect(sigma_t->output("Vector"), sigma_a->input("Vector1"));
-    graph->connect(sigma_s->output("Result"), sigma_a->input("Vector2"));
+    sigma_a->set_math_type(NODE_VECTOR_MATH_INTERIOR_VOLUME_ABSORPTION);
+    graph->relink(color_in, sigma_a->input("Vector1"), false);
+    scatter_out ? graph->connect(scatter_out, sigma_a->input("Vector2")) :
+                  sigma_a->set_vector2(sigma_s);
+    depth_out ? graph->connect(depth_out, sigma_a->input("Scale")) :
+                sigma_a->set_scale(transmission_depth);
+    graph->connect(sigma_a->output("Vector"), volume->input("Absorption Coefficients"));
+  }
+  else {
+    volume->set_absorption_coeffs(
+        interior_volume_absorption(transmission_color, sigma_s, transmission_depth));
+  }
 
-    /* Clamp */
-    SeparateXYZNode *xyz = graph->create_node<SeparateXYZNode>();
-    graph->connect(sigma_a->output("Vector"), xyz->input("Vector"));
+  if (depth_out) {
+    /* Check if the depth is zero, in which case transmission color acts as surface tint. */
+    MathNode *positive_depth = graph->create_node<MathNode>();
+    positive_depth->set_math_type(NODE_MATH_GREATER_THAN);
+    graph->connect(depth_out, positive_depth->input("Value1"));
+    positive_depth->set_value2(0.0f);
 
-    MathNode *min_temp = graph->create_node<MathNode>();
-    min_temp->set_math_type(NODE_MATH_MINIMUM);
-    graph->connect(xyz->output("X"), min_temp->input("Value1"));
-    graph->connect(xyz->output("Y"), min_temp->input("Value2"));
-
-    MathNode *sigma_a_min = graph->create_node<MathNode>();
-    sigma_a_min->set_math_type(NODE_MATH_MINIMUM);
-    graph->connect(xyz->output("Z"), sigma_a_min->input("Value1"));
-    graph->connect(min_temp->output("Value"), sigma_a_min->input("Value2"));
-
-    MathNode *neg = graph->create_node<MathNode>();
-    neg->set_math_type(NODE_MATH_SUBTRACT);
-    neg->set_value1(0.0f);
-    graph->connect(sigma_a_min->output("Value"), neg->input("Value2"));
-
-    MathNode *less_than = graph->create_node<MathNode>();
-    less_than->set_math_type(NODE_MATH_LESS_THAN);
-    graph->connect(sigma_a_min->output("Value"), less_than->input("Value1"));
-    less_than->set_value2(0.0f);
-
-    VectorMathNode *clamped_sigma_a = graph->create_node<VectorMathNode>();
-    clamped_sigma_a->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
-    graph->connect(less_than->output("Value"), clamped_sigma_a->input("Vector1"));
-    graph->connect(neg->output("Value"), clamped_sigma_a->input("Vector2"));
-    graph->connect(sigma_a->output("Vector"), clamped_sigma_a->input("Vector3"));
-
-    graph->connect(clamped_sigma_a->output("Vector"), volume->input("Absorption Coefficients"));
+    MixColorNode *surface_tint = graph->create_node<MixColorNode>();
+    graph->connect(positive_depth->output("Value"), surface_tint->input("Factor"));
+    color_link ? graph->connect(color_link, surface_tint->input("A")) :
+                 surface_tint->set_a(transmission_color);
+    surface_tint->set_b(one_float3());
+    graph->connect(surface_tint->output("Result"), color_in);
+  }
+  else {
+    /* Clear transmission color, since it's handled by the volume. */
+    set_transmission_color(one_float3());
   }
 
   /* Copy mix weight. */
@@ -3231,9 +3308,6 @@ void OpenPBRBsdfNode::expand(ShaderGraph *graph)
   }
 
   graph->interior_medium_connected = true;
-
-  /* Clear transmission color. */
-  set_transmission_color(one_float3());
 }
 
 /* Disney principled BSDF Closure */
@@ -3242,8 +3316,8 @@ NODE_DEFINE(PrincipledBsdfNode)
   NodeType *type = NodeType::add("principled_bsdf", create, NodeType::SHADER);
 
   static NodeEnum distribution_enum;
-  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
-  distribution_enum.insert("multi_ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
+  distribution_enum.insert("single_ggx", CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
+  distribution_enum.insert("ggx", CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
   SOCKET_ENUM(
       distribution, "Distribution", distribution_enum, CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
 
@@ -3267,6 +3341,18 @@ NODE_DEFINE(PrincipledBsdfNode)
   SOCKET_IN_NORMAL(normal, "Normal", zero_float3(), SocketType::LINK_NORMAL);
 
   SOCKET_IN_FLOAT(diffuse_roughness, "Diffuse Roughness", 0.0f);
+  /* Off: MaterialX's qualitative Oren-Nayar without energy compensation (standard_surface's
+   * diffuse). Not a UI socket: SVM reads it directly, OSL gets it as a parameter. */
+  SOCKET_BOOLEAN(
+      diffuse_energy_compensation, "Diffuse Energy Compensation", true, SocketType::SVM_INTERNAL);
+  /* On: the metal is a physical conductor whose complex IOR comes from the base color
+   * (reflectivity) and the specular tint x 2 x specular IOR level (edge color) as MaterialX's
+   * artistic_ior (standard_surface's metal), instead of the F82 tint model. Not a UI socket. */
+  SOCKET_BOOLEAN(metallic_artistic_ior, "Metallic Artistic IOR", false, SocketType::SVM_INTERNAL);
+  /* On: the coat is clear and the layers below it are multiplied by mix(1, coat tint, coat
+   * weight) at every angle, as MaterialX's standard_surface graph, instead of the coat tint being
+   * the transmittance at normal incidence of an absorbing slab (OpenPBR). Not a UI socket. */
+  SOCKET_BOOLEAN(coat_constant_tint, "Coat Constant Tint", false, SocketType::SVM_INTERNAL);
 
   SOCKET_IN_FLOAT(subsurface_weight, "Subsurface Weight", 0.0f);
   SOCKET_IN_FLOAT(subsurface_scale, "Subsurface Scale", 0.005f);
@@ -3282,6 +3368,8 @@ NODE_DEFINE(PrincipledBsdfNode)
   SOCKET_IN_NORMAL(tangent, "Tangent", zero_float3(), SocketType::LINK_TANGENT);
 
   SOCKET_IN_FLOAT(transmission_weight, "Transmission Weight", 0.0f);
+  /* Negative: the refraction takes the Roughness of the reflection. */
+  SOCKET_IN_FLOAT(transmission_roughness, "Transmission Roughness", -1.0f);
   SOCKET_IN_FLOAT(transmission_dispersion_scale, "Transmission Dispersion Scale", 0.0f);
   SOCKET_IN_FLOAT(
       transmission_dispersion_abbe_number, "Transmission Dispersion Abbe Number", 20.0f);
@@ -3361,6 +3449,7 @@ void PrincipledBsdfNode::simplify_settings(Scene * /* scene */)
   }
 
   if (!is_possibly_nonnegligible("Transmission Weight")) {
+    disconnect_unused_input("Transmission Roughness");
     disconnect_unused_input("Transmission Dispersion Scale");
     disconnect_unused_input("Transmission Dispersion Abbe Number");
   }
@@ -3374,11 +3463,14 @@ bool PrincipledBsdfNode::has_surface_transparent()
 
   /* Smooth thin glass are treated as transparent for non-camera rays. */
   if (is_possibly_positive("Thin Wall") && is_possibly_nonnegligible("Transmission Weight")) {
-    if (input("Roughness")->link || input("IOR")->link) {
+    if (input("Roughness")->link || input("Transmission Roughness")->link || input("IOR")->link) {
       return true;
     }
 
-    const float transmission_alpha = bsdf_thin_glass_transmission_alpha(sqr(roughness), ior);
+    const float refraction_roughness = (transmission_roughness < 0.0f) ? roughness :
+                                                                         transmission_roughness;
+    const float transmission_alpha = bsdf_thin_glass_transmission_alpha(sqr(refraction_roughness),
+                                                                        ior);
     return alpha_is_almost_specular(transmission_alpha, transmission_alpha);
   }
 
@@ -3465,6 +3557,7 @@ void PrincipledBsdfNode::compile(SVMCompiler &compiler)
           .normal_offset = compiler.input_link("Normal"),
           .tangent_offset = tangent_offset,
           .coat_normal_offset = compiler.input_link("Coat Normal"),
+          .diffuse_energy_compensation = diffuse_energy_compensation,
           /* Specular. */
           .specular_tint = compiler.input_float3("Specular Tint"),
           .specular_ior_level = compiler.input_float("Specular IOR Level"),
@@ -3472,6 +3565,7 @@ void PrincipledBsdfNode::compile(SVMCompiler &compiler)
           .anisotropic_rotation = compiler.input_float("Anisotropic Rotation"),
           .retroreflectivity = compiler.input_float("Retroreflectivity"),
           /* Transmission. */
+          .transmission_roughness = compiler.input_float("Transmission Roughness"),
           .transmission_dispersion_scale = compiler.input_float("Transmission Dispersion Scale"),
           .transmission_dispersion_abbe_number = compiler.input_float(
               "Transmission Dispersion Abbe Number"),
@@ -3496,6 +3590,8 @@ void PrincipledBsdfNode::compile(SVMCompiler &compiler)
           .thin_film_ior = compiler.input_float("Thin Film IOR"),
           /* Thin wall. */
           .thin_wall = compiler.input_int("Thin Wall"),
+          .metallic_artistic_ior = metallic_artistic_ior,
+          .coat_constant_tint = coat_constant_tint,
       });
 }
 
@@ -3503,6 +3599,9 @@ void PrincipledBsdfNode::compile(OSLCompiler &compiler)
 {
   compiler.parameter(this, "distribution");
   compiler.parameter(this, "subsurface_method");
+  compiler.parameter("diffuse_energy_compensation", diffuse_energy_compensation);
+  compiler.parameter("metallic_artistic_ior", metallic_artistic_ior);
+  compiler.parameter("coat_constant_tint", coat_constant_tint);
   compiler.add(this, "node_principled_bsdf");
 }
 
@@ -3845,6 +3944,7 @@ NODE_DEFINE(AmbientOcclusionNode)
 
   SOCKET_BOOLEAN(inside, "Inside", false);
   SOCKET_BOOLEAN(only_local, "Only Local", false);
+  SOCKET_UINT(trace_set_mask, "Trace Set Mask", 0);
 
   SOCKET_OUT_COLOR(color, "Color");
   SOCKET_OUT_FLOAT(ao, "AO");
@@ -3874,6 +3974,7 @@ void AmbientOcclusionNode::compile(SVMCompiler &compiler)
                         .normal_offset = compiler.input_link("Normal"),
                         .out_ao_offset = compiler.output("AO"),
                         .out_color_offset = compiler.output("Color"),
+                        .trace_set_mask = trace_set_mask & 0x7fffffffu,
                     });
 }
 
@@ -4420,6 +4521,66 @@ void HairBsdfNode::compile(OSLCompiler &compiler)
   compiler.add(this, "node_hair_bsdf");
 }
 
+/* Layered BSDF Closure */
+
+NODE_DEFINE(LayeredBsdfNode)
+{
+  NodeType *type = NodeType::add("layered_bsdf", create, NodeType::SHADER);
+
+  SOCKET_IN_COLOR(color, "Color", one_float3());
+  SOCKET_IN_NORMAL(normal, "Normal", zero_float3(), SocketType::LINK_NORMAL);
+  SOCKET_IN_FLOAT(surface_mix_weight, "SurfaceMixWeight", 0.0f, SocketType::SVM_INTERNAL);
+
+  static NodeEnum base_type_enum;
+  base_type_enum.insert("diffuse", 0);
+  base_type_enum.insert("metal", 1);
+  SOCKET_ENUM(base_type, "Base Type", base_type_enum, 0);
+  SOCKET_IN_COLOR(base_color, "Base Color", make_float3(0.8f, 0.8f, 0.8f));
+  SOCKET_IN_FLOAT(base_roughness, "Base Roughness", 0.5f);
+  /* Oren-Nayar roughness of the diffuse base (0: Lambert), like the Diffuse BSDF's. */
+  SOCKET_IN_FLOAT(diffuse_roughness, "Diffuse Roughness", 0.0f);
+  SOCKET_IN_FLOAT(coat_roughness, "Coat Roughness", 0.1f);
+  SOCKET_IN_FLOAT(coat_ior, "Coat IOR", 1.5f);
+  SOCKET_IN_COLOR(coat_tint, "Coat Tint", one_float3());
+  SOCKET_IN_FLOAT(coat_scatter, "Coat Scatter", 0.0f);
+  /* Adds the multiple scattering energy of the rough coat interface and of a rough metal base
+   * (Kulla-Conty), so that a white base under a rough coat stays white in a furnace. */
+  SOCKET_BOOLEAN(coat_energy_compensation, "Energy Compensation", true);
+
+  SOCKET_OUT_CLOSURE(BSDF, "BSDF");
+
+  return type;
+}
+
+LayeredBsdfNode::LayeredBsdfNode() : BsdfNode(get_node_type())
+{
+  closure = CLOSURE_BSDF_LAYERED_ID;
+}
+
+void LayeredBsdfNode::compile(SVMCompiler &compiler)
+{
+  BsdfNode::compile(compiler,
+                    SVMNodeLayeredBsdfData{
+                        .base_color = compiler.input_float3("Base Color"),
+                        .base_roughness = compiler.input_float("Base Roughness"),
+                        .diffuse_roughness = compiler.input_float("Diffuse Roughness"),
+                        .coat_roughness = compiler.input_float("Coat Roughness"),
+                        .coat_ior = compiler.input_float("Coat IOR"),
+                        .coat_tint = compiler.input_float3("Coat Tint"),
+                        .coat_scatter = compiler.input_float("Coat Scatter"),
+                        .normal_offset = compiler.input_link("Normal"),
+                        .base_metal = uint8_t(base_type == 1),
+                        .coat_energy_compensation = uint8_t(coat_energy_compensation),
+                    });
+}
+
+void LayeredBsdfNode::compile(OSLCompiler &compiler)
+{
+  compiler.parameter(this, "base_type");
+  compiler.parameter(this, "coat_energy_compensation");
+  compiler.add(this, "node_layered_bsdf");
+}
+
 /* Geometry */
 
 NODE_DEFINE(GeometryNode)
@@ -4435,6 +4596,7 @@ NODE_DEFINE(GeometryNode)
   SOCKET_OUT_FLOAT(backfacing, "Backfacing");
   SOCKET_OUT_FLOAT(pointiness, "Pointiness");
   SOCKET_OUT_FLOAT(random_per_island, "Random Per Island");
+  SOCKET_OUT_POINT(ray_origin, "Ray Origin");
 
   return type;
 }
@@ -4567,6 +4729,19 @@ void GeometryNode::compile(SVMCompiler &compiler)
                           .bump_filter_width = bump_filter_width,
                       },
                       use_derivative);
+  }
+
+  out = output("Ray Origin");
+  if (!out->links.empty()) {
+    compiler.add_node(this,
+                      NODE_GEOMETRY,
+                      SVMNodeGeometry{
+                          .geom_type = NODE_GEOM_ray_origin,
+                          .bump_offset = NODE_BUMP_OFFSET_CENTER,
+                          .store_derivatives = store_derivatives,
+                          .out_offset = compiler.output("Ray Origin"),
+                          .bump_filter_width = bump_filter_width,
+                      });
   }
 
   out = output("Backfacing");
@@ -5200,6 +5375,44 @@ void LightPathNode::compile(SVMCompiler &compiler)
 void LightPathNode::compile(OSLCompiler &compiler)
 {
   compiler.add(this, "node_light_path");
+}
+
+/* Light Filter Link */
+
+NODE_DEFINE(LightFilterLinkNode)
+{
+  NodeType *type = NodeType::add("light_filter_link", create, NodeType::SHADER);
+
+  SOCKET_INT(bit, "Bit", 0);
+
+  SOCKET_OUT_FLOAT(value, "Value");
+
+  return type;
+}
+
+LightFilterLinkNode::LightFilterLinkNode() : ShaderNode(get_node_type())
+{
+  /* Reads the integrator state like the light path node. */
+  special_type = SHADER_SPECIAL_TYPE_LIGHT_PATH;
+}
+
+void LightFilterLinkNode::compile(SVMCompiler &compiler)
+{
+  compiler.add_node(this,
+                    NODE_LIGHT_PATH,
+                    SVMNodeLightPath{
+                        .path_type = NODE_LP_filter_link,
+                        .out_offset = compiler.output("Value"),
+                        .filter_bit = uint8_t(clamp(bit, 0, 31)),
+                    });
+}
+
+void LightFilterLinkNode::compile(OSLCompiler &compiler)
+{
+  /* shortcut: OSL has no receiver object, linked filters apply to every object; pass it through
+   * a render state attribute if OSL users need filter linking. */
+  compiler.parameter("value_value", 1.0f);
+  compiler.add(this, "node_value");
 }
 
 /* Light Falloff */
@@ -7767,7 +7980,8 @@ NODE_DEFINE(VectorMathNode)
   type_enum.insert("sine", NODE_VECTOR_MATH_SINE);
   type_enum.insert("cosine", NODE_VECTOR_MATH_COSINE);
   type_enum.insert("tangent", NODE_VECTOR_MATH_TANGENT);
-  type_enum.insert("logarithm", NODE_VECTOR_MATH_LOGARITHM);
+  type_enum.insert("sigma_a", NODE_VECTOR_MATH_INTERIOR_VOLUME_ABSORPTION);
+  type_enum.insert("sigma_s", NODE_VECTOR_MATH_INTERIOR_VOLUME_SCATTER);
   SOCKET_ENUM(math_type, "Type", type_enum, NODE_VECTOR_MATH_ADD);
 
   SOCKET_IN_VECTOR(vector1, "Vector1", zero_float3());
@@ -8784,6 +8998,7 @@ NODE_DEFINE(BevelNode)
   NodeType *type = NodeType::add("bevel", create, NodeType::SHADER);
 
   SOCKET_INT(samples, "Samples", 4);
+  SOCKET_UINT(trace_set_mask, "Trace Set Mask", 0);
 
   SOCKET_IN_FLOAT(radius, "Radius", 0.05f);
   SOCKET_IN_NORMAL(normal, "Normal", zero_float3(), SocketType::LINK_NORMAL);
@@ -8804,6 +9019,7 @@ void BevelNode::compile(SVMCompiler &compiler)
                         .num_samples = uint8_t(samples),
                         .normal_offset = compiler.input_link("Normal"),
                         .out_offset = compiler.output("Normal"),
+                        .trace_set_mask = trace_set_mask & 0x7fffffffu,
                     });
 }
 
@@ -9013,6 +9229,7 @@ NODE_DEFINE(RaycastNode)
   SOCKET_OUT_NORMAL(hit_normal, "Hit Normal");
 
   SOCKET_BOOLEAN(only_local, "Only Local", false);
+  SOCKET_UINT(trace_set_mask, "Trace Set Mask", 0);
 
   return type;
 }
@@ -9024,7 +9241,8 @@ RaycastNode::RaycastNode(const RaycastNode &other)
       position(other.position),
       direction(other.direction),
       length(other.length),
-      only_local(other.only_local)
+      only_local(other.only_local),
+      trace_set_mask(other.trace_set_mask)
 {
   for (const AttributeOutput &other_attribute_output : other.attribute_outputs_) {
     /* The ShaderNode() is expected to only take care of sockets that are part of the node type. */
@@ -9098,6 +9316,7 @@ void RaycastNode::compile(SVMCompiler &compiler)
           .hit_distance_offset = compiler.output("Hit Distance"),
           .hit_position_offset = compiler.output("Hit Position"),
           .hit_normal_offset = compiler.output("Hit Normal"),
+          .trace_set_mask = trace_set_mask & 0x7fffffffu,
       });
 
   for (const auto &attribute_output : attribute_outputs_) {

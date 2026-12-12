@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2026 Blender Foundation
+/* SPDX-FileCopyrightText: 2026 Devanshu Tak
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -227,6 +227,11 @@ class Translator {
   {
   }
 
+  ~Translator()
+  {
+    WarnUnread();
+  }
+
   /* Value of an output of a node in the document. */
   Val Eval(const mx::NodePtr &node, const std::string &output)
   {
@@ -301,10 +306,123 @@ class Translator {
   std::set<const ShaderOutput *> _emptySurfaces;
   /* Interior volume closure of the surface, see interiorVolume. */
   Val _interior;
+  /* The authored inputs (connected, or not their default) of the nodes translated here, by their
+   * warning, and the inputs the translations read: per node over all its outputs and scopes, as
+   * outputs read different inputs. Authored inputs never read are warned in the end (WarnUnread),
+   * except on nodes not checked: node graph expansions read them through the graph's interface,
+   * unsupported nodes are warned as a whole. */
+  std::map<std::string, std::pair<const mx::Element *, std::string>> _authored;
+  std::set<std::pair<const mx::Element *, std::string>> _read;
+  std::set<const mx::Element *> _unchecked;
 
   void Warn(const std::string &message)
   {
     MaterialWarning("MaterialX material " + _materialId.GetString() + ": " + message);
+  }
+
+  /* Inputs a translation does not read on purpose: no warning (WarnUnread). */
+  static bool IsExemptInput(const std::string &category, const std::string &name)
+  {
+    static const std::set<std::pair<std::string, std::string>> exempt = {
+        /* Karma ignores it too: opacity is presence, as on the USD path. */
+        {"UsdPreviewSurface", "opacityMode"},
+        /* No effect in a path tracer. */
+        {"UsdPreviewSurface", "occlusion"},
+        {"gltf_pbr", "occlusion"},
+        /* MaterialX's graphs ignore them too; displacement is the displacement terminal's. */
+        {"UsdPreviewSurface", "displacement"},
+        {"gltf_pbr", "dispersion"},
+        {"surfacematerial", "displacementshader"},
+        /* Only for a missing file: library graphs set it (hmtlxpbrtextureset). */
+        {"image", "default"},
+        /* Only ggx exists. */
+        {"dielectric_bsdf", "distribution"},
+        {"conductor_bsdf", "distribution"},
+        {"generalized_schlick_bsdf", "distribution"},
+        /* Read by a layer over the base (EvalNode); alone the node is warned as a whole. */
+        {"thin_film_bsdf", "thickness"},
+        {"thin_film_bsdf", "ior"},
+        /* Read as value strings (AtomicKarma). */
+        {"kma_ramp", "keys"},
+        {"kma_ramp", "values"},
+        {"kma_ramp", "basis"},
+        /* Read where they have an effect; elsewhere they have none, in MaterialX too, or the
+         * case warns of its own. Reflection only: unread by scatter_mode T. */
+        {"dielectric_bsdf", "retroreflective"},
+        {"generalized_schlick_bsdf", "retroreflective"},
+        {"dielectric_bsdf", "thinfilm_ior"},
+        {"generalized_schlick_bsdf", "thinfilm_ior"},
+        /* Metallic workflow only. */
+        {"UsdPreviewSurface", "metallic"},
+        {"UsdPreviewSurface", "ior"},
+        /* Not thin only (pbrt-v3). */
+        {"disney_bsdf_2015", "scatterDistance"},
+        /* Only with a readable profile ("cannot read the IES file" otherwise). */
+        {"measured_edf", "normal"},
+        /* Only without a readable file, as image's. */
+        {"hextiledimage", "default"},
+        {"hextilednormalmap", "default"},
+        /* Unused in MaterialX 1.39 too (stdlib_defs.mtlx: "to be removed"). */
+        {"time", "fps"},
+        /* Only for the interior volume of a closed surface (transmission_depth > 0). */
+        {"standard_surface", "transmission_scatter_anisotropy"},
+    };
+    return exempt.count({category, name}) != 0;
+  }
+
+  /* Whether an input changes its node: connected, or a value other than its definition's
+   * default. An interface input of a node graph expansion is authored when the instance's is. */
+  bool Authored(const mx::InputPtr &in, const mx::InputPtr &def, const Scope *scope)
+  {
+    if (in->hasInterfaceName() && scope) {
+      const mx::InputPtr outer = scope->instance->getInput(in->getInterfaceName());
+      const mx::NodeDefPtr outerDef = outer ? NodeDef(scope->instance) : nullptr;
+      return outer && Authored(outer,
+                               outerDef ? outerDef->getActiveInput(outer->getName()) : nullptr,
+                               scope->parent);
+    }
+    if (in->hasNodeName() || in->hasNodeGraphString()) {
+      return true;
+    }
+    if (!in->hasValueString()) {
+      return false;
+    }
+    if (!def || !def->hasValueString()) {
+      return true;
+    }
+    /* Parsed values: "1,1,1" is "1, 1, 1", and inputs may be authored as strings. */
+    const mx::ValuePtr v = mx::Value::createValueFromStrings(in->getValueString(), def->getType());
+    const mx::ValuePtr d = def->getValue();
+    return !v || !d || v->getValueString() != d->getValueString();
+  }
+
+  /* Note the authored inputs of a node translated here (_authored). Not inlined: EvalNode's
+   * stack frame is per level of a graph. */
+  ccl_never_inline void NoteAuthored(const mx::NodePtr &node,
+                                     const mx::NodeDefPtr &nodeDef,
+                                     const Scope *scope)
+  {
+    const std::string &category = node->getCategory();
+    for (const mx::InputPtr &in : node->getInputs()) {
+      const std::string &name = in->getName();
+      if (TfStringStartsWith(name, "aov:") || IsExemptInput(category, name) ||
+          !Authored(in, nodeDef->getActiveInput(name), scope))
+      {
+        continue;
+      }
+      _authored.emplace("input " + name + " of " + category + " node " + node->getNamePath() +
+                            " is not supported: ignored",
+                        std::make_pair(node.get(), name));
+    }
+  }
+
+  void WarnUnread()
+  {
+    for (const auto &[message, key] : _authored) {
+      if (!_read.count(key) && !_unchecked.count(key.first)) {
+        Warn(message);
+      }
+    }
   }
 
   /* Cycles graph helpers. */
@@ -409,6 +527,12 @@ class Translator {
       case SocketType::VECTOR:
       case SocketType::POINT:
       case SocketType::NORMAL:
+        if (socket.flags & SocketType::DEFAULT_LINK_MASK) {
+          /* Cycles links an unlinked LINK_* input to its default (the normal, UVs, ...) instead
+           * of the constant: connect a node that constant folding removes after that. */
+          _graph->connect(VMath("add", v).out, in);
+          break;
+        }
         node->set(socket, make_float3(v.c.x, v.c.y, v.c.z));
         break;
       case SocketType::STRING:
@@ -417,13 +541,6 @@ class Translator {
       default:
         break;
     }
-  }
-
-  /* Link to an input that Cycles links to a default (SocketType::LINK_*) when it is unlinked:
-   * a constant goes through a node that constant folding removes after the default links. */
-  void LinkKeepConstant(const Val &v, ShaderInput *in)
-  {
-    Link(v.out || v.kind == Kind::None ? v : VMath("add", v), in);
   }
 
   /* Write a value to a shader AOV, as a color and as a value for the pass type. */
@@ -906,6 +1023,28 @@ class Translator {
     return Math("minimum", Math("maximum", e, Const(0.0f)), Const(1.0f));
   }
 
+  /* MaterialX's directional albedo of the Imageworks (Conty-Kulla) sheen, the "more robust"
+   * version of mx_imageworks_sheen_directional_albedo, as Karma's mxpbr.h. */
+  Val ImageworksSheenAlbedo(const Val &normal, const Val &roughness)
+  {
+    const Val c = NdotV(normal);
+    const Val a = Math("minimum", Math("maximum", roughness, Const(1e-6f)), Const(1.0f));
+    const Val rx = Poly(c,
+                        {Poly(a, {13.67300f, 799.08825f, 1086.96473f}),
+                         Poly(a, {-68.78018f, -905.00061f}),
+                         Const(60.28956f)});
+    const Val ry = Poly(c,
+                        {Poly(a, {1.0f, 442.78211f, 3045.55075f}),
+                         Poly(a, {61.57746f, 2597.49308f}),
+                         Const(121.81241f)});
+    const Val fit = Math("maximum", Math("divide", rx, ry), Const(0.0f));
+    const Val grazing = Math(
+        "multiply", Math("power", Math("subtract", Const(1.0f), c), Const(16.0f)), Const(4.0f));
+    const Val t = Math("minimum", Math("divide", a, Const(0.02f)), Const(1.0f));
+    return Math("minimum", Math("maximum", Mix(Kind::Float, t, grazing, fit), Const(0.0f)),
+                Const(1.0f));
+  }
+
   Val Average(const Val &v)
   {
     if (v.kind != Kind::Vec3 && v.kind != Kind::Vec4) {
@@ -957,10 +1096,43 @@ class Translator {
     return Weighted(edf, Average(color));
   }
 
-  /* MaterialX microfacet roughness is alpha (squared roughness), Cycles uses roughness. */
+  static bool IsIsotropic(const Val &alpha)
+  {
+    return alpha.kind == Kind::Float || (alpha.isConstant() && alpha.c.x == alpha.c.y);
+  }
+
+  /* MaterialX microfacet roughness is alpha (squared roughness), Cycles uses roughness. An
+   * anisotropic alpha (x along the tangent, y) has the roughness of the same area,
+   * (ax ay)^(1/4), stretched by AnisotropyFromAlpha where the BSDF has anisotropy. */
   Val RoughnessFromAlpha(const Val &alpha)
   {
-    return Math("sqrt", Component(alpha, 0));
+    if (IsIsotropic(alpha)) {
+      return Math("sqrt", Component(alpha, 0));
+    }
+    return Math(
+        "power", Math("multiply", Component(alpha, 0), Component(alpha, 1)), Const(0.25f));
+  }
+
+  /* Link the anisotropy of an alpha to a Principled, Metallic or Glass BSDF of roughness
+   * RoughnessFromAlpha, rotated by 90 degrees when ay > ax. The Principled and Metallic BSDFs
+   * stretch by ay / ax = 1 - 0.9 anisotropy, the Glass BSDF by (1 + anisotropy)^2 at
+   * anisotropy < 0 (svm/closure.h). shortcut: the Principled and Metallic BSDFs stop at
+   * ay / ax = 0.1, MaterialX's roughness_anisotropy at 0.02 (anisotropy 0.9 and over render
+   * as 0.9). The rotation (in turns) turns the tangent further. */
+  void LinkAnisotropy(const Val &alpha, ShaderNode *bsdf, const Val &rotation = Const(0.0f))
+  {
+    if (IsIsotropic(alpha)) {
+      return;
+    }
+    const bool principled = bsdf->type->name == "principled_bsdf";
+    const bool glass = bsdf->type->name == "glass_bsdf";
+    const Val x = Component(alpha, 0), y = Component(alpha, 1);
+    const Val ratio = Math("divide", Math("minimum", x, y), Math("maximum", x, y));
+    Link(glass ? Math("subtract", Math("sqrt", ratio), Const(1.0f)) :
+                 Math("divide", Math("subtract", Const(1.0f), ratio), Const(0.9f)),
+         In(bsdf, principled ? "Anisotropic" : "Anisotropy"));
+    Link(Math("multiply_add", Math("greater_than", y, x), Const(0.25f), rotation),
+         In(bsdf, principled ? "Anisotropic Rotation" : "Rotation"));
   }
 
   Val TexCoord()
@@ -1012,14 +1184,23 @@ class Translator {
         v = Transform(v, "normal", "world", "object");
       }
     }
-    else if (prop == "tangent") {
-      v = Geometry("Tangent");
+    else if (prop == "viewdirection") {
+      /* From the camera to the shading point (nprlib's Vworld, the viewdirection node). */
+      v = Scale(Geometry("Incoming"), Const(-1.0f));
+      if (object) {
+        v = VMath("normalize", Transform(v, "vector", "world", "object"));
+      }
+    }
+    else if (prop == "tangent" || prop == "bitangent") {
+      /* MaterialX's tangent frame is the UV map's (as Karma), not the Geometry node's radial
+       * tangent. */
+      v = UvTangent();
+      if (prop == "bitangent") {
+        v = UvBitangent(Geometry("Normal"), v);
+      }
       if (object) {
         v = Transform(v, "vector", "world", "object");
       }
-    }
-    else if (prop == "bitangent") {
-      v = VMath("cross_product", Geometry("Normal"), Geometry("Tangent"));
     }
     else {
       ShaderNode *node = Create("attribute");
@@ -1375,7 +1556,12 @@ class Translator {
     const std::string outType = defOutput ? defOutput->getType() : node->getType();
     const Kind kind = KindOf(outType);
 
-    const auto input = [&](const char *name) { return Input(node, name, scope); };
+    /* Every read of an input goes through here: authored inputs never read warn (_authored). */
+    const auto input = [&](const char *name) {
+      _read.emplace(node.get(), name);
+      return Input(node, name, scope);
+    };
+    NoteAuthored(node, nodeDef, scope);
 
     /* Native Cycles nodes (cycles_<node> node definitions, like the Maya plug-in's) in networks
      * with MaterialX nodes. */
@@ -1426,6 +1612,7 @@ class Translator {
     /* Except extract, translated below: MaterialX 1.39 defines it for colors and vectors as a
      * graph of a switch over the channels. */
     if (implementation && implementation->isA<mx::NodeGraph>() && category != "extract") {
+      _unchecked.insert(node.get());
       const mx::NodeGraphPtr nodeGraph = implementation->asA<mx::NodeGraph>();
       mx::OutputPtr graphOutput = defOutput ? nodeGraph->getOutput(defOutput->getName()) : nullptr;
       if (!graphOutput && !nodeGraph->getOutputs().empty()) {
@@ -1445,10 +1632,14 @@ class Translator {
      * enough for Houdini's flat networks. */
     if (category == "layer") {
       const auto named = [&](const char *name) {
+        _read.emplace(node.get(), name);
         const mx::InputPtr in = node->getInput(name);
         return in && in->hasNodeName() ? node->getConnectedNode(name) : nullptr;
       };
       const mx::NodePtr top = named("top");
+      if (std::optional<Val> exact = LayerExact(top, named("base"), scope, input)) {
+        return std::move(*exact);
+      }
       const bool film = top && top->getCategory() == "thin_film_bsdf";
       const mx::NodePtr base = film ? named("base") : nullptr;
       if (film && !base) {
@@ -1477,6 +1668,7 @@ class Translator {
     bool supported = true;
     Val v = Atomic(category, node, output, kind, outType, input, supported);
     if (!supported) {
+      _unchecked.insert(node.get());
       Warn("unsupported MaterialX node " + category + " (" + nodeDef->getName() + ")");
       Val zero;
       zero.kind = kind;
@@ -1528,6 +1720,10 @@ class Translator {
   {
     /* Closures. */
     if (kind == Kind::Closure) {
+      /* A dot (no-op) node of a closure type passes its input through. */
+      if (category == "dot") {
+        return input("in");
+      }
       const mx::NodeDefPtr nodeDef = category == "layer" ? NodeDef(node) : nullptr;
       const mx::InputPtr base = nodeDef ? nodeDef->getActiveInput("base") : nullptr;
       if (base && base->getType() == "VDF") {
@@ -1612,6 +1808,9 @@ class Translator {
     return std::nullopt;
   }
 
+  /* A vector2 is a Vec3 whose z is 0, but float operands and results broadcast into z
+   * (subtract_vector2FA, cos, clamp, convert from vector3, ...), and dotproduct, magnitude or
+   * convert would read it: clear it. Values with a meaning of their own are kept. */
   template<typename InputFn>
   ccl_never_inline std::optional<Val> AtomicMath(const std::string &category,
                                                  const mx::NodePtr &node,
@@ -1620,6 +1819,30 @@ class Translator {
                                                  const std::string &outType,
                                                  const InputFn &input,
                                                  bool &supported)
+  {
+    std::optional<Val> v = AtomicMathXYZ(
+        category, node, output, kind, outType, input, supported);
+    if (v && outType == "vector2" && v->kind == Kind::Vec3 && !v->hairRoughness &&
+        !v->geomDefault)
+    {
+      if (v->isConstant()) {
+        v->c.z = 0.0f;
+      }
+      else {
+        *v = VMath("multiply", *v, Const(1.0f, 1.0f, 0.0f));
+      }
+    }
+    return v;
+  }
+
+  template<typename InputFn>
+  ccl_never_inline std::optional<Val> AtomicMathXYZ(const std::string &category,
+                                                    const mx::NodePtr &node,
+                                                    const std::string &output,
+                                                    const Kind kind,
+                                                    const std::string &outType,
+                                                    const InputFn &input,
+                                                    bool &supported)
   {
     /* Math. */
     static const std::map<std::string, std::pair<const char *, const char *>> unary = {
@@ -1707,11 +1930,20 @@ class Translator {
     if (category == "crossproduct") {
       return VMath("cross_product", input("in1"), input("in2"));
     }
-    if (category == "normalize") {
-      return VMath("normalize", input("in"));
-    }
-    if (category == "magnitude") {
-      return VMath("length", input("in"), Const(0.0f), Const(0.0f), true);
+    if (category == "normalize" || category == "magnitude") {
+      const Val in = input("in");
+      if (in.kind == Kind::Vec4) { /* Cycles' vector math has 3 components: add w. */
+        const Val w = Component(in, 3), xyz = Cast(in, Kind::Vec3);
+        const Val length = Math("sqrt", Math("multiply_add", w, w, Dot(xyz, xyz)));
+        if (category == "magnitude") {
+          return length;
+        }
+        /* Safe divide: a zero vector stays zero, as Cycles' normalize. */
+        return WithAlpha(Scale(xyz, Math("divide", Const(1.0f), length)),
+                         Math("divide", w, length));
+      }
+      return category == "magnitude" ? VMath("length", in, Const(0.0f), Const(0.0f), true) :
+                                       VMath("normalize", in);
     }
     if (category == "dot") {
       /* Notes of Karma: ray data, read by Houdini's kma_camerafalloff node graph, and AOVs. */
@@ -1900,7 +2132,7 @@ class Translator {
       return Of(Out(time, category == "time" ? "Seconds" : "Frame"), Kind::Float);
     }
     if (category == "viewdirection") {
-      return Scale(Geometry("Incoming"), Const(-1.0f));
+      return GeomProp(category, input("space").str, kind);
     }
 
     /* Textures. */
@@ -1908,12 +2140,35 @@ class Translator {
       return Image(input, kind, outType);
     }
     if (category == "normalmap" || category == "normalmap_1_38") {
-      ShaderNode *normalMap = Create("normal_map");
       /* Only MaterialX 1.38 has a space input; its object space maps ignore the scale. */
       const bool object = input("space").str == "object";
+      const bool v138 = category == "normalmap_1_38";
+      const Val n = input("normal"), t0 = input("tangent"), scale = input("scale");
+      const Val b0 = v138 ? Val() : input("bitangent");
+      const bool uniform = scale.kind == Kind::Float ||
+                           (scale.isConstant() && scale.c.x == scale.c.y);
+      if (!object &&
+          (!n.geomDefault || !t0.geomDefault || (!v138 && !b0.geomDefault) || !uniform))
+      {
+        /* A frame of its own, or a scale per axis: normalize(T x sx + B y sy + N z) of the
+         * decoded map, as MaterialX's GLSL. The defaults are the UV map's frame, as Cycles'
+         * Normal Map node's. */
+        const Val t = t0.geomDefault ? UvTangent() : t0;
+        const Val b = !v138 && !b0.geomDefault ? b0 :
+                      t0.geomDefault          ? UvBitangent(n, t) :
+                                                VMath("cross_product", n, t);
+        const Val m = VMath(
+            "multiply_add", input("in"), Const(2.0f, 2.0f, 2.0f), Const(-1.0f, -1.0f, -1.0f));
+        return VMath("normalize",
+                     RowTimes({Math("multiply", Component(m, 0), Component(scale, 0)),
+                               Math("multiply", Component(m, 1), Component(scale, 1)),
+                               Component(m, 2)},
+                              Matrix(Kind::Mat3, {t, b, n})));
+      }
+      ShaderNode *normalMap = Create("normal_map");
       SetEnum(normalMap, "space", object ? "object" : "tangent");
       if (!object) {
-        Link(Component(input("scale"), 0), In(normalMap, "Strength"));
+        Link(Component(scale, 0), In(normalMap, "Strength"));
       }
       Link(Cast(input("in"), Kind::Vec3), In(normalMap, "Color"));
       return Of(Out(normalMap, "Normal"), Kind::Vec3);
@@ -1922,7 +2177,13 @@ class Translator {
       ShaderNode *bump = Create("bump");
       Link(Cast(input("in"), Kind::Float), In(bump, "Height"));
       Link(Cast(input("scale"), Kind::Float), In(bump, "Distance"));
-      return Of(Out(bump, "Normal"), Kind::Vec3);
+      /* MaterialX's output is a tangent space normal encoded to 0..1 (flat = 0.5, 0.5, 1), made
+       * for a normalmap node: express the bumped normal in the UV frame normalmap decodes with. */
+      const Val nb = Of(Out(bump, "Normal"), Kind::Vec3), n = Geometry("Normal"), t = UvTangent();
+      return VMath("multiply_add",
+                   Combine(Dot(nb, t), Dot(nb, UvBitangent(n, t)), Dot(nb, n)),
+                   Const(0.5f, 0.5f, 0.5f),
+                   Const(0.5f, 0.5f, 0.5f));
     }
     if (category == "noise2d" || category == "noise3d" || category == "fractal3d" ||
         category == "fractal2d")
@@ -1954,7 +2215,7 @@ class Translator {
         ShaderNode *noise = Create("mx_noise");
         SetEnum(noise, "noise_type", fractal ? "fractal" : "perlin");
         SetEnum(noise, "dimensions", is2d ? "2D" : "3D");
-        LinkKeepConstant(p, In(noise, "Position"));
+        Link(p, In(noise, "Position"));
         if (fractal) {
           Link(input("octaves"), In(noise, "Octaves"));
           Link(input("lacunarity"), In(noise, "Lacunarity"));
@@ -1993,7 +2254,7 @@ class Translator {
       const bool is2d = category == "cellnoise2d" || category == "worleynoise2d";
       ShaderNode *noise = Create("mx_noise");
       SetEnum(noise, "dimensions", is2d ? "2D" : "3D");
-      LinkKeepConstant(input(is2d ? "texcoord" : "position"), In(noise, "Position"));
+      Link(input(is2d ? "texcoord" : "position"), In(noise, "Position"));
       if (category.rfind("worley", 0) == 0) {
         SetEnum(noise, "noise_type", "worley");
         SetEnum(noise, "style", int(input("style").c.x) == 1 ? "solid" : "distance");
@@ -2015,12 +2276,12 @@ class Translator {
       Link(input("roughness"), In(flake, "Roughness"));
       Link(input("coverage"), In(flake, "Coverage"));
       /* flake2d: (u, v, 0). */
-      LinkKeepConstant(category == "flake2d" ?
-                           VMath("multiply", input("texcoord"), Const(1.0f, 1.0f, 0.0f)) :
-                           input("position"),
-                       In(flake, "Position"));
-      LinkKeepConstant(input("normal"), In(flake, "Normal"));
-      LinkKeepConstant(input("tangent"), In(flake, "Tangent"));
+      Link(category == "flake2d" ?
+               VMath("multiply", input("texcoord"), Const(1.0f, 1.0f, 0.0f)) :
+               input("position"),
+           In(flake, "Position"));
+      Link(input("normal"), In(flake, "Normal"));
+      Link(input("tangent"), In(flake, "Tangent"));
       Link(input("bitangent"), In(flake, "Bitangent"));
       if (output == "flakenormal") {
         return Of(Out(flake, "Flake Normal"), Kind::Vec3);
@@ -2191,6 +2452,13 @@ class Translator {
       if (std::string(from) == to) {
         return input("in");
       }
+      if (category == "transformnormal") {
+        /* MaterialX does not normalize (OSL transform of a normal), Cycles' normal transform does.
+         * shortcut: keeps the input length, exact for rotations and translations; a scaled object
+         * would also scale it by 1 / scale in MaterialX. */
+        return Scale(Transform(input("in"), type, from, to),
+                     VMath("length", input("in"), Const(0.0f), Const(0.0f), true));
+      }
       return Transform(input("in"), type, from, to);
     }
 
@@ -2275,9 +2543,26 @@ class Translator {
       return VMath("power", VMath("maximum", k2, Const(0.0f)), Const(0.5f));
     }
     if (category == "roughness_anisotropy") {
-      const Val roughness = input("roughness");
+      /* As mxpbr_roughness_anisotropy: aspect = sqrt(1 - clamp(anisotropy, 0, 0.98)), alpha
+       * (min(r^2 / aspect, 1), r^2 aspect). */
+      const Val roughness = input("roughness"), anisotropy = input("anisotropy");
+      if (roughness.isConstant() && anisotropy.isConstant()) {
+        const float alpha = sqr(roughness.c.x);
+        const float aspect = sqrtf(1.0f - std::clamp(anisotropy.c.x, 0.0f, 0.98f));
+        return Const(std::min(alpha / aspect, 1.0f), alpha * aspect, 0.0f);
+      }
       const Val alpha = Math("multiply", roughness, roughness);
-      return Combine(alpha, alpha, Const(0.0f));
+      if (IsZero(anisotropy)) {
+        return Combine(alpha, alpha, Const(0.0f));
+      }
+      const Val aspect = Math(
+          "sqrt",
+          Math("subtract",
+               Const(1.0f),
+               Math("minimum", Math("maximum", anisotropy, Const(0.0f)), Const(0.98f))));
+      return Combine(Math("minimum", Math("divide", alpha, aspect), Const(1.0f)),
+                     Math("multiply", alpha, aspect),
+                     Const(0.0f));
     }
     if (category == "roughness_dual") {
       const Val roughness = input("roughness");
@@ -2285,6 +2570,28 @@ class Translator {
     }
 
     return std::nullopt;
+  }
+
+  /* Karma's trace scope (kma_ao and kma_distance "traceset", kma_roundededge "scope"): one exact
+   * trace set name, and only its members are traced (the shading object too only if it is a
+   * member). "", "*" and "scope:default" are all objects, "scope:self" the shading object: both
+   * give mask 0, `self` tells them apart. */
+  unsigned int KarmaScope(const std::string &scope, bool &self)
+  {
+    self = scope == "scope:self";
+    if (self || scope.empty() || scope == "*" || scope == "scope:default") {
+      return 0;
+    }
+    if (scope.find_first_of(" \t,*?[") != std::string::npos ||
+        TfStringStartsWith(scope, "scope:"))
+    {
+      Warn("Karma trace set '" + scope +
+           "' is not a set name (Karma takes one exact name, no lists, patterns or scope: "
+           "prefix): nothing is traced");
+      /* A set no object is in, as Karma finds none. KarmaTraceSetBits would split a list. */
+      return KarmaTraceSetBits(VtValue(std::string("scope:none")));
+    }
+    return KarmaTraceSetBits(VtValue(scope));
   }
 
   template<typename InputFn>
@@ -2303,8 +2610,13 @@ class Translator {
       if (karma) {
         SetInt(ao, "samples", int(input("samples").c.x));
         LinkGeom(input("nN"), In(ao, "Normal"));
-        if (input("traceset").str != "*") {
-          Warn("kma_ao trace set is not supported: all objects occlude");
+        /* Karma's trace set: only its members occlude ("*" = all objects). CPU and OptiX only;
+         * other devices let all objects occlude. */
+        bool self;
+        static_cast<AmbientOcclusionNode *>(ao)->set_trace_set_mask(
+            KarmaScope(input("traceset").str, self));
+        if (self) {
+          Warn("kma_ao trace set scope:self is not supported: all objects occlude");
         }
       }
       Link(input("maxdistance"), In(ao, "Distance"));
@@ -2323,18 +2635,77 @@ class Translator {
       if (int(input("mode").c.x) != 0) {
         Warn("kma_roundededge concave or convex mode is not supported: both edges are rounded");
       }
-      if (input("scope").str != "scope:self") {
-        Warn("kma_roundededge scope is not supported: only the object itself is rounded");
+      /* Karma's scope ("Trace Set"): "scope:self" rounds the object itself, a set name rounds its
+       * members together (the object's own edges only if it is a member). CPU and OptiX only;
+       * other devices round the object itself. */
+      bool self;
+      const unsigned int mask = KarmaScope(input("scope").str, self);
+      if (!self && !mask) {
+        /* shortcut: no Cycles mask means all objects; reserve a bit set on every object if
+         * users need it. */
+        Warn("kma_roundededge scope all objects is not supported: the object itself is rounded");
       }
+      static_cast<BevelNode *>(bevel)->set_trace_set_mask(mask);
       const Val rounded = Of(Out(bevel, "Normal"), Kind::Vec3);
       if (output != "roundMask") {
         return rounded;
       }
-      /* 1 where the rounded normal differs from the normal. */
+      /* Karma's mask, as Houdini's Rounded Edge VOP: 1 where one of `samples` rays traced along
+       * the surface (evenly spread, randomly rotated, just above and just below it) hits a face
+       * within the radius whose normal is outside the cusp angle. Bevel's own rays find an edge
+       * far less often, so "rounded normal != normal" fell off too fast (KNOWN_ISSUES #95). */
       const Val n = normal.geomDefault ? Geometry("Normal") : VMath("normalize", normal);
-      return Math("less_than",
-                  VMath("dot_product", rounded, n, Const(0.0f), true),
-                  Const(0.9999f));
+      const Val radius = input("radius");
+      const Val eps = Math("multiply", radius, Const(0.01f));
+      const Val flip = Math("greater_than", Math("absolute", Component(n, 0)), Const(0.9f));
+      const Val tanV = VMath(
+          "normalize",
+          VMath("cross_product",
+                n,
+                Combine(Math("subtract", Const(1.0f), flip), flip, Const(0.0f))));
+      const Val tanU = VMath("cross_product", tanV, n);
+      /* Bent away from the true normal so smooth-shaded rays leave the surface (VOP "push"). */
+      const Val cosNg = VMath("dot_product", Geometry("True Normal"), n, Const(0.0f), true);
+      const Val push = Scale(
+          n, Math("sqrt", Math("subtract", Const(1.0f), Math("multiply", cosNg, cosNg))));
+      const Val epsN = Scale(n, eps);
+      const Val cusp = Math("cosine", Math("radians", input("cuspangle")));
+      const Val halfEps = Math("multiply", eps, Const(0.5f));
+      const Val length = Math("add", radius, halfEps);
+      ShaderNode *noise = Create("white_noise_texture");
+      Link(Geometry("Position"), In(noise, "Vector"));
+      const Val rotation = Of(Out(noise, "Value"), Kind::Float);
+      const int samples = std::max(int(input("samples").c.x), 1);
+      Val hit = Const(0.0f);
+      for (int i = 0; i < samples; i++) {
+        const Val angle = Math(
+            "multiply", Math("add", rotation, Const(float(i))), Const(M_2PI_F / samples));
+        const Val dir = VMath(
+            "add", Scale(tanU, Math("sine", angle)), Scale(tanV, Math("cosine", angle)));
+        const Val org = VMath("subtract", Geometry("Position"), Scale(dir, halfEps));
+        for (const bool below : {false, true}) {
+          ShaderNode *ray = Create("raycast");
+          /* Local query: the object itself, or the scope's members. */
+          SetBool(ray, "only_local", true);
+          static_cast<RaycastNode *>(ray)->set_trace_set_mask(mask);
+          Link(VMath(below ? "subtract" : "add", org, epsN), In(ray, "Position"));
+          Link(VMath("normalize", VMath(below ? "subtract" : "add", dir, push)),
+               In(ray, "Direction"));
+          Link(length, In(ray, "Length"));
+          /* The VOP's front/back face test is left out: Cycles turns the hit normal to the ray. */
+          const Val hitN = Of(Out(ray, "Hit Normal"), Kind::Vec3);
+          const Val sharp = Math(
+              "less_than",
+              Math("absolute", VMath("dot_product", hitN, n, Const(0.0f), true)),
+              cusp);
+          const Val away = Math("greater_than", Of(Out(ray, "Hit Distance"), Kind::Float), halfEps);
+          hit = Math(
+              "maximum",
+              hit,
+              Math("multiply", Of(Out(ray, "Is Hit"), Kind::Float), Math("multiply", sharp, away)));
+        }
+      }
+      return hit;
     }
     if (category == "kma_voronoinoise2d" || category == "kma_voronoinoise3d") {
       const bool is2d = category == "kma_voronoinoise2d";
@@ -2513,10 +2884,18 @@ class Translator {
         Warn("kma_distance traces one ray along the normal: samples, cone angle and mode are "
              "ignored");
       }
-      if (int(input("objectspace").c.x) != 0 || input("traceset").str != "*") {
-        Warn("kma_distance object space and trace set are not supported");
+      if (int(input("objectspace").c.x) != 0) {
+        Warn("kma_distance object space is not supported");
       }
       ShaderNode *raycast = Create("raycast");
+      /* Karma's trace set: only its members are hit ("*" = all objects). CPU and OptiX only;
+       * other devices hit all objects. */
+      bool self;
+      static_cast<RaycastNode *>(raycast)->set_trace_set_mask(
+          KarmaScope(input("traceset").str, self));
+      if (self) {
+        Warn("kma_distance trace set scope:self is not supported: all objects are hit");
+      }
       LinkGeom(normal, In(raycast, "Direction"));
       const Val maxDistance = input("maxdistance");
       Link(maxDistance, In(raycast, "Length"));
@@ -2595,33 +2974,30 @@ class Translator {
       return int(input("space").c.x) == 1 ? k : Math("multiply_add", k, Const(0.5f), Const(0.5f));
     }
     if (category == "kma_melanin") {
-      /* shortcut: Karma's formula is not known (native code). This is Cycles' melanin model of
-       * the Principled Hair BSDF, and the color of that absorption at azimuthal roughness 0
-       * (inverse of chiang_hair_absorption_from_color); compare with Karma renders. */
-      Val eumelanin = input("melanin"), pheomelanin = input("pheomelanin");
+      /* Karma's formula, read from Karma CPU renders of both outputs (s57,
+       * test/kmafurvol_s48/probe_melanin_karma.py): 15 x the d'Eon eumelanin and pheomelanin
+       * absorption, linear in the amount, at most 9.2103 (-log 1e-4), color exp(-absorp).
+       * Artistic: eumelanin melanin (1 - redness), pheomelanin 2 melanin redness; physically
+       * based: melanin, its pheomelanin part Pheomelanin.
+       * shortcut: Scale is taken as a factor on the absorption (only its default 1 was read). */
+      const Val melanin = input("melanin");
+      const Val part = int(input("mode").c.x) == 0 ? input("redness") : input("pheomelanin");
+      const Val eumelanin = Math("multiply", melanin, Math("subtract", Const(1.0f), part));
+      Val pheomelanin = Math("multiply", melanin, part);
       if (int(input("mode").c.x) == 0) {
-        /* Artistic: amount and redness. */
-        const Val amount = Math(
-            "multiply",
-            Math("logarithm",
-                 Math("maximum", Math("subtract", Const(1.0f), eumelanin), Const(0.0001f)),
-                 Const(2.718281828f)),
-            Const(-1.0f));
-        const Val redness = input("redness");
-        eumelanin = Math("multiply", amount, Math("subtract", Const(1.0f), redness));
-        pheomelanin = Math("multiply", amount, redness);
+        pheomelanin = Math("multiply", pheomelanin, Const(2.0f));
       }
-      const Val absorption = Scale(VMath("add",
-                                         Scale(Const(0.506f, 0.841f, 1.653f), eumelanin),
-                                         Scale(Const(0.343f, 0.733f, 1.924f), pheomelanin)),
-                                   input("scale"));
+      const Val absorption = VMath(
+          "minimum",
+          Scale(VMath("add",
+                      Scale(Const(6.285f, 10.455f, 20.55f), eumelanin),
+                      Scale(Const(2.805f, 6.0f, 15.75f), pheomelanin)),
+                input("scale")),
+          Const(9.2103f, 9.2103f, 9.2103f));
       if (output == "absorp") {
         return absorption;
       }
-      /* exp(-5.969 sqrt(absorption)) */
-      return VMath("power",
-                   Const(2.718281828f),
-                   Scale(VMath("power", absorption, Const(0.5f)), Const(-5.969f)));
+      return VMath("power", Const(2.718281828f), Scale(absorption, Const(-1.0f)));
     }
     if (category == "kma_light_projection") {
       /* In a light filter of a light (LinkMaterialXNode): the projection from the light. */
@@ -2968,6 +3344,12 @@ class Translator {
       if (file.str.empty()) {
         return input("default");
       }
+      /* A missing file reads the default value at every lookup, as Karma's texture() calls
+       * (mxstd.h): the image blends 3 equal values. */
+      const bool missing = FileMissing(file.str);
+      if (missing && category == "hextiledimage") {
+        return input("default");
+      }
       std::vector<std::pair<const char *, Val>> params = {
           {"Vector", VMath("multiply", input("texcoord"), input("tiling"))},
           {"Rotation", input("rotation")},
@@ -2979,7 +3361,8 @@ class Translator {
           {"Falloff", input("falloff")}};
       if (category == "hextilednormalmap") {
         return MxHextiledNormal(params,
-                                file.str,
+                                missing ? std::string() : file.str,
+                                input("default"),
                                 input("strength"),
                                 input("flip_g").c.x != 0.0f,
                                 input("normal"),
@@ -3145,9 +3528,11 @@ class Translator {
   }
 
   /* MaterialX's hextilednormalmap: each lookup is a tangent space normal in the frame turned with
-   * its coordinates, the normals are blended by their surface gradients (Mikkelsen 2020). */
+   * its coordinates, the normals are blended by their surface gradients (Mikkelsen 2020). Without
+   * a file every lookup is the default texel. */
   ccl_never_inline Val MxHextiledNormal(const std::vector<std::pair<const char *, Val>> &params,
                                         const std::string &file,
+                                        const Val &texel,
                                         const Val &strength,
                                         const bool flipG,
                                         const Val &normal,
@@ -3155,7 +3540,8 @@ class Translator {
                                         const Val &bitangent)
   {
     ShaderNode *tiles = Hextile(false, params);
-    const std::vector<Val> c = HextileLookups(tiles, file, u_colorspace_data);
+    const std::vector<Val> c = file.empty() ? std::vector<Val>(3, texel) :
+                                              HextileLookups(tiles, file, u_colorspace_data);
     const Val n = normal;
     const Val t = tangent.geomDefault ? UvTangent() : tangent;
     const Val b = !bitangent.geomDefault ? bitangent :
@@ -3424,14 +3810,46 @@ class Translator {
     if (colorspace == "acescg" || colorspace == "lin_ap1") {
       return "ACEScg";
     }
+    /* MaterialX's pure gamma curves on Rec.709, by their interop IDs (aliases in Houdini's
+     * configurations); OpenColorIO knows no "gamma22". */
+    if (colorspace == "gamma18" || colorspace == "gamma22" || colorspace == "gamma24") {
+      return "g" + colorspace.substr(5) + "_rec709";
+    }
     /* Other names are looked up in the OpenColorIO configuration. */
     return colorspace;
+  }
+
+  /* Whether a texture file is missing (warned when named). Not checked: Houdini's op: paths and
+   * other schemes (not a drive letter). */
+  bool FileMissing(const std::string &file)
+  {
+    const size_t colon = file.find(':');
+    if ((colon != std::string::npos && colon != 1) || path_exists(ResolvePackagedFile(file))) {
+      return false;
+    }
+    if (!file.empty()) {
+      Warn("image file \"" + file + "\" not found: the default value of the image");
+    }
+    return true;
   }
 
   template<typename InputFn>
   Val Image(const InputFn &input, const Kind kind, const std::string &outType)
   {
     const Val file = input("file");
+    /* UDIM tiles clamp to their edges whatever the address mode, like Karma: the other modes
+     * blend the opposite edge of the tile, or black, into the tile borders. */
+    const bool udim = file.str.find("<UDIM>") != std::string::npos ||
+                      file.str.find("<UVTILE>") != std::string::npos;
+    const std::string uaddress = udim ? "clamp" : input("uaddressmode").str;
+    const std::string vaddress = udim ? "clamp" : input("vaddressmode").str;
+    const std::string filter = input("filtertype").str;
+    const Val texcoord = input("texcoord");
+    /* A missing file reads the default value, as in Karma, instead of Cycles' magenta. Not
+     * checked: UDIM patterns. */
+    if (!udim && FileMissing(file.str)) {
+      return input("default");
+    }
     ShaderNode *image = Create("image_texture");
     SetString(image, "filename", file.str);
     /* MaterialX only color manages color images. Without a color space, detect it from the file
@@ -3442,26 +3860,53 @@ class Translator {
                !isColor                ? u_colorspace_data :
                file.colorspace.empty() ? u_colorspace_auto :
                                          ustring(CyclesColorSpace(file.colorspace)));
-    const std::string address = input("uaddressmode").str;
-    SetEnum(image,
-            "extension",
-            address == "constant" ? "black" :
-            address == "clamp"    ? "clamp" :
-            address == "mirror"   ? "mirror" :
-                                    "periodic");
-    const std::string filter = input("filtertype").str;
+    /* constant (black outside 0..1) clamps and masks below: Cycles' black extension also blends
+     * black into the outer half texel inside 0..1, Karma does not. */
+    const auto extension = [](const std::string &address) {
+      return address == "clamp" || address == "constant" ? "clamp" :
+             address == "mirror"                         ? "mirror" :
+                                                           "periodic";
+    };
+    const bool sameExtension = std::string(extension(uaddress)) == extension(vaddress);
+    SetEnum(image, "extension", sameExtension ? extension(uaddress) : "clamp");
     SetEnum(image,
             "interpolation",
             filter == "closest" ? "closest" :
             filter == "cubic"   ? "cubic" :
                                   "linear");
-    Link(input("texcoord"), In(image, "Vector"));
-    const Val color = ImageColor(image);
+    if (sameExtension) {
+      Link(texcoord, In(image, "Vector"));
+    }
+    else {
+      /* Cycles has one extension for both axes: wrap each coordinate before the lookup, and the
+       * image extends its edges. shortcut: periodic and mirror do not filter across the wrap
+       * then (half a texel at the image edges). */
+      const auto wrap = [&](const int i, const std::string &address) {
+        const Val x = Component(texcoord, i);
+        const std::string mode = extension(address);
+        return mode == "periodic" ? Math("fraction", x) :
+               mode == "mirror"   ? Math("pingpong", x, Const(1.0f)) :
+                                    x;
+      };
+      Link(Combine(wrap(0, uaddress), wrap(1, vaddress), Const(0.0f)), In(image, "Vector"));
+    }
+    Val color = ImageColor(image);
 #ifdef WITH_HYDRA_MAYA
     /* The file's values, as MaterialX defines image and Maya reads its file textures: straight
      * alpha files keep straight colors. Karma (above) premultiplies them. */
     SetEnum(image, "alpha_type", "channel_packed");
 #endif
+    if (uaddress == "constant" || vaddress == "constant") {
+      /* 1 where |u - 0.5| <= 0.5 (and |v - 0.5| <= 0.5) for the constant axes, else 0. */
+      const auto inside = [&](const int i, const std::string &address) {
+        return address != "constant" ?
+                   Const(1.0f) :
+                   Math("compare", Component(texcoord, i), Const(0.5f), Const(0.5f));
+      };
+      color = Mul(Kind::Vec4,
+                  color,
+                  Math("multiply", inside(0, uaddress), inside(1, vaddress)));
+    }
     switch (kind) {
       case Kind::Float:
         return Component(color, 0);
@@ -3483,6 +3928,10 @@ class Translator {
       Link(Mul(Kind::Vec3, input("color"), input("weight")), In(bsdf, "Color"));
       Link(input("roughness"), In(bsdf, "Roughness"));
       LinkGeom(input("normal"), In(bsdf, "Normal"));
+      /* MaterialX's Oren-Nayar compensates only when asked (default off; Karma does the same). */
+      if (category == "oren_nayar_diffuse_bsdf") {
+        SetBool(bsdf, "energy_compensation", input("energy_compensation").c.x != 0.0f);
+      }
       return WithThroughput(Of(Out(bsdf, "BSDF"), Kind::Closure), Const(0.0f));
     }
     if (category == "translucent_bsdf") {
@@ -3534,6 +3983,7 @@ class Translator {
         Link(input("tint"), In(bsdf, "Specular Tint"));
         Link(input("ior"), In(bsdf, "IOR"));
         Link(RoughnessFromAlpha(input("roughness")), In(bsdf, "Roughness"));
+        LinkAnisotropy(input("roughness"), bsdf);
         LinkGeom(input("normal"), In(bsdf, "Normal"));
         LinkGeom(input("tangent"), In(bsdf, "Tangent"));
         linkThinFilm(bsdf);
@@ -3556,6 +4006,7 @@ class Translator {
         Link(input("tint"), In(bsdf, "Specular Tint"));
         Link(input("ior"), In(bsdf, "IOR"));
         Link(RoughnessFromAlpha(input("roughness")), In(bsdf, "Roughness"));
+        LinkAnisotropy(input("roughness"), bsdf);
         Link(Const(1.0f), In(bsdf, "Transmission Weight"));
         Link(Const(1.0f), In(bsdf, "Thin Wall"));
         LinkGeom(input("normal"), In(bsdf, "Normal"));
@@ -3569,6 +4020,8 @@ class Translator {
       Link(Mul(Kind::Vec3, input("tint"), input("weight")), In(bsdf, "Color"));
       Link(ior, In(bsdf, "IOR"));
       Link(RefractionRoughness(ior, input("roughness")), In(bsdf, "Roughness"));
+      LinkAnisotropy(input("roughness"), bsdf);
+      LinkGeom(input("tangent"), In(bsdf, "Tangent"));
       LinkGeom(input("normal"), In(bsdf, "Normal"));
       linkThinFilm(bsdf);
       linkRetroreflective(bsdf);
@@ -3609,6 +4062,7 @@ class Translator {
           Link(input("color82"), In(bsdf, "Edge Tint"));
         }
         Link(RoughnessFromAlpha(input("roughness")), In(bsdf, "Roughness"));
+        LinkAnisotropy(input("roughness"), bsdf);
         LinkGeom(input("normal"), In(bsdf, "Normal"));
         LinkGeom(input("tangent"), In(bsdf, "Tangent"));
         linkThinFilm(bsdf);
@@ -3629,6 +4083,20 @@ class Translator {
           reflection, Refraction(input("weight"), ior, input("roughness"), input("normal"), _thin)));
     }
     if (category == "sheen_bsdf") {
+      if (input("mode").str != "zeltner") {
+        /* conty_kulla (the default) as Karma's mxpbr_sheen: a diffuse BSDF of the color weighted
+         * by the Imageworks sheen albedo, over the base weighted by 1 - that albedo. mxpbr.h
+         * writes clr * 2 * diffuse(), but Karma renders it at half of that against Cycles'
+         * Diffuse BSDF (MaterialX TestSuite sheen tiles: 2.04x and 2.16x with the 2). */
+        const Val albedo = Math("multiply",
+                                Cast(input("weight"), Kind::Float),
+                                ImageworksSheenAlbedo(input("normal"), input("roughness")));
+        ShaderNode *bsdf = Create("diffuse_bsdf");
+        Link(Scale(input("color"), albedo), In(bsdf, "Color"));
+        LinkGeom(input("normal"), In(bsdf, "Normal"));
+        return WithThroughput(Of(Out(bsdf, "BSDF"), Kind::Closure),
+                              Math("subtract", Const(1.0f), albedo));
+      }
       ShaderNode *bsdf = Create("sheen_bsdf");
       SetEnum(bsdf, "distribution", "microfiber");
       Link(Mul(Kind::Vec3, input("color"), input("weight")), In(bsdf, "Color"));
@@ -3926,7 +4394,22 @@ class Translator {
       ShaderNode *emission = Create("emission");
       Link(input("emission_color"), In(emission, "Color"));
       Link(input("emission"), In(emission, "Strength"));
-      return Opacity(Of(Out(emission, "Emission"), Kind::Closure), input("opacity"));
+      const Val closure = Of(Out(emission, "Emission"), Kind::Closure);
+      const Val opacity = input("opacity"), transmission = input("transmission");
+      const Val transmissionColor = input("transmission_color");
+      if (IsZero(transmission)) {
+        return Opacity(closure, opacity);
+      }
+      /* As MaterialX's GLSL and Karma (mxpbr_unlit): the emission times the opacity, seen
+       * through mix(1, transmission * transmission_color, opacity). */
+      ShaderNode *transparent = Create("transparent_bsdf");
+      Link(Mix(Kind::Vec3,
+               opacity,
+               Const(1.0f, 1.0f, 1.0f),
+               Mul(Kind::Vec3, transmissionColor, transmission)),
+           In(transparent, "Color"));
+      return AddClosures(Weighted(closure, opacity),
+                         Of(Out(transparent, "BSDF"), Kind::Closure));
     }
     if (category == "displacement") {
       const Val displacement = input("displacement");
@@ -3985,6 +4468,7 @@ class Translator {
       Link(Const(0.0f, 0.0f, 0.0f), In(bsdf, "Specular Tint"));
       Link(ior, In(bsdf, "IOR"));
       Link(RoughnessFromAlpha(roughness), In(bsdf, "Roughness"));
+      LinkAnisotropy(roughness, bsdf);
       Link(Const(1.0f), In(bsdf, "Transmission Weight"));
       Link(Const(1.0f), In(bsdf, "Thin Wall"));
       LinkGeom(normal, In(bsdf, "Normal"));
@@ -4023,6 +4507,71 @@ class Translator {
     return v.isConstant() && v.c.x == 1.0f && v.c.y == 1.0f && v.c.z == 1.0f;
   }
 
+  /* HD_CYCLES_MTLX_LAYER_EXACT=1 (ROADMAP 36 L2): layer(dielectric_bsdf R, a diffuse or conductor
+   * base) as Cycles' exact layered BSDF, which simulates the light bouncing between coat and base
+   * instead of weighting the base by the coat's throughput. Other stacks, and coats with a tint
+   * (a reflection tint in MaterialX), thin film, retroreflection or a normal of their own, keep
+   * the approximate layering. A rough diffuse base (Oren-Nayar, Burley) is Oren-Nayar, as the
+   * Diffuse BSDF it maps to without layering.
+   * shortcut: the base's own `energy_compensation` is not read (the node's switch, on, covers coat
+   * and base); read it if an uncompensated base under a coat must match Karma closely. */
+  template<typename InputFn>
+  std::optional<Val> LayerExact(const mx::NodePtr &top,
+                                const mx::NodePtr &base,
+                                const Scope *scope,
+                                const InputFn &input)
+  {
+    static const bool exact = TfGetenvBool("HD_CYCLES_MTLX_LAYER_EXACT", false);
+    if (!exact || !top || !base || top->getCategory() != "dielectric_bsdf") {
+      return std::nullopt;
+    }
+    const std::string &baseCategory = base->getCategory();
+    const bool metal = baseCategory == "conductor_bsdf";
+    if (!metal && baseCategory != "oren_nayar_diffuse_bsdf" &&
+        baseCategory != "burley_diffuse_bsdf")
+    {
+      return std::nullopt;
+    }
+    const auto coat = [&](const char *name) { return Input(top, name, scope); };
+    const auto under = [&](const char *name) { return Input(base, name, scope); };
+    if (coat("scatter_mode").str != "R" || !IsWhite(coat("tint")) ||
+        !IsZero(coat("thinfilm_thickness")) || !IsZero(coat("retroreflective")) ||
+        !coat("normal").geomDefault || (metal && !IsZero(under("thinfilm_thickness"))))
+    {
+      return std::nullopt;
+    }
+
+    ShaderNode *bsdf = Create("layered_bsdf");
+    Link(coat("ior"), In(bsdf, "Coat IOR"));
+    Link(RoughnessFromAlpha(coat("roughness")), In(bsdf, "Coat Roughness"));
+    LinkGeom(under("normal"), In(bsdf, "Normal"));
+    if (metal) {
+      /* Normal incidence reflectance of the complex IOR, for the closure's Schlick conductor.
+       * shortcut: the base weight scales F0, not the whole base lobe; exact for weight 1. */
+      const Val one = Const(1.0f), n = under("ior"), k = under("extinction");
+      const Val k2 = VMath("multiply", k, k);
+      const Val nm1 = VMath("subtract", n, one), np1 = VMath("add", n, one);
+      const Val f0 = VMath("divide",
+                           VMath("multiply_add", nm1, nm1, k2),
+                           VMath("multiply_add", np1, np1, k2));
+      SetEnum(bsdf, "base_type", "metal");
+      Link(Mul(Kind::Vec3, f0, under("weight")), In(bsdf, "Base Color"));
+      Link(RoughnessFromAlpha(under("roughness")), In(bsdf, "Base Roughness"));
+    }
+    else {
+      Link(Mul(Kind::Vec3, under("color"), under("weight")), In(bsdf, "Base Color"));
+      Link(under("roughness"), In(bsdf, "Diffuse Roughness"));
+    }
+    /* A coat of weight w covers that part of the base: the base alone shows under the rest. The
+     * stack is opaque (throughput 0), as its base. */
+    const Val layered = Of(Out(bsdf, "BSDF"), Kind::Closure);
+    const Val weight = coat("weight");
+    return WithThroughput(weight.isConstant() && weight.c.x == 1.0f ?
+                              layered :
+                              Mix(Kind::Closure, weight, input("base"), layered),
+                          Const(0.0f));
+  }
+
   /* Principled BSDF inputs set by the surface shader translations. */
   struct Principled {
     Val baseColor, metallic, roughness, ior, alpha, normal, diffuseRoughness;
@@ -4033,6 +4582,12 @@ class Translator {
     Val sheenWeight, sheenRoughness, sheenTint;
     Val emissionColor, emissionStrength;
     Val thinFilmThickness, thinFilmIor, thinWall;
+    /* Off: MaterialX's uncompensated Oren-Nayar diffuse (standard_surface). */
+    bool diffuseEnergyCompensation = true;
+    /* On: the metal is MaterialX's artistic_ior conductor (standard_surface), not F82 tint. */
+    bool metallicArtisticIor = false;
+    /* On: the coat color tints the layers below at every angle (standard_surface). */
+    bool coatConstantTint = false;
   };
 
   Val CreatePrincipled(const Principled &p)
@@ -4047,6 +4602,9 @@ class Translator {
     set(p.alpha, "Alpha");
     LinkGeom(p.normal, In(bsdf, "Normal"));
     set(p.diffuseRoughness, "Diffuse Roughness");
+    SetBool(bsdf, "diffuse_energy_compensation", p.diffuseEnergyCompensation);
+    SetBool(bsdf, "metallic_artistic_ior", p.metallicArtisticIor);
+    SetBool(bsdf, "coat_constant_tint", p.coatConstantTint);
     set(p.subsurfaceWeight, "Subsurface Weight");
     set(p.subsurfaceRadius, "Subsurface Radius");
     set(p.subsurfaceScale, "Subsurface Scale");
@@ -4137,9 +4695,9 @@ class Translator {
    * object transmits the color squared, as Karma renders it. The Principled BSDF tints each
    * interface by the square root of its base color: square the color, except for a thin wall,
    * which Cycles tints by the base color once, as the graph does. With a transmission depth > 0
-   * (OpenPBR only; a connected depth counts as > 0) the graph leaves the interfaces untinted and
+   * (OpenPBR and standard_surface; a connected depth counts as > 0) the surface is untinted and
    * absorbs in the volume: with the interior volume the surface is untinted where the depth is
-   * > 0 (also inside the medium of an earlier OpenPBR of the mix). Without it (a mixed Cycles
+   * > 0 (also inside the medium of an earlier surface of the mix). Without it (a mixed Cycles
    * network) the color tints as the Principled BSDF does. A thin wall has no volume and ignores
    * the depth: tinted once per wall, as Karma renders it. */
   Val TransmissionColor(const Val &color,
@@ -4172,23 +4730,92 @@ class Translator {
   template<typename InputFn> Val StandardSurface(const InputFn &input)
   {
     Principled p;
-    p.baseColor = BaseColor(Mul(Kind::Vec3, input("base_color"), input("base")),
-                            input("subsurface"),
-                            input("subsurface_color"),
-                            input("transmission"),
-                            input("transmission_color"),
-                            input("thin_walled"),
-                            /* Houdini's standard_surface graph ignores transmission_depth. */
-                            Const(0.0f));
-    p.metallic = input("metalness");
+    const auto saturate = [&](const Val &v) {
+      return Math("minimum", Math("maximum", v, Const(0.0f)), Const(1.0f));
+    };
+    const Val coat = input("coat"), metalness = input("metalness");
+    Val diffuseColor = input("base_color"), subsurfaceColor = input("subsurface_color");
+    const Val affectColor = input("coat_affect_color");
+    if (!IsZero(coat) && !IsZero(affectColor)) {
+      /* Coat gamma of the graph: the diffuse and subsurface colors to the power
+       * 1 + saturate(coat) coat_affect_color. Not the metal F0, which shares the Principled base
+       * color: fade the exponent by the metalness, exact at metalness 0 and 1. */
+      const Val gamma = Math("multiply_add",
+                             Math("multiply", saturate(coat), affectColor),
+                             Math("subtract", Const(1.0f), saturate(metalness)),
+                             Const(1.0f));
+      diffuseColor = VMath("power", VMath("maximum", diffuseColor, Const(0.0f)), gamma);
+      subsurfaceColor = VMath("power", VMath("maximum", subsurfaceColor, Const(0.0f)), gamma);
+    }
+    const Val opaqueColor = BaseColor(Mul(Kind::Vec3, diffuseColor, input("base")),
+                                      input("subsurface"),
+                                      subsurfaceColor,
+                                      Const(0.0f),
+                                      Val(),
+                                      Val(),
+                                      Val());
+    /* The interior of a closed transmissive surface with a depth > 0 is a Beer's law medium
+     * (Autodesk spec, Karma), with transmission_scatter as in Houdini's standard_surface to
+     * open_pbr_surface translation (Karma ignores the scatter), as for OpenPBR. */
+    const Val transmission = input("transmission"), thinWall = input("thin_walled");
+    const Val depth = input("transmission_depth"), transmissionColor = input("transmission_color"),
+              transmissionScatter = input("transmission_scatter");
+    const bool wantsInterior = interiorVolume && !IsZero(transmission) &&
+                               !(depth.isConstant() && depth.c.x <= 0.0f) &&
+                               !(thinWall.isConstant() && thinWall.c.x == 1.0f);
+    const bool clear = IsWhite(transmissionColor) && IsZero(transmissionScatter) &&
+                       transmissionScatter.c.y == 0.0f && transmissionScatter.c.z == 0.0f;
+    const bool interior = wantsInterior &&
+                          (clear ||
+                           InteriorVolume(transmissionColor,
+                                          depth,
+                                          transmissionScatter,
+                                          input("transmission_scatter_anisotropy")) ||
+                           _interior.kind != Kind::None);
+    const Val transmissionTint = IsZero(transmission) ?
+                                     Val() :
+                                     TransmissionColor(
+                                         transmissionColor, thinWall, depth, interior);
+    p.baseColor = IsZero(transmission) ?
+                      opaqueColor :
+                      Mix(Kind::Vec3, transmission, opaqueColor, transmissionTint);
+    if (!IsZero(coat) && !IsZero(input("coat_anisotropy"))) {
+      Warn(
+          "standard_surface coat_anisotropy is not supported: the coat is isotropic "
+          "(coat_rotation is ignored)");
+    }
+    /* coat_affect_roughness roughens everything under the coat: specular, metal, transmission. */
+    const Val affectRoughness = input("coat_affect_roughness");
+    const bool roughened = !IsZero(coat) && !IsZero(affectRoughness);
+    const Val roughening = roughened ? Math("multiply",
+                                            Math("multiply", affectRoughness, coat),
+                                            input("coat_roughness")) :
+                                       Val();
+    const auto underCoat = [&](const Val &roughness) {
+      return roughened ? Mix(Kind::Float, roughening, roughness, Const(1.0f)) : roughness;
+    };
+    p.metallic = metalness;
+    /* The graph's metal: conductor_bsdf of artistic_ior(base_color x base, specular_color x
+     * specular), brighter towards grazing angles than the F82 tint model (KI #144).
+     * HD_CYCLES_MTLX_METAL_F82=1 restores the F82 tint metal of earlier versions. */
+    static const bool metalF82 = TfGetenvBool("HD_CYCLES_MTLX_METAL_F82", false);
+    p.metallicArtisticIor = !metalF82;
     p.diffuseRoughness = input("diffuse_roughness");
-    p.roughness = input("specular_roughness");
+    /* MaterialX's standard_surface graph: oren_nayar_diffuse_bsdf without energy compensation. */
+    p.diffuseEnergyCompensation = false;
+    p.roughness = underCoat(input("specular_roughness"));
     p.ior = input("specular_IOR");
     p.specularLevel = Math("multiply", input("specular"), Const(0.5f));
     p.specularTint = input("specular_color");
     p.anisotropic = input("specular_anisotropy");
     p.anisotropicRotation = input("specular_rotation");
-    p.transmissionWeight = input("transmission");
+    p.transmissionWeight = transmission;
+    /* An Abbe number, 0 for none, as in Karma. A constant 0 sets the scale to 0, so that the
+     * shader does not render with wavelengths. Thin walls have no dispersion in Cycles either. */
+    const Val dispersion = input("transmission_dispersion");
+    const bool noDispersion = dispersion.isConstant() && dispersion.c.x <= 0.0f;
+    p.transmissionDispersionScale = Const(noDispersion ? 0.0f : 1.0f);
+    p.transmissionDispersionAbbe = dispersion;
     p.subsurfaceWeight = input("subsurface");
     p.subsurfaceRadius = input("subsurface_radius");
     p.subsurfaceScale = input("subsurface_scale");
@@ -4198,6 +4825,8 @@ class Translator {
     p.sheenRoughness = input("sheen_roughness");
     p.coatWeight = input("coat");
     p.coatTint = input("coat_color");
+    /* The graph's coat_attenuation, mix(1, coat_color, coat), is the same at every angle. */
+    p.coatConstantTint = true;
     p.coatRoughness = input("coat_roughness");
     p.coatIor = input("coat_IOR");
     p.coatNormal = input("coat_normal");
@@ -4205,11 +4834,28 @@ class Translator {
     p.emissionColor = input("emission_color");
     p.thinFilmThickness = input("thin_film_thickness");
     p.thinFilmIor = input("thin_film_IOR");
-    p.alpha = Average(input("opacity"));
-    p.thinWall = input("thin_walled");
+    /* The graph's luminance, with Houdini's default lumacoeffs. Grey stays exact (no
+     * transparency from rounding at an opacity of 1). */
+    const Val opacity = input("opacity");
+    p.alpha = opacity.isConstant() && opacity.c.x == opacity.c.y && opacity.c.y == opacity.c.z ?
+                  Const(opacity.c.x) :
+                  VMath("dot_product",
+                        opacity,
+                        Const(0.2722287f, 0.6740818f, 0.0536895f),
+                        Const(0.0f),
+                        true);
+    p.thinWall = thinWall;
     p.normal = input("normal");
     p.tangent = input("tangent");
-    return CreatePrincipled(p);
+    const Val bsdf = CreatePrincipled(p);
+    const Val extraRoughness = input("transmission_extra_roughness");
+    if (!IsZero(transmission) && !IsZero(extraRoughness)) {
+      /* Only the refraction is rougher: the Principled Transmission Roughness (the default, < 0,
+       * takes the Roughness). */
+      Link(underCoat(saturate(Math("add", input("specular_roughness"), extraRoughness))),
+           In(bsdf.out->parent, "Transmission Roughness"));
+    }
+    return bsdf;
   }
 
   template<typename InputFn> Val OpenPbrSurface(const InputFn &input)
@@ -4367,6 +5013,12 @@ class Translator {
    * volume of transmission_depth itself. */
   template<typename InputFn> Val OpenPbrBsdf(const InputFn &input)
   {
+    /* OpenPBR 1.2 inputs (unreleased spec, Houdini 22 ships 1.1.1): mapped only with
+     * HD_CYCLES_MTLX_OPENPBR_12=1, so a USD from a 1.2 exporter renders like Karma meanwhile.
+     * Without the flag an authored one is not read, so it warns as ignored. */
+    static const bool openpbr12 = TfGetenvBool("HD_CYCLES_MTLX_OPENPBR_12", false);
+    static const std::set<std::string> v12 = {
+        "specular_haze", "specular_haze_spread", "specular_retroreflectivity", "emission_weight"};
     ShaderNode *bsdf = Create("open_pbr_bsdf");
     for (ShaderInput *in : bsdf->inputs) {
       if (in->flags() & SocketType::SVM_INTERNAL) {
@@ -4375,6 +5027,9 @@ class Translator {
       std::string name = in->name().string();
       for (char &c : name) {
         c = (c == ' ') ? '_' : char(std::tolower(static_cast<unsigned char>(c)));
+      }
+      if (!openpbr12 && v12.count(name)) {
+        continue;
       }
       LinkGeom(input(name.c_str()), in);
     }
@@ -4518,7 +5173,15 @@ class Translator {
     p.alpha = threshold.isConstant() && threshold.c.x <= 0.0f ?
                   opacity :
                   Math("subtract", Const(1.0f), Math("less_than", opacity, threshold));
-    p.normal = input("normal");
+    /* normal is in tangent space (MaterialX's graph: normalmap(normal * 0.5 + 0.5)), the
+     * Principled Normal in world space. A constant keeps the shading normal, as on the USD path. */
+    const Val normal = input("normal");
+    if (!normal.isConstant()) {
+      ShaderNode *normalMap = Create("normal_map");
+      SetEnum(normalMap, "space", "tangent");
+      Link(VMath("multiply_add", normal, Const(0.5f), Const(0.5f)), In(normalMap, "Color"));
+      p.normal = Of(Out(normalMap, "Normal"), Kind::Vec3);
+    }
     return CreatePrincipled(p);
   }
 
@@ -4567,11 +5230,47 @@ class Translator {
     p.coatNormal = input("clearcoat_normal");
     p.emissionColor = input("emissive");
     p.emissionStrength = input("emissive_strength");
-    /* Alpha mode 0 is opaque. */
-    p.alpha = IsZero(input("alpha_mode")) ? Const(1.0f) : input("alpha");
+    /* Alpha mode 0 is opaque, 1 (MASK) cuts out below alpha_cutoff (the graph's ifgreatereq),
+     * 2 (BLEND) is alpha. */
+    const Val alphaMode = input("alpha_mode");
+    const bool mask = alphaMode.isConstant() && alphaMode.c.x == 1.0f;
+    p.alpha = IsZero(alphaMode) ? Const(1.0f) :
+              mask              ? Math("subtract",
+                                       Const(1.0f),
+                                       Math("less_than", input("alpha"), input("alpha_cutoff"))) :
+                                  input("alpha");
     p.normal = input("normal");
     p.tangent = input("tangent");
-    return CreatePrincipled(p);
+    /* KHR_materials_anisotropy as the graph: alpha (mix(r^2, 1, strength^2), r^2) along the
+     * tangent turned counterclockwise by anisotropy_rotation (radians). */
+    const Val strength = input("anisotropy_strength");
+    Val alpha;
+    if (!IsZero(strength)) {
+      const Val r2 = Math("multiply", p.roughness, p.roughness);
+      alpha = Combine(Mix(Kind::Float, Math("multiply", strength, strength), r2, Const(1.0f)),
+                      r2,
+                      Const(0.0f));
+      p.roughness = RoughnessFromAlpha(alpha);
+    }
+    const Val rotation = Math("multiply", input("anisotropy_rotation"), Const(0.5f * M_1_PI_F));
+    const auto create = [&](const Principled &principled) {
+      const Val bsdf = CreatePrincipled(principled);
+      if (alpha.kind != Kind::None) {
+        LinkAnisotropy(alpha, bsdf.out->parent, rotation);
+      }
+      return bsdf;
+    };
+    /* KHR_materials_iridescence: a thin film of the iridescence weight on the dielectric and
+     * metal reflections, as the graph's mixes. */
+    const Val iridescence = input("iridescence");
+    if (IsZero(iridescence)) {
+      return create(p);
+    }
+    const Val plain = iridescence.isConstant() && iridescence.c.x >= 1.0f ? Val() : create(p);
+    p.thinFilmThickness = input("iridescence_thickness");
+    p.thinFilmIor = input("iridescence_ior");
+    const Val film = create(p);
+    return plain.kind == Kind::None ? film : Mix(Kind::Closure, iridescence, plain, film);
   }
 };
 
