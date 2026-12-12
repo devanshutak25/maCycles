@@ -26,6 +26,7 @@ from . import cycles_panels, defer
 
 LIGHT = 'light'
 OBJECT = 'object'
+DISPLACEMENT = 'displacement'
 
 # (attribute, type, default, nice name, applies to): Blender's defaults, except that lights are not
 # visible to the camera (Maya and Arnold), like the delegate's default for USD lights.
@@ -51,6 +52,7 @@ ATTRIBUTES = [
     ('cyclesVisibleTransmission', 'bool', True, 'Transmission', OBJECT),
     ('cyclesVisibleVolumeScatter', 'bool', True, 'Volume Scatter', OBJECT),
     ('cyclesVisibleShadow', 'bool', True, 'Shadow', OBJECT),
+    ('cyclesVisibleRaycast', 'bool', True, 'Raycast', OBJECT),
     ('cyclesHoldout', 'bool', False, 'Holdout', OBJECT),
     ('cyclesShadowCatcher', 'bool', False, 'Shadow Catcher', OBJECT),
     ('cyclesCausticsCaster', 'bool', False, 'Cast Shadow Caustics', OBJECT),
@@ -64,9 +66,19 @@ ATTRIBUTES = [
     ('cyclesDicingRate', 'float', 1.0, 'Dicing Rate', OBJECT),
     ('cyclesCameraCull', 'bool', False, 'Camera Culling', OBJECT),
     ('cyclesDistanceCull', 'bool', False, 'Distance Culling', OBJECT),
+    ('cyclesAoDistance', 'float', 0.0, 'AO Distance', OBJECT),
+    ('cyclesTerminatorGeometryOffset', 'float', 0.1, 'Shadow Terminator Geometry Offset', OBJECT),
+    ('cyclesTerminatorShadingOffset', 'float', 0.0, 'Shadow Terminator Shading Offset', OBJECT),
+    ('cyclesOutlines', 'bool', True, 'Outlines', OBJECT),
+
+    # Read by materials.py (_displacement_method), not sent as an override.
+    ('cyclesDisplacementMethod', 'enum', 'Both:Bump:Displacement', 'Displacement Method',
+     DISPLACEMENT),
 ]
 # Extension attributes: every node of these types has them, files keep the changed values.
-NODE_TYPES = {LIGHT: ['light'], OBJECT: ['transform', 'mesh', 'nurbsSurface', 'nurbsCurve']}
+NODE_TYPES = {LIGHT: ['light'], OBJECT: ['transform', 'mesh', 'nurbsSurface', 'nurbsCurve'],
+              DISPLACEMENT: ['displacementShader', 'cyclesDisplacement',
+                             'cyclesVectorDisplacement']}
 SHAPES = ('mesh', 'nurbsSurface', 'nurbsCurve')
 # Arnold's lights (MtoA), when loaded: only their ai* attributes are read.
 ARNOLD_LIGHTS = ('aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'aiSkyDomeLight',
@@ -92,11 +104,15 @@ def register_attributes():
     """Add the Cycles extension attributes (once per Maya session, they outlive the plug-in)."""
     for name, kind, default, nice, applies in ATTRIBUTES:
         for node_type in NODE_TYPES[applies]:
+            if applies == DISPLACEMENT and node_type not in cmds.allNodeTypes():
+                continue  # The plug-in's nodes are not registered (tests of this module alone).
             if cmds.attributeQuery(name, type=node_type, exists=True):
                 continue
             flags = {'nodeType': node_type, 'longName': name, 'niceName': nice}
             if kind == 'string':
                 flags['dataType'] = 'string'
+            elif kind == 'enum':
+                flags.update(attributeType='enum', enumName=default)
             else:
                 flags['attributeType'] = kind
                 flags['defaultValue'] = default
@@ -104,6 +120,10 @@ def register_attributes():
                 flags.update(minValue=0.0, maxValue=180.0)
             elif name == 'cyclesDicingRate':
                 flags.update(minValue=0.1, softMaxValue=10.0)
+            elif name == 'cyclesAoDistance':
+                flags.update(minValue=0.0, softMaxValue=100.0)
+            elif name.startswith('cyclesTerminator'):
+                flags.update(minValue=0.0, maxValue=1.0)
             elif name in ('cyclesMaxBounces', 'cyclesPassIndex', 'cyclesMotionSteps'):
                 flags.update(minValue=0, softMaxValue=16 if name != 'cyclesMaxBounces' else 1024)
             elif name == 'cyclesDielectricPriority':
@@ -116,6 +136,12 @@ def _ae_content(node):
     try:
         node_type = cmds.nodeType(node)
     except RuntimeError:
+        return
+    if node_type in NODE_TYPES[DISPLACEMENT]:
+        if cmds.attributeQuery('cyclesDisplacementMethod', node=node, exists=True):
+            cmds.editorTemplate(beginLayout='Cycles', collapse=False)
+            cmds.editorTemplate(addControl='cyclesDisplacementMethod')
+            cmds.editorTemplate(endLayout=True)
         return
     light = 'light' in (cmds.nodeType(node, inherited=True) or [])
     applies = LIGHT if light else OBJECT
@@ -299,6 +325,7 @@ def object_settings(fn):
         'visible_volume_scatter': (_get(fn, 'cyclesVisibleVolumeScatter', True) and
                                    _get(fn, 'aiVisibleInVolume', True)),
         'visible_shadow': _get(fn, 'cyclesVisibleShadow', True) and _get(fn, 'castsShadows', True),
+        'visible_raycast': _get(fn, 'cyclesVisibleRaycast', True),
     }
     for key, value in visible.items():
         if not value:
@@ -315,13 +342,21 @@ def object_settings(fn):
         settings[prefix + 'use_holdout'] = True
     if not _get(fn, 'cyclesUseMotionBlur', True):
         settings[prefix + 'use_motion_blur'] = False
+    if not _get(fn, 'cyclesOutlines', True):
+        settings['primvars:karma:object:outline_enable'] = 0.0
     for name, key, default in (('cyclesPassIndex', 'pass_id', 0),
                                ('cyclesDielectricPriority', 'dielectric_priority', -1),
                                ('cyclesMotionSteps', 'motion_steps', 0),
                                ('cyclesDicingRate', 'dicing_rate', 1.0),
+                               ('cyclesAoDistance', 'ao_distance', 0.0),
+                               ('cyclesTerminatorGeometryOffset',
+                                'shadow_terminator_geometry_offset', 0.1),
+                               ('cyclesTerminatorShadingOffset',
+                                'shadow_terminator_shading_offset', 0.0),
                                ('cyclesLightGroup', 'lightgroup', '')):
         value = _get(fn, name, default)
-        if value != default:
+        # Plugs hold single floats: their 0.1 is not Python's.
+        if abs(value - default) > 1e-6 if isinstance(default, float) else value != default:
             settings[prefix + key] = value
     # A group's light group is also the one of its lights.
     if fn.typeName == 'transform' and prefix + 'lightgroup' in settings:
