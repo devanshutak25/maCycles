@@ -2568,6 +2568,9 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       {"Use CPU Too", t.useCpuToo, VtValue(false)},
       {"GPU Devices", t.gpuDevices, VtValue(std::string())},
       {"Threads", t.threads, VtValue(0)},
+#ifdef WITH_OSL
+      {"Open Shading Language", t.shadingSystem, VtValue(false)},
+#endif
       {"Tile Size", t.tileSize, VtValue(2048)},
       {"Pixel Size (1, 2, 4, 8)", t.pixelSize, VtValue(std::string("1"))},
       {"Resolution Divider", t.useResolutionDivider, VtValue(true)},
@@ -2677,6 +2680,11 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       if (socket.type == SocketType::NODE || own.count(key)) {
         continue;
       }
+#ifndef WITH_PATH_GUIDING
+      if (socket.name.string().find("guiding") != string::npos) {
+        continue;
+      }
+#endif
       /* Types hosts make settings of (not uint visibility masks or float2 jitter samples). */
       const VtValue value = GetNodeValue(node, socket);
       if (value.IsHolding<bool>() || value.IsHolding<int>() || value.IsHolding<float>() ||
