@@ -380,6 +380,8 @@ HdCyclesSession::StudioLight GetStudioLight(const HdRenderSettingsMap &settings)
   light.rotation = VtValue::Cast<float>(find("rotation")).GetWithDefault(0.0f) *
                    (M_PI_F / 180.0f);
   light.opacity = VtValue::Cast<float>(find("opacity")).GetWithDefault(light.opacity);
+  const auto zUp = settings.find(TfToken("cycles:world:z_up"));
+  light.zUp = zUp != settings.end() && VtValue::Cast<bool>(zUp->second).GetWithDefault(false);
   return light;
 }
 
@@ -2639,9 +2641,22 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
        * in Hydra (mayaHydra's). */
       {"Shutter Open", t.shutterOpen, VtValue(0.0f)},
       {"Shutter Close", t.shutterClose, VtValue(0.0f)},
+      // Caustics
+      {"Fake Caustics (off, karma, on)", t.fakeCaustics, VtValue(std::string("karma"))},
       // Override and farm
       {"Material Override (clay or a material path)",
        t.materialOverride,
+       VtValue(std::string())},
+      {"Override Lighting (off, emissive, headlight, dome)",
+       t.overrideLighting,
+       VtValue(std::string("off"))},
+      /* Houdini's viewport Lighting (HUSD_LightingMode), see ViewportLightingMode(). */
+      {"Viewport Lighting (0 no lights, 1 headlight, 2 studio light, 5 scene lights)",
+       t.lightingMode,
+       VtValue(5)},
+      {"Viewport Light Mix", _tokens->viewportLightMix, VtValue(false)},
+      {"Viewport Light Mix Weights (<light group>=<weight> ...)",
+       _tokens->viewportLightMixWeights,
        VtValue(std::string())},
       {"Abort Without GPU", t.abortNoGpu, VtValue(false)},
       {"Abort on Missing Texture", t.abortMissingTexture, VtValue(false)},
@@ -2668,6 +2683,47 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
     descriptors.push_back({label, key, value});
     own.insert(key);
   }
+
+  /* Outlines (GetOutlineSettings) and the studio light of the viewport lighting
+   * (GetStudioLight), with their defaults. */
+  const OutlineSettings outlines;
+  const std::tuple<const char *, const char *, VtValue> outlineSettings[] = {
+      {"enable", "Outlines", VtValue(outlines.enable)},
+      {"apply", "Outlines in Beauty", VtValue(outlines.apply)},
+      {"lines_aovs", "Outline Line Types to AOVs", VtValue(outlines.linesAovs)},
+      {"color", "Outline Color", VtValue(GfVec3f(0.0f))},
+      {"radius", "Outline Radius Scale", VtValue(outlines.radius)},
+      {"depth_threshold", "Outline Depth Threshold Scale", VtValue(outlines.depthThreshold)},
+      {"depth_blend", "Outline Depth Blend", VtValue(outlines.depthBlend)},
+      {"mode", "Outline Mode (determined, random)", VtValue(std::string("determined"))},
+      {"primary", "Outline Primary Rays", VtValue(outlines.primary)},
+      {"primary_samples", "Outline Primary Samples", VtValue(outlines.primarySamples)},
+      {"primary_stencils", "Outline Primary Stencils", VtValue(outlines.primaryStencils)},
+      {"secondary", "Outline Secondary Rays", VtValue(outlines.secondary)},
+      {"secondary_samples", "Outline Secondary Samples", VtValue(outlines.secondarySamples)},
+      {"secondary_stencils", "Outline Secondary Stencils", VtValue(outlines.secondaryStencils)},
+      {"intensity", "Outline Intensity", VtValue(outlines.intensity)},
+      {"fit_min", "Outline Fit Min", VtValue(outlines.fitMin)},
+      {"fit_max", "Outline Fit Max", VtValue(outlines.fitMax)},
+  };
+  for (const auto &[name, label, value] : outlineSettings) {
+    descriptors.push_back({label, TfToken(std::string("cycles:outline:") + name), value});
+  }
+  const HdCyclesSession::StudioLight studio;
+  const std::tuple<const char *, const char *, VtValue> studioSettings[] = {
+      {"light",
+       "Studio Light (city, courtyard, forest, interior, night, studio, sunrise, sunset, file, "
+       "white)",
+       VtValue(std::string("forest"))},
+      {"file", "Studio Light File", VtValue(std::string())},
+      {"strength", "Studio Light Strength", VtValue(studio.strength)},
+      {"rotation", "Studio Light Rotation", VtValue(0.0f)},
+      {"opacity", "Studio Light World Opacity", VtValue(studio.opacity)},
+  };
+  for (const auto &[name, label, value] : studioSettings) {
+    descriptors.push_back({label, TfToken(std::string("cycles:viewport_studio_") + name), value});
+  }
+
   /* The menus above set the passes unless this socket is set (SetDenoiserSockets). */
   own.insert(TfToken("cycles:integrator:denoiser_passes"));
 
@@ -2897,6 +2953,7 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
   }
   else if (TfStringStartsWith(key.GetString(), "cycles:world:")) {
     UpdateWorld();
+    _renderParam->SetStudioLight(GetStudioLight(_settingsMap)); /* Its up axis. */
     ++_settingsVersion;
   }
   else if (key == HdCyclesRenderSettingsTokens->dofApertureSize ||
