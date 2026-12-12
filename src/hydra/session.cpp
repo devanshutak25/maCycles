@@ -666,6 +666,8 @@ void HdCyclesSession::RecreateSession(const SessionParams &params, const ScenePa
   _lastGeometryCount = 0;
   _studioWorld = nullptr;
   _studioObject = nullptr;
+  _customWorld = false;
+  _customWorldShader = nullptr;
   {
     /* The new scene prints its warnings again. Its materials are all deleted (IsSessionUnused),
      * which removed their warnings already. */
@@ -1135,12 +1137,16 @@ void HdCyclesSession::UpdateScene()
     }
 
     if (!background_light) {
-      scene->background->set_shader(scene->default_background);
+      const bool customWorld = _customWorld && overrideLighting == 0;
+      if (customWorld) {
+        _customWorldShader->tag_used(scene);
+      }
+      scene->background->set_shader(customWorld ? _customWorldShader : scene->default_background);
       /* Override Lighting Dome Light is a white dome, but camera rays see a transparent
        * background as in Karma (not opaque like a scene with a dome light). */
       const bool domeOverride = overrideLighting == 3;
-      scene->background->set_transparent(_transparentBackground.value_or(!_customWorld || domeOverride) || viewportDome ||
-                                         baking);
+      scene->background->set_transparent(_transparentBackground.value_or(!customWorld) ||
+                                         viewportDome || baking);
       scene->background->set_visibility(PATH_RAY_VISIBILITY_ALL);
       scene->background->set_lightgroup(ustring());
 
@@ -1151,15 +1157,13 @@ void HdCyclesSession::UpdateScene()
                            (have_lights || _emissiveObjects || overrideLighting) ?
                                           zero_float3() :
                                           make_float3(0.5f);
-      for (ShaderNode *node : scene->default_background->graph->nodes) {
-        if (_customWorld) {
-          break;
-        }
-        if (node->is_a(BackgroundNode::get_node_type())) {
-          BackgroundNode *bgNode = static_cast<BackgroundNode *>(node);
-          bgNode->set_color(color);
-        }
-      }
+      /* A new graph: compiling a black world removes its Background node (constant folding), so
+       * the white dome of Override Lighting after a scene with lights stayed black. */
+      unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+      BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
+      bgNode->set_color(color);
+      graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
+      scene->default_background->set_graph(std::move(graph));
       /* Recompile: the shader kept its color from before (white world light after removing a
        * dome light while other lights stay). */
       scene->default_background->tag_update(scene);
@@ -1268,7 +1272,7 @@ void HdCyclesSession::UpdateStudioLight(Scene *scene, const bool enable)
   /* Blender's viewport studio light (BlenderSync::sync_world without the scene world): the image
    * lights the scene at its strength, camera rays see it times the opacity. Oriented like a dome
    * light of the stage (HdCyclesLight), turned around its pole. */
-  Transform tfm = GetStageUpAxis() == TfToken("Z") ?
+  Transform tfm = _studioLight.zUp || GetStageUpAxis() == TfToken("Z") ?
                       transform_identity() :
                       transform_rotate(-M_PI_2_F, make_float3(1.0f, 0.0f, 0.0f));
   tfm = tfm * transform_rotate(-M_PI_2_F, make_float3(0.0f, 0.0f, 1.0f));
@@ -2071,15 +2075,17 @@ void HdCyclesSession::SetWorldGraph(unique_ptr<ShaderGraph> graph)
 {
   Scene *const scene = session->scene.get();
   _customWorld = graph != nullptr;
-  if (!graph) {
-    graph = make_unique<ShaderGraph>();
-    BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
-    bgNode->set_color(one_float3());
-    graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
-  }
-  scene->default_background->set_graph(std::move(graph));
-  scene->default_background->tag_update(scene);
   _worldDirty = true;
+  if (!graph && !_customWorldShader) {
+    return;
+  }
+  if (!_customWorldShader) {
+    _customWorldShader = scene->create_node<Shader>();
+    _customWorldShader->name = "hdCycles world settings";
+  }
+  /* Without a world, an empty graph releases the images of the last one. */
+  _customWorldShader->set_graph(graph ? std::move(graph) : make_unique<ShaderGraph>());
+  _customWorldShader->tag_update(scene);
 }
 
 void HdCyclesSession::SetTransparentBackground(const std::optional<bool> transparent)
