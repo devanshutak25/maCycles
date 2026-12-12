@@ -40,6 +40,25 @@ TEXTURE_LIMITS = [('No Limit', 'off')] + [(s, s) for s in
 CURVE_SHAPES = [('Rounded Ribbons', 'ribbon'), ('3D Curves', 'thick')]
 FAST_GI = [('Replace', 'replace'), ('Add', 'add')]
 OVERRIDES = [('None', ''), ('Clay', 'clay')]
+FAKE_CAUSTICS = [('Off', 'off'), ('Karma Properties Only', 'karma'), ('On', 'on')]
+OUTLINE_MODES = [('Determined', 'determined'), ('Random', 'random')]
+LIGHTING_OVERRIDES = [('Off', 'off'), ('Emissive Objects', 'emissive'),
+                      ('Headlight', 'headlight'), ('Dome Light', 'dome')]
+# Houdini's viewport lighting modes, which the delegate reads
+SCENE_LIGHTS, STUDIO_LIGHT = 5, 2
+VIEWPORT_LIGHTING = [('Scene Lights', SCENE_LIGHTS), ('Studio Light', STUDIO_LIGHT),
+                     ('Headlight', 1), ('No Lights', 0)]
+STUDIO_LIGHTS = [(s.title(), s) for s in ('city', 'courtyard', 'forest', 'interior', 'night',
+                                          'studio', 'sunrise', 'sunset', 'file', 'white')]
+# Cycles' DenoiserPrefilter, DenoiserQuality and FilterType values
+FINAL_PREFILTERS = [('None', 1), ('Fast', 2), ('Accurate', 3)]
+FINAL_QUALITIES = [('High', 1), ('Balanced', 2), ('Fast', 3)]
+PIXEL_FILTERS = [('Box', 0), ('Gaussian', 1), ('Blackman-Harris', 2)]
+PANORAMAS = [('None', 'none'), ('Equirectangular', 'equirectangular'),
+             ('Equiangular Cubemap Face', 'equiangular_cubemap_face'),
+             ('Mirror Ball', 'mirrorball'), ('Fisheye Equidistant', 'fisheye_equidistant'),
+             ('Fisheye Equisolid', 'fisheye_equisolid'),
+             ('Central Cylindrical', 'panorama_central_cylindrical')]
 OIDN, DLSS = 4, 8
 
 # The delegate's session settings (IsSessionSetting): they apply to a new render, so the Cycles
@@ -95,6 +114,11 @@ SECTIONS = [
             C('cycles:integrator:denoise_start_sample', 'Start Sample'),
             C('cycles:integrator:denoise_use_gpu', 'Use GPU',
               when=(('cycles:integrator:denoiser_type', OIDN),)),
+            C('cycles:denoising_input_passes', 'Passes', PASSES, help='Final renders.'),
+            C('cycles:integrator:denoiser_prefilter', 'Prefilter', FINAL_PREFILTERS,
+              when=(('cycles:integrator:denoiser_type', OIDN),), help='Final renders.'),
+            C('cycles:integrator:denoiser_quality', 'Quality', FINAL_QUALITIES,
+              when=(('cycles:integrator:denoiser_type', OIDN),), help='Final renders.'),
             C('cycles:preview_denoising_input_passes', 'Viewport Passes', PASSES),
             C('cycles:preview_denoising_prefilter', 'Viewport Prefilter', PREFILTERS,
               when=(('cycles:integrator:denoiser_type', OIDN),)),
@@ -117,6 +141,8 @@ SECTIONS = [
               when=(('cycles:integrator:sampling_pattern', 'tabulated_sobol'),)),
             C('cycles:integrator:min_bounce', 'Min Light Bounces'),
             C('cycles:integrator:transparent_min_bounce', 'Min Transparent Bounces'),
+            C('cycles:integrator:use_gsplat_peeling', 'Depth Peel Gaussian Splats',
+              help='Gaussian splats of USD stages in depth order, noise free.'),
         ]),
     ]),
     ('Light Paths', [
@@ -126,11 +152,18 @@ SECTIONS = [
         C('cycles:integrator:max_transmission_bounce', 'Transmission'),
         C('cycles:integrator:max_volume_bounce', 'Volume'),
         C('cycles:integrator:transparent_max_bounce', 'Transparent'),
+        C('cycles:integrator:thin_wall_at_transmission_limit', 'Thin Wall at Transmission Limit',
+          help='Glass past the transmission limit lets light straight through, instead of '
+               'rendering black.'),
         C('cycles:integrator:sample_clamp_direct', 'Clamp Direct'),
         C('cycles:integrator:sample_clamp_indirect', 'Clamp Indirect'),
         C('cycles:integrator:filter_glossy', 'Filter Glossy'),
         C('cycles:integrator:caustics_reflective', 'Reflective Caustics'),
         C('cycles:integrator:caustics_refractive', 'Refractive Caustics'),
+        C('cycles:fake_caustics', 'Fake Caustics', FAKE_CAUSTICS,
+          help='On: tinted see-through shadows of glass and water, without the noise of '
+               'refractive caustics. Karma Properties Only: for materials and objects of USD '
+               'stages that ask for them.'),
         C('cycles:integrator:dielectric_default_priority', 'Dielectric Priority',
           help='Nested dielectric priority of all objects (glass in water, ice in a drink).'),
         ('Fast GI Approximation', [
@@ -147,10 +180,72 @@ SECTIONS = [
         C('cycles:integrator:light_sampling_threshold', 'Light Threshold',
           when=(('cycles:integrator:use_light_tree', False),)),
     ]),
+    ('Volumes', [
+        C('cycles:integrator:volume_ray_marching', 'Biased',
+          help='Ray marching in steps instead of the unbiased method.'),
+        C('cycles:integrator:volume_step_rate', 'Step Rate',
+          when=(('cycles:integrator:volume_ray_marching', True),)),
+        C('cycles:integrator:volume_max_steps', 'Max Steps',
+          when=(('cycles:integrator:volume_ray_marching', True),)),
+    ]),
     ('Film', [
         C('cycles:film:exposure', 'Exposure'),
+        C('cycles:film:filter_type', 'Pixel Filter', PIXEL_FILTERS),
         C('cycles:film:filter_width', 'Pixel Filter Width'),
         C('cycles:background:transparent', 'Transparent Background'),
+        C('cycles:background:transparent_glass', 'Transparent Glass',
+          when=(('cycles:background:transparent', True),)),
+        C('cycles:background:transparent_roughness_threshold', 'Roughness Threshold',
+          when=(('cycles:background:transparent', True),
+                ('cycles:background:transparent_glass', True)),
+          help='Glass rougher than this stays opaque.'),
+        ('Passes', [
+            C('cycles:film:pass_alpha_threshold', 'Alpha Threshold',
+              help='The Z, index, normal and UV passes skip surfaces more transparent than this.'),
+            C('cycles:film:mist_start', 'Mist Start'),
+            C('cycles:film:mist_depth', 'Mist Depth'),
+            C('cycles:film:mist_falloff', 'Mist Falloff',
+              help='1 linear, 2 quadratic, 0.5 inverse quadratic.'),
+        ]),
+    ]),
+    ('Outlines', [
+        C('cycles:outline:enable', 'Outlines',
+          help='Lines along silhouettes and creases. The first render with them can take minutes '
+               'to start on the GPU.'),
+        C('cycles:outline:apply', 'Apply to Beauty', when=(('cycles:outline:enable', True),),
+          help='Off: the lines are only in the Outline passes (AOVs) of final renders.'),
+        C('cycles:outline:color', 'Color', when=(('cycles:outline:enable', True),)),
+        C('cycles:outline:radius', 'Radius Scale', when=(('cycles:outline:enable', True),)),
+        C('cycles:outline:intensity', 'Intensity', when=(('cycles:outline:enable', True),),
+          help='Opacity of the lines, 0 to 10.'),
+        C('cycles:outline:lines_aovs', 'Line Types to AOVs',
+          when=(('cycles:outline:enable', True),),
+          help='Also render the Contour, Crease and Depth Outline passes of the AOVs.'),
+        ('Advanced', [
+            C('cycles:outline:depth_threshold', 'Depth Threshold Scale',
+              when=(('cycles:outline:enable', True),)),
+            C('cycles:outline:depth_blend', 'Depth Blend',
+              when=(('cycles:outline:enable', True),),
+              help='0 keeps the width of the lines at any distance, 1 makes far lines thinner.'),
+            C('cycles:outline:fit_min', 'Fit Min', when=(('cycles:outline:enable', True),)),
+            C('cycles:outline:fit_max', 'Fit Max', when=(('cycles:outline:enable', True),)),
+            C('cycles:outline:mode', 'Mode', OUTLINE_MODES,
+              when=(('cycles:outline:enable', True),),
+              help='Determined: a fixed pattern of rays, less noise. Random: rotated per point.'),
+            C('cycles:outline:primary', 'Primary Rays', when=(('cycles:outline:enable', True),),
+              help='Lines on surfaces the camera sees.'),
+            C('cycles:outline:primary_samples', 'Primary Samples',
+              when=(('cycles:outline:enable', True), ('cycles:outline:primary', True))),
+            C('cycles:outline:primary_stencils', 'Primary Stencils',
+              when=(('cycles:outline:enable', True), ('cycles:outline:primary', True))),
+            C('cycles:outline:secondary', 'Secondary Rays',
+              when=(('cycles:outline:enable', True),),
+              help='Lines on surfaces seen in reflections and refractions.'),
+            C('cycles:outline:secondary_samples', 'Secondary Samples',
+              when=(('cycles:outline:enable', True), ('cycles:outline:secondary', True))),
+            C('cycles:outline:secondary_stencils', 'Secondary Stencils',
+              when=(('cycles:outline:enable', True), ('cycles:outline:secondary', True))),
+        ]),
     ]),
     ('Simplify', [
         C('cycles:use_simplify', 'Simplify', help='Restarts the viewport render.'),
@@ -190,10 +285,56 @@ SECTIONS = [
     ('Camera', [
         C('disableDepthOfField', 'Disable Depth of Field',
           help="Off: the depth of field of the viewport camera (Maya's or Arnold's)."),
+        ('Bokeh', [
+            C('cycles:camera:blades', 'Blades', when=(('disableDepthOfField', False),),
+              help='Aperture blades, at least 3; 0 for a round bokeh.'),
+            C('cycles:camera:blades_rotation', 'Rotation', when=(('disableDepthOfField', False),)),
+            C('cycles:camera:aperture_ratio', 'Ratio', when=(('disableDepthOfField', False),),
+              help='Distortion of an anamorphic lens.'),
+        ]),
+        ('Panorama', [
+            C('cycles:camera:panorama_type', 'Panorama', PANORAMAS,
+              help="The viewport and final renders use this instead of the camera's "
+                   'projection.'),
+            C('cycles:camera:fisheye_fov', 'Fisheye Field of View'),
+            C('cycles:camera:fisheye_lens', 'Fisheye Lens (mm)',
+              when=(('cycles:camera:panorama_type', 'fisheye_equisolid'),)),
+            C('cycles:camera:latitude_min', 'Latitude Min',
+              when=(('cycles:camera:panorama_type', 'equirectangular'),)),
+            C('cycles:camera:latitude_max', 'Latitude Max',
+              when=(('cycles:camera:panorama_type', 'equirectangular'),)),
+            C('cycles:camera:longitude_min', 'Longitude Min',
+              when=(('cycles:camera:panorama_type', 'equirectangular'),)),
+            C('cycles:camera:longitude_max', 'Longitude Max',
+              when=(('cycles:camera:panorama_type', 'equirectangular'),)),
+        ]),
     ]),
     ('Override', [
         C('cycles:material_override', 'Material Override', OVERRIDES,
           help='Clay renders every surface grey diffuse, keeping displacement and volumes.'),
+        C('cycles:override_lighting', 'Override Lighting', LIGHTING_OVERRIDES,
+          help='Also final renders. Turns the lights and the world off: Emissive Objects light '
+               'the scene alone, with a light along the camera (Headlight), or in a white world '
+               '(Dome Light).'),
+        ('Viewport Lighting', [
+            C('lighting_mode', 'Lighting', VIEWPORT_LIGHTING,
+              when=(('cycles:override_lighting', 'off'),),
+              help='Cycles viewports only: final renders use the lights of the scene.'),
+            C('cycles:viewport_studio_light', 'Studio Light', STUDIO_LIGHTS,
+              when=(('cycles:override_lighting', 'off'), ('lighting_mode', STUDIO_LIGHT)),
+              help="Blender's studio HDRIs, an image file, or a white world."),
+            C('cycles:viewport_studio_file', 'File',
+              when=(('cycles:override_lighting', 'off'), ('lighting_mode', STUDIO_LIGHT),
+                    ('cycles:viewport_studio_light', 'file')),
+              help='Latitude-longitude image of the File studio light.'),
+            C('cycles:viewport_studio_strength', 'Strength',
+              when=(('cycles:override_lighting', 'off'), ('lighting_mode', STUDIO_LIGHT))),
+            C('cycles:viewport_studio_rotation', 'Rotation',
+              when=(('cycles:override_lighting', 'off'), ('lighting_mode', STUDIO_LIGHT))),
+            C('cycles:viewport_studio_opacity', 'World Opacity',
+              when=(('cycles:override_lighting', 'off'), ('lighting_mode', STUDIO_LIGHT)),
+              help='How much the camera sees of the studio light.'),
+        ]),
     ]),
     ('Performance', [
         C('cycles:threads', 'Threads', help='CPU threads, 0 for all. Restarts the render.'),
@@ -312,8 +453,9 @@ def _control(key, label, items=None, help=None):
         for name, _ in items:
             cmds.menuItem(label=name)
         values = [v for _, v in items]
-        if (value or '') in values:
-            cmds.optionMenuGrp(menu, edit=True, select=values.index(value or '') + 1)
+        value = '' if value is None else value  # getAttr of an empty string attribute
+        if value in values:
+            cmds.optionMenuGrp(menu, edit=True, select=values.index(value) + 1)
         return menu
     control = cmds.attrControlGrp(attribute=_plug(key), label=label,
                                   changeCommand=partial(_changed, key))
@@ -476,8 +618,10 @@ def _build_menu():
     cmds.menuItem(label='Render Settings...', command=show)
     cmds.menuItem(label='Render Viewport with Cycles', command=_render_viewport)
     cmds.menuItem(label='Restart Viewport Render', command=lambda *_: restart_viewports())
+    from . import lightmix, materials
+    cmds.menuItem(label='Light Mixer...', command=lightmix.show,
+                  annotation='Balance the light groups in the Cycles viewport')
     cmds.menuItem(divider=True)
-    from . import materials
     cmds.menuItem(label='Translate Maya Materials', checkBox=materials.enabled(),
                   annotation='Send Maya shading networks to Cycles as MaterialX (off: '
                              "mayaHydra's UsdPreviewSurface translation)",
@@ -520,7 +664,7 @@ def shutdown():
         if cmds.scriptJob(exists=job):
             cmds.scriptJob(kill=job, force=True)
     del _jobs[:]
-    for ui in (MENU, WINDOW, 'maCyclesBake'):
+    for ui in (MENU, WINDOW, 'maCyclesBake', 'maCyclesLightMixer'):
         if cmds.menu(ui, exists=True):
             cmds.deleteUI(ui)
         elif cmds.window(ui, exists=True):

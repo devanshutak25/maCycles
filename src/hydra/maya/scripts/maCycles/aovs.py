@@ -51,6 +51,11 @@ PASSES = (
         ('uv', 'UV'), ('object_index', 'Object Index'), ('material_index', 'Material Index'),
         ('denoising', 'Denoising Data'), ('combined_noisy', 'Noisy Image'),
     )),
+    # Written with Outlines on in the render settings, the last three with Line Types to AOVs.
+    ('Outlines', (
+        ('outline', 'Outline'), ('outline_contour', 'Contour'), ('outline_crease', 'Crease'),
+        ('outline_depth', 'Depth'),
+    )),
     ('Cryptomatte', (
         ('crypto_object', 'Object'), ('crypto_material', 'Material'), ('crypto_asset', 'Asset'),
     )),
@@ -228,5 +233,7 @@ def controls():
     cmds.text(label='Render Sequence and batch renders write the beauty and these passes to '
                     'OpenEXR: one multi-layer file named like the image, or one file per pass '
                     '(<RenderPass> in the File Name Prefix, else added to it). Light Groups: '
-                    'every light group of the scene\'s lights.', align='left', wordWrap=True)
+                    'every light group of the scene\'s lights. Outlines: black unless Cycles > '
+                    'Render Settings > Outlines is on (Contour, Crease and Depth also need its '
+                    'Line Types to AOVs).', align='left', wordWrap=True)
     cmds.setParent('..')
