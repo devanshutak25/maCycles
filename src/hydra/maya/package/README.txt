@@ -116,6 +116,15 @@ Materials:
   Cycles surface shader to objects like any Maya material. A shading group's Cycles volume and
   displacement shaders are used too.
 
+- Script node (OSL): create Cycles > Script, choose an .osl or .oso file in Shader File and press Load
+  Shader: the shader's inputs appear under Extra Attributes. Press it again after editing the file.
+  Turn on Cycles > Render Settings > Device > Open Shading Language, or the node renders black.
+  The first OptiX render with it can take several minutes to start while the GPU code is prepared.
+
+Volumes: Cycles > Import OpenVDB Volume... loads a .vdb file or a numbered sequence as a USD stage with a
+Principled Volume shader (select an aiVolume first to take its file). To change the look, select
+"principled_volume" under the stage in the Outliner and edit its inputs in the Attribute Editor.
+
 Cameras: depth of field of the viewport camera (Maya's or Arnold's camera settings) and
 orthographic cameras work. Arnold's aiSkyDomeLight works as a dome light.
 Lights: Maya point, spot (cone angle), directional, area and Arnold area lights. Spot
@@ -166,7 +175,9 @@ stops it; the Render View's stop button is for IPR only.
   makes sure the textures get their UVs). This is expected.
 - Not translated yet: aiColorCorrect, aiUserDataColor, aiTriplanar, aiRampRgb, aiNoise, Maya's
   procedural noises, projection, bump3d; ramp noise and Four Corner ramps.
-- No OSL (the Cycles Script node does not work) and no OpenVDB volumes.
+- OpenVDB volumes only through USD (Cycles > Import OpenVDB Volume, or your own USD stages): not from
+  aiVolume, Bifrost or Maya fluids directly. Maya's own viewport does not draw them.
+- The Script node (OSL) works on the CPU and OptiX, not CUDA. Load Shader cannot be undone.
 - Cycles shader nodes show a simple diffuse color in Maya's own viewport (Viewport 2.0) and render
   that way in other renderers.
 - USD cameras inside a USD stage have no depth of field in the viewport.

@@ -45,6 +45,17 @@ class MaterialWarningScope {
   std::pair<HdCyclesSession *, const PXR_NS::SdfPath *> _previous;
 };
 
+/* File of a "filepath" parameter: an asset (its resolved path, if any) or a string. */
+std::string GetFilepath(const PXR_NS::VtValue &value);
+
+/* OSL node (Blender's Script node) from a shader file, or from its bytecode when given (the file is
+ * then only a name). Null with a warning when it does not load or the scene has no OSL. */
+CCL_NS::ShaderNode *CreateOSLNode(CCL_NS::ShaderGraph *graph,
+                                  CCL_NS::Scene *scene,
+                                  const std::string &filepath,
+                                  const PXR_NS::SdfPath &nodePath,
+                                  const std::string &bytecode = "");
+
 class HdCyclesMaterial final : public PXR_NS::HdMaterial {
  public:
   HdCyclesMaterial(const PXR_NS::SdfPath &sprimId);

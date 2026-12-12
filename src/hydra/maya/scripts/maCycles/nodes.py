@@ -59,6 +59,14 @@ def find(node_type):
     return _types.get(node_type)
 
 
+def describe(node):
+    """Description of a Cycles node, None for other nodes. Like find(), and the Script node's
+    from its shader."""
+    from . import script
+    node_type = cmds.nodeType(node)
+    return script.describe(node) if node_type == script.TYPE else find(node_type)
+
+
 # Node types
 
 
@@ -327,6 +335,13 @@ def _tree_lister_callback(lister, post_command, filter_string):
         path = '%s/%s' % (data['menu'], data['type'])
         cmds.nodeTreeLister(lister, edit=True, add=(path, 'render_cycles.png', command))
         cmds.nodeTreeLister(lister, edit=True, setDisplayName=(path, data['label']))
+    from . import script
+    if os.path.isfile(script.OSLC) and (
+            not filters or any(f in script.CLASSIFICATION for f in filters)):
+        path = '%s/%s' % (script.MENU, script.TYPE)
+        command = 'createRenderNodeCB -asUtility "" %s "%s"' % (script.TYPE, post_command)
+        cmds.nodeTreeLister(lister, edit=True, add=(path, 'render_cycles.png', command))
+        cmds.nodeTreeLister(lister, edit=True, setDisplayName=(path, script.LABEL))
 
 
 def startup():

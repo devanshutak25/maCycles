@@ -64,7 +64,8 @@ OIDN, DLSS = 4, 8
 # The delegate's session settings (IsSessionSetting): they apply to a new render, so the Cycles
 # viewports restart when one changes.
 SESSION = {
-    'cycles:use_cpu_too', 'cycles:gpu_devices', 'cycles:threads', 'cycles:tile_size',
+    'cycles:use_cpu_too', 'cycles:gpu_devices', 'cycles:threads', 'cycles:shading_system',
+    'cycles:tile_size',
     'cycles:pixel_size', 'cycles:use_resolution_divider', 'cycles:use_spatial_splits',
     'cycles:use_compact_bvh', 'cycles:bvh_time_steps', 'cycles:use_curves_bvh',
     'cycles:curve_shape', 'cycles:curve_subdivisions', 'cycles:use_texture_cache',
@@ -83,6 +84,9 @@ DEVICE_SETTINGS = [
     C('cycles:gpu_devices', 'GPU Devices',
       help='GPUs to render with: indices from 0 (0,2) or parts of their names (RTX 4090). '
            'Empty for all of them.'),
+    C('cycles:shading_system', 'Open Shading Language',
+      help='Shaders run as OSL, which the Cycles Script node needs. CPU and OptiX only, slower. '
+           'Restarts the render.'),
     C('cycles:use_cpu_too', 'Use CPU Too',
       help='Final renders also render on the CPU; the viewport uses the GPUs only.'),
 ]
@@ -127,6 +131,16 @@ SECTIONS = [
             C('cycles:preview_denoising_upscale_quality', 'Viewport Upscale', UPSCALES,
               when=(('cycles:integrator:denoiser_type', DLSS),),
               help='DLSS renders the viewport at a lower resolution and upscales it.'),
+        ]),
+        ('Path Guiding', [
+            C('cycles:integrator:use_guiding', 'Path Guiding',
+              help='Learns where light comes from, for caustics and indirect light. CPU only.'),
+            C('cycles:integrator:guiding_training_samples', 'Training Samples',
+              when=(('cycles:integrator:use_guiding', True),)),
+            C('cycles:integrator:use_surface_guiding', 'Surface',
+              when=(('cycles:integrator:use_guiding', True),)),
+            C('cycles:integrator:use_volume_guiding', 'Volume',
+              when=(('cycles:integrator:use_guiding', True),)),
         ]),
         ('Advanced', [
             C('cycles:integrator:sampling_pattern', 'Pattern', PATTERNS),
@@ -618,7 +632,7 @@ def _build_menu():
     cmds.menuItem(label='Render Settings...', command=show)
     cmds.menuItem(label='Render Viewport with Cycles', command=_render_viewport)
     cmds.menuItem(label='Restart Viewport Render', command=lambda *_: restart_viewports())
-    from . import lightmix, materials
+    from . import lightmix, materials, volume
     cmds.menuItem(label='Light Mixer...', command=lightmix.show,
                   annotation='Balance the light groups in the Cycles viewport')
     cmds.menuItem(divider=True)
@@ -627,6 +641,9 @@ def _build_menu():
                              "mayaHydra's UsdPreviewSurface translation)",
                   command=lambda value: materials.set_enabled(value))
     cmds.menuItem(label='Update Materials', command=lambda *_: materials.sync_all())
+    cmds.menuItem(divider=True)
+    cmds.menuItem(label='Import OpenVDB Volume...', command=volume.import_volume,
+                  annotation='USD stage of a .vdb file or sequence, or of the selected aiVolumes')
 
 
 def _render_viewport(*_):

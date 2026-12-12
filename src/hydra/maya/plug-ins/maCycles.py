@@ -16,12 +16,16 @@ def initializePlugin(plugin):
     fn = om.MFnPlugin(plugin, 'Blender Foundation', '0.1.0', 'Any')
     import maCycles
     import maCycles.nodes
+    import maCycles.script
     maCycles.nodes.register(fn)
+    maCycles.script.register(fn)
     maCycles.startup()
 
 
 def uninitializePlugin(plugin):
     import maCycles
     import maCycles.nodes
+    import maCycles.script
     maCycles.shutdown()
+    maCycles.script.deregister(om.MFnPlugin(plugin))
     maCycles.nodes.deregister(om.MFnPlugin(plugin))

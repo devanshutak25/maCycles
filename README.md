@@ -15,7 +15,7 @@ and Blender-style render settings.
 |---|---|
 | Maya | 2026, MayaUSD 0.34.5 with **USD 0.25.5** (mayaHydra 0.7.3), Windows 11 |
 | GPU | NVIDIA RTX 4090, OptiX 8.0 SDK, CUDA 12.8 |
-| Not yet | OSL, OpenVDB volumes (their DLLs clash with Maya's), USD 0.24.11 (its OpenImageIO 2.3 is too old) |
+| Not yet | USD 0.24.11 (its OpenImageIO 2.3 is too old) |
 
 **Build** against MayaUSD's USD devkit (`mayausd\USD_0.25.5\devkit.zip` extracted over a copy of that `USD_0.25.5`
 folder) with `PXR_ROOT`; the delegate then links MayaUSD's own USD, TBB, OpenImageIO, OpenEXR and MaterialX:
@@ -27,6 +27,16 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=<
   -DWITH_CYCLES_DEVICE_OPTIX=ON -DOPTIX_ROOT_DIR=<optix> -DWITH_CYCLES_OSL=OFF -DWITH_CYCLES_OPENVDB=OFF
 cmake --build build && cmake --install build
 ```
+
+Optional libraries, whose precompiled versions do not work in Maya:
+
+- **OpenVDB**: Maya loads another `openvdb.dll`, so the DLL needs another name: a copy of it, with an import library
+  made for that name (`lib /def:`, with a `LIBRARY` line and the exports `dumpbin /exports` lists).
+  `-DWITH_CYCLES_OPENVDB=ON -DOPENVDB_ROOT_DIR=<copy> -DWITH_CYCLES_NANOVDB=ON -DNANOVDB_ROOT_DIR=<copy>`
+- **OSL** must use MayaUSD's OpenImageIO and Imath: a static build, as `BUILDING.md` describes for Houdini, with the
+  CMake packages in `lib/cmake` of the devkit. `-DWITH_CYCLES_OSL=ON -DOSL_ROOT_DIR=<osl>`
+- **Path guiding**: a shared OpenPGL built with the devkit's TBB.
+  `-DWITH_CYCLES_PATH_GUIDING=ON -Dopenpgl_DIR=<openpgl>/lib/cmake/openpgl-<version>`
 
 **Use:** put a module file in `Documents\maya\modules`:
 
@@ -63,6 +73,11 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   (`maya/shader2maya.py`, like the Houdini shader nodes) with a MaterialX node definition per node
   (`mtlx/cycles_nodes.mtlx`, found through `PXR_MTLX_PLUGIN_SEARCH_PATHS`); the render delegate creates the Cycles
   node of each. They do not show in Maya's own viewport renderer or software renders.
+- **Script node** (`cyclesScript`, builds with OSL): an OSL shader file, like Blender's Script node. **Load Shader**
+  gives the node an attribute per shader parameter (under Extra Attributes), also after edits of the file; from
+  Python `maCycles.script.load(node)`. Needs **Open Shading Language** in the render settings and the CPU or OptiX.
+- **OpenVDB volumes** (builds with OpenVDB): USD volumes of a MayaUSD stage. **Cycles > Import OpenVDB Volume** makes
+  such a stage of a `.vdb` file or sequence, or of the selected aiVolume shapes, with a Principled Volume.
 - **World** without a dome light: color, Cycles sky (multiple scattering) or an environment texture. A USD dome
   light or Arnold's aiSkyDomeLight replaces it.
 - **Camera**: the depth of field of the viewport camera (Maya's or Arnold's settings), orthographic cameras.

@@ -250,6 +250,9 @@ class Translator {
    * attenuation then build the interior volume of the surface, for the material's Volume. */
   bool interiorVolume = false;
 
+  /* Set where networks can have OSL script nodes, which are loaded in the scene. */
+  Scene *scene = nullptr;
+
   const Val &Interior() const
   {
     return _interior;
@@ -1347,8 +1350,10 @@ class Translator {
                  const std::string &output,
                  const Scope *scope)
   {
-    const NodeType *nodeType = NodeType::find(ustring(type));
-    if (!nodeType) {
+    /* An OSL script node has a node type of its own, from the shader file. */
+    const bool script = type == "script";
+    const NodeType *nodeType = script ? nullptr : NodeType::find(ustring(type));
+    if (!nodeType && !script) {
       Warn("unknown Cycles node " + type);
       return Val();
     }
@@ -1359,10 +1364,25 @@ class Translator {
     };
     ShaderNode *&cyclesNode = _cyclesNodes[{scope, node.get()}];
     if (!cyclesNode) {
-      cyclesNode = _graph->create_node(nodeType);
+      if (script) {
+        const mx::InputPtr file = node->getInput("filepath");
+        cyclesNode = scene && file ?
+                         CreateOSLNode(_graph, scene, file->getValueString(), _materialId) :
+                         nullptr;
+        if (!cyclesNode) {
+          return Val();
+        }
+        nodeType = cyclesNode->type;
+      }
+      else {
+        cyclesNode = _graph->create_node(nodeType);
+      }
       for (const mx::InputPtr &in : node->getInputs()) {
         if (in->getName() == "displacement_method") {
           continue; /* A material setting (material.cpp ApplyMaterialSettings). */
+        }
+        if (script && in->getName() == "filepath") {
+          continue;
         }
         const SocketType *socket = nullptr;
         for (const SocketType &candidate : nodeType->inputs) {
@@ -5854,6 +5874,74 @@ HdContainerDataSourceHandle UniqueNodeNames(const SdfPath &materialId,
   return networkInterface.Finish();
 }
 
+/* The libraries with a node definition for each OSL script node of the network (cycles_script, any
+ * suffix), from the parameters of its shader file: HdMtlx leaves out nodes without definition.
+ * Gives the nodes the names of these definitions as type. */
+mx::DocumentPtr AddScriptDefinitions(HdDataSourceMaterialNetworkInterface &networkInterface,
+                                     const mx::DocumentPtr &libraries,
+                                     const SdfPath &materialId,
+                                     Scene *scene)
+{
+  const auto typeName = [](const SocketType::Type type) -> const char * {
+    switch (type) {
+      case SocketType::FLOAT:
+        return "float";
+      case SocketType::INT:
+        return "integer";
+      case SocketType::COLOR:
+        return "color3";
+      case SocketType::VECTOR:
+      case SocketType::POINT:
+      case SocketType::NORMAL:
+        return "vector3";
+      case SocketType::STRING:
+        return "string";
+      case SocketType::CLOSURE:
+        return "BSDF";
+      default:
+        return nullptr;
+    }
+  };
+  mx::DocumentPtr result = libraries;
+  for (const TfToken &nodeName : networkInterface.GetNodeNames()) {
+    const std::string id = networkInterface.GetNodeType(nodeName).GetString();
+    if (id != "cycles_script" && !id.starts_with("cycles_script__")) {
+      continue;
+    }
+    const std::string path = GetFilepath(
+        networkInterface.GetNodeParameterValue(nodeName, TfToken("filepath")));
+    ShaderGraph graph; /* Only to read the sockets. */
+    const ShaderNode *node = CreateOSLNode(&graph, scene, path, materialId);
+    if (!node || node->outputs.empty()) {
+      continue;
+    }
+    if (result == libraries) {
+      result = mx::createDocument();
+      result->importLibrary(libraries);
+    }
+    const std::string name = "cycles_script__" + TfMakeValidIdentifier(nodeName.GetString());
+    /* Multi-output: without an "out" of its own. */
+    const mx::NodeDefPtr nodeDef = result->addNodeDef(
+        name, mx::MULTI_OUTPUT_TYPE_STRING, "cycles_script");
+    nodeDef->addInput("filepath", "string");
+    for (const ShaderInput *input : node->inputs) {
+      if (const char *inputType = typeName(input->type())) {
+        nodeDef->addInput(input->socket_type.name.string(), inputType);
+      }
+    }
+    for (const ShaderOutput *output : node->outputs) {
+      /* MaterialX names are unique among the inputs and outputs. */
+      const std::string outputName = output->socket_type.name.string();
+      if (const char *outputType = typeName(output->type())) {
+        nodeDef->addOutput(nodeDef->getInput(outputName) ? outputName + "_out" : outputName,
+                           outputType);
+      }
+    }
+    networkInterface.SetNodeType(nodeName, TfToken(name));
+  }
+  return result;
+}
+
 /* The MaterialX document of a terminal node and its upstream nodes, and the terminal's node in
  * it. */
 mx::NodePtr CreateDocument(HdDataSourceMaterialNetworkInterface &networkInterface,
@@ -6024,10 +6112,10 @@ bool IsMaterialXNetwork(const HdMaterialNetworkSchema &network)
 
 unique_ptr<ShaderGraph> BuildMaterialXShaderGraph(const SdfPath &materialId,
                                                   const HdMaterialNetworkSchema &network,
-                                                  const HdContainerDataSourceHandle &primContainer)
+                                                  const HdContainerDataSourceHandle &primContainer,
+                                                  Scene *scene)
 {
-  const mx::DocumentPtr &libraries = Libraries();
-  if (!libraries) {
+  if (!Libraries()) {
     TF_WARN("MaterialX libraries not found, can not translate %s", materialId.GetText());
     return nullptr;
   }
@@ -6036,6 +6124,8 @@ unique_ptr<ShaderGraph> BuildMaterialXShaderGraph(const SdfPath &materialId,
       materialId,
       UniqueNodeNames(materialId, network.GetContainer(), primContainer, TfToken()),
       primContainer);
+  const mx::DocumentPtr libraries = AddScriptDefinitions(
+      networkInterface, Libraries(), materialId, scene);
 
   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
   bool anyLinked = false;
@@ -6067,6 +6157,7 @@ unique_ptr<ShaderGraph> BuildMaterialXShaderGraph(const SdfPath &materialId,
 
     Translator translator(graph.get(), doc, materialId);
     translator.interiorVolume = terminalName == MaterialXTokens->surface;
+    translator.scene = scene;
     const Val result = translator.Eval(node, "out");
     translator.OutputAovInputs(node);
     if (translator.Interior().out) {
