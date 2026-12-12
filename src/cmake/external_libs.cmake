@@ -344,9 +344,12 @@ if(WITH_CYCLES_OSL AND NOT USD_OVERRIDE_OSL)
 
   # A custom (e.g. static) OSL build has nothing to bundle from the precompiled libraries.
   if(NOT OSL_ROOT_DIR STREQUAL "${_cycles_lib_dir}/osl")
+    # oslc links the OpenImageIO of Houdini or the USD package, needed to compile the shaders at
+    # build time.
     if(HOUDINI_ROOT)
-      # oslc links Houdini's OpenImageIO, needed to compile the shaders at build time.
       list(APPEND PLATFORM_BUNDLED_LIBRARY_DIRS ${HOUDINI_ROOT}/bin)
+    elseif(PXR_ROOT)
+      list(APPEND PLATFORM_BUNDLED_LIBRARY_DIRS ${PXR_ROOT}/bin ${PXR_ROOT}/lib)
     endif()
   elseif(WIN32)
     add_bundled_libraries(osl/bin)
@@ -621,7 +624,15 @@ if(WITH_CYCLES_OPENVDB)
   if(NOT USD_OVERRIDE_OPENVDB)
     find_package(OpenVDB REQUIRED)
 
-    if(WIN32)
+    if(WIN32 AND NOT OPENVDB_ROOT_DIR STREQUAL "${_cycles_lib_dir}/openvdb")
+      # A custom OpenVDB, like a copy with a DLL name of its own for Maya, which loads another
+      # openvdb.dll.
+      file(GLOB _openvdb_dlls ${OPENVDB_ROOT_DIR}/bin/*.dll)
+      list(APPEND PLATFORM_BUNDLED_LIBRARIES_RELEASE ${_openvdb_dlls})
+      list(APPEND PLATFORM_BUNDLED_LIBRARIES_DEBUG ${_openvdb_dlls})
+      list(APPEND PLATFORM_BUNDLED_LIBRARY_DIRS ${OPENVDB_ROOT_DIR}/bin)
+      unset(_openvdb_dlls)
+    elseif(WIN32)
       add_bundled_libraries(openvdb/bin)
     else()
       add_bundled_libraries(openvdb/lib)

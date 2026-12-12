@@ -41,7 +41,8 @@ Get the Cycles source code:
     git clone https://projects.blender.org/blender/cycles.git
     cd cycles
 
-At the moment, when using USD from the USD repository, Cycles will build without OSL and NanoVDB support.
+At the moment, when using USD from the USD repository, Cycles will build without OSL and NanoVDB support,
+unless `OSL_ROOT_DIR` is an OSL built with the OpenImageIO of USD and `NANOVDB_ROOT_DIR` has the NanoVDB headers.
 To build Cycles, download the Cycles dependency libraries and point CMake to the USD directory like this.
 
     make update
