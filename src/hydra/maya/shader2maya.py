@@ -261,8 +261,9 @@ def main(json_path, layouts_path, out_dir):
             '<materialx version="1.38">']
     for cycles_node in cycles_nodes:
         name = cycles_node["name"]
-        if name.startswith("convert_") or name == "output":
-            continue  # Created by Cycles itself.
+        if (name.startswith("convert_") or name == "output" or
+                name in blender_layout.HIDDEN_NODES):
+            continue  # Created by Cycles or the delegate itself.
         node, mtlx_inputs = maya_node(cycles_node, layouts, problems, used_ids)
         nodes.append(node)
         mtlx += nodedefs(node, mtlx_inputs)

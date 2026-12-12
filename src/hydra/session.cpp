@@ -2074,17 +2074,17 @@ void HdCyclesSession::UpdateLightLinking()
 void HdCyclesSession::SetWorldGraph(unique_ptr<ShaderGraph> graph)
 {
   Scene *const scene = session->scene.get();
+  _worldDirty |= _customWorld || graph;
   _customWorld = graph != nullptr;
-  _worldDirty = true;
-  if (!graph && !_customWorldShader) {
+  if (!graph) {
     return;
   }
   if (!_customWorldShader) {
     _customWorldShader = scene->create_node<Shader>();
-    _customWorldShader->name = "hdCycles world settings";
+    _customWorldShader->name = "cycles:world";
+    ++_numDefaultShaders; /* Not a use of the session (IsSessionUnused). */
   }
-  /* Without a world, an empty graph releases the images of the last one. */
-  _customWorldShader->set_graph(graph ? std::move(graph) : make_unique<ShaderGraph>());
+  _customWorldShader->set_graph(std::move(graph));
   _customWorldShader->tag_update(scene);
 }
 

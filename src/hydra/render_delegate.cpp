@@ -497,7 +497,8 @@ void WarnUnknownCyclesSetting(Scene *scene, const TfToken &key)
 {
   const std::string &name = key.GetString();
   if (!TfStringStartsWith(name, "cycles:") || TfStringStartsWith(name, "cycles:outline:") ||
-      TfStringStartsWith(name, "cycles:viewport_studio_"))
+      TfStringStartsWith(name, "cycles:viewport_studio_") ||
+      TfStringStartsWith(name, "cycles:world:") || TfStringStartsWith(name, "cycles:camera:"))
   {
     return;
   }
