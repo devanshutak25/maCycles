@@ -45,8 +45,11 @@ no folder and stays off), load the `mayaUsdPlugin`, `mayaHydra` and `maCycles` p
 The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the module) adds:
 
 - **Cycles > Render Settings** (also the option box of the Renderer menu entry): device, sampling, denoising,
-  light paths, film and world. The settings are mayaHydra's attributes of `defaultRenderGlobals`, saved with the
-  scene; the device is a user preference.
+  light paths, film, outlines, overrides and world. The settings are mayaHydra's attributes of
+  `defaultRenderGlobals`, saved with the scene; the device is a user preference.
+- **Lookdev**: Override Lighting (emissive objects, headlight or a white dome, also in final renders), Viewport
+  Lighting (Blender's CC0 studio HDRIs in `studiolights/`, viewport only), clay material, outlines (with their AOVs,
+  off per object), and **Cycles > Light Mixer**: a slider per light group that remixes the viewport image.
 - **Materials**: Maya shading networks go to Cycles as MaterialX documents (a hidden, unsaved `renderDocument`
   attribute that mayaHydra reads), instead of mayaHydra's UsdPreviewSurface: standardSurface, aiStandardSurface
   and openPBRSurface with all their inputs, lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat,
@@ -74,8 +77,8 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   count in its caption and the progress bar); Esc stops Cycles. Cycles viewports pause during renders in the GUI.
   Batch renders write the Cycles image themselves (mayabatch's core-profile OpenGL context composites nothing into
   `ogsRender`'s images), with the renderer output transform of Maya's color management (EXR as 32-bit floats);
-  `Render` starts one Maya. No render
-  passes (AOVs) or motion blur yet.
+  `Render` starts one Maya. Render passes (AOVs) go to OpenEXR files with sequences and batch renders; motion blur
+  samples the scene over the camera shutter.
 - Textured display for Cycles viewports, which mayaHydra needs to get the UVs of meshes, and one restart of the
   viewport render a few seconds after it starts in scenes with file textures (Maya adds the UVs once it has loaded
   them, which mayaHydra misses).

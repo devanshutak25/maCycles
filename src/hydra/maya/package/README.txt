@@ -65,16 +65,36 @@ Cycles menu (main menu bar):
 - Render Settings... : Blender-style panels: Device (Automatic / OptiX / CUDA / CPU, GPU devices,
   Use CPU Too), Sampling (samples, noise threshold, viewport sampling, denoising incl. DLSS upscaling
   in the viewport, sampling pattern, animated seed), Light Paths, Lights, Film (exposure, transparent
-  background), Simplify (texture/volume resolution, culling), Subdivision, Curves, Camera (disable
-  depth of field), Override (Clay material for the whole scene), Performance (pixel size, tile size,
-  BVH) and the World (color, sky or environment texture) used when the scene has no dome light.
+  background, pixel filter, mist), Outlines, Volumes, Simplify (texture/volume resolution, culling),
+  Subdivision, Curves, Camera (disable depth of field, bokeh, panoramas), Override (see "Lookdev"),
+  Performance (pixel size, tile size, BVH) and the World (color, sky or environment texture) used
+  when the scene has no dome light.
   The settings are saved with the scene; the device is your own preference. The option box next to
   Renderer > Hydra Cycles opens the same window. Some settings restart the viewport render.
 - Render Viewport with Cycles, Restart Viewport Render.
+- Light Mixer... : a slider per light group (see "Lookdev").
 - Render Current Frame, Render Sequence (final frames, see section 4).
 - Translate Maya Materials (on by default), Update Materials.
 
+Lookdev (Cycles > Render Settings):
+- Override > Material Override: Clay renders every surface grey.
+- Override > Override Lighting: ignore the lights and the world. Emissive Objects (only glowing
+  objects light the scene), Headlight (a light along the camera) or Dome Light (a white world).
+  Final renders use it too: set it back to Off when you are done.
+- Override > Viewport Lighting: the same for the Cycles viewport only. Studio Light lights the scene
+  with one of Blender's eight studio HDRIs (or your own image): choose it, its strength and rotation
+  there. Final renders keep the lights of the scene.
+- Outlines: lines along silhouettes and creases. The first render with them can take minutes to start
+  on the GPU while more GPU code is prepared. An object's Attribute Editor > Cycles > Outlines turns
+  them off for it.
+- Cycles > Light Mixer: give your lights a Light Group (Attribute Editor > Cycles > Light Group),
+  turn Light Mix on, and balance the groups with the sliders while the viewport renders. Viewport
+  only: copy the weights you like to the lights' intensity for final renders.
+- Light Paths > Fake Caustics: On gives glass and water tinted see-through shadows without noise.
+
 Materials:
+- Displacement: the Attribute Editor of a displacement shader has Cycles > Displacement Method (Both:
+  displaced surface plus bump for fine detail, Bump only, or Displacement only).
 - Maya materials are translated for Cycles: standardSurface, openPBRSurface, aiStandardSurface,
   lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat, layeredShader, aiMixShader,
   aiLayerShader, aiStandardHair (on curves), displacement shaders, with file textures (color
@@ -121,8 +141,11 @@ world and depth of field), with the final samples.
   Render Settings > Color Management ("Apply Output Transform to Renderer"); EXR files are
   32-bit float.
 
-Not yet: render passes / AOVs and multi-layer EXR (only the beauty image), motion blur, render
-layers other than the master layer (untested), and baking. During a render in Maya, Cycles
+Render passes: the AOVs frame of the Cycles tab writes light, data, Outline and Cryptomatte passes to
+OpenEXR with Render Sequence and batch renders. Motion blur: the Motion Blur frame of the same tab.
+
+Not yet: render layers other than the master layer (untested), baking, and OptiX temporal denoising
+of sequences. During a render in Maya, Cycles
 viewports pause and then start again, and Maya waits for the render (like Maya Software): Esc
 stops it; the Render View's stop button is for IPR only.
 
