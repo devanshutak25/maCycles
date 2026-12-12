@@ -2698,9 +2698,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
         {PASS_BAKE_OBJECT, kBakeObjectPass},
     };
     for (const auto &[type, name] : bakePasses) {
-      if ((type == PASS_UV && passOfType.count(PASS_UV)) ||
-          (type == PASS_BAKE_OBJECT && !bake.useSources()))
-      {
+      if (type == PASS_UV && passOfType.count(PASS_UV)) {
         continue;
       }
       Pass *pass = scene->create_node<Pass>();

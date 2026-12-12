@@ -723,9 +723,7 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
   /* The bake UV map of the bake target (or a point instancer prototype of it, by its USD
    * path), exported even when no shader reads it. */
   const BakeSettings bake = _session->GetBake();
-  const bool isBakeTarget = !bake.object.empty() &&
-                            (bake.object == GetId().GetString() ||
-                             bake.object == UsdPrimPath(GetId().GetString()));
+  const bool isBakeTarget = IsBakeTarget(bake, GetId().GetString());
   const TfToken bakeUVName = isBakeTarget ? TfToken(bake.uvMap) : TfToken();
 
   const std::pair<HdInterpolation, AttributeElement> interpolations[] = {
@@ -846,6 +844,12 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
         }
       }
     }
+  }
+
+  if (!subdivision) {
+    ApplyHostBakeUVs(_geom,
+                     ReadPrimvar(primvars, HdTokens->points).GetWithDefault<VtVec3fArray>(),
+                     isBakeTarget);
   }
 
   /* Tangents are derived from UVs and may include named or fallback maps. */

@@ -15,8 +15,11 @@
 #  include <embree4/rtcore.h>
 #endif
 
+#include <pxr/base/arch/export.h>
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/js/json.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/vt/array.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -24,6 +27,7 @@
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -31,6 +35,8 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 const char *const kBakePrimitivePass = "BakePrimitive";
 const char *const kBakeDifferentialPass = "BakeDifferential";
 const char *const kBakeObjectPass = "BakeObject";
+/* Attribute of the host's UVs (ApplyHostBakeUVs) next to another UV map. */
+static const ustring kHostBakeUV("__host_bake_uv");
 
 std::string UsdPrimPath(const std::string &path)
 {
@@ -42,7 +48,48 @@ std::string UsdPrimPath(const std::string &path)
   return result;
 }
 
+bool IsMayaPrimOf(const std::string &primPath, const std::string &dagPath)
+{
+  /* "/<delegate>/rprims<DAG path>/<render item>" */
+  static const std::string kind = "/rprims";
+  const size_t at = primPath.find('/', 1);
+  if (dagPath.empty() || at == std::string::npos || primPath.compare(at, kind.size(), kind) != 0) {
+    return false;
+  }
+  const size_t begin = at + kind.size();
+  const size_t end = begin + dagPath.size();
+  return primPath.compare(begin, dagPath.size(), dagPath) == 0 &&
+         (primPath.size() == end || primPath[end] == '/');
+}
+
+bool IsBakeTarget(const BakeSettings &bake, const std::string &primPath)
+{
+  return !bake.object.empty() &&
+         (bake.object == primPath || bake.object == UsdPrimPath(primPath) ||
+          IsMayaPrimOf(primPath, bake.object));
+}
+
 namespace {
+
+/* The UVs of HdCyclesSetBakeUVs: the faces that have each point as a corner, with its UV there.
+ * Points on a grid of 1e-5 of the largest coordinate, for rounding differences to the host. */
+struct HostBakeUVs {
+  struct Hash {
+    size_t operator()(const GfVec3f &p) const
+    {
+      return hash_value(p);
+    }
+  };
+  float scale = 1.0f;
+  std::unordered_map<GfVec3f, std::vector<std::pair<int, float2>>, Hash> corners;
+
+  GfVec3f Key(const GfVec3f &p) const
+  {
+    return GfVec3f(std::round(p[0] * scale), std::round(p[1] * scale), std::round(p[2] * scale));
+  }
+};
+std::shared_ptr<const HostBakeUVs> hostBakeUVs;
+std::mutex hostBakeUVsMutex;
 
 /* The instanceId of an object, its first attribute (HdCyclesGeometry::InitializeInstance): -1
  * for a prim without instancer, which counts as instance 0. */
@@ -98,6 +145,27 @@ Object *FindBakeObject(Scene *scene, const std::string &name, const int instance
   return found;
 }
 
+/* The objects of a bake target or cage: one, or the render items of a Maya shape, by name. */
+std::vector<Object *> FindBakeObjects(Scene *scene, const std::string &name, const int instance)
+{
+  if (Object *const object = FindBakeObject(scene, name, instance)) {
+    return {object};
+  }
+  std::vector<Object *> items;
+  for (Object *object : scene->objects) {
+    if (object->get_geometry() && object->get_geometry()->is_mesh() &&
+        !object->is_instance_array() && InstanceIndex(object) == instance &&
+        IsMayaPrimOf(object->name.string(), name))
+    {
+      items.push_back(object);
+    }
+  }
+  std::sort(items.begin(), items.end(), [](const Object *a, const Object *b) {
+    return a->name.string() < b->name.string();
+  });
+  return items;
+}
+
 /* The primitive index as the bits of a float, like the kernel reads it (__float_as_uint). */
 float AsFloat(const uint bits)
 {
@@ -142,16 +210,13 @@ struct BakeSources {
   std::vector<int> objects;
   /* Cage corners in world space, empty without a cage. */
   std::vector<float3> cage;
-  /* Smooth shading of the target's triangles, which then cast along the vertex normals. */
-  std::vector<unsigned char> smooth;
-  Transform inverseTfm = transform_identity();
   float extrusion = 0.0f;
   float maxDistance = 0.0f;
   /* What it was built from: the same again reuses it. */
   BakeSettings settings;
   std::vector<std::string> prims;
   unsigned int version = 0;
-  const Object *target = nullptr;
+  std::vector<Object *> targets;
 
   BakeSources() = default;
   BakeSources(const BakeSources &) = delete;
@@ -176,10 +241,10 @@ std::shared_ptr<const BakeSources> SnapshotBakeSources(
     const BakeSettings &settings,
     const std::vector<std::string> &prims,
     const unsigned int version,
-    const Object *target,
+    const std::vector<Object *> &targets,
     const std::shared_ptr<const BakeSources> &previous)
 {
-  if (previous && previous->version == version && previous->target == target &&
+  if (previous && previous->version == version && previous->targets == targets &&
       previous->settings == settings && previous->prims == prims)
   {
     return previous;
@@ -188,24 +253,26 @@ std::shared_ptr<const BakeSources> SnapshotBakeSources(
   sources->settings = settings;
   sources->prims = prims;
   sources->version = version;
-  sources->target = target;
-  const Mesh *const targetMesh = static_cast<const Mesh *>(target->get_geometry());
-  sources->inverseTfm = transform_inverse(target->get_tfm());
+  sources->targets = targets;
   sources->extrusion = settings.cageExtrusion;
   sources->maxDistance = settings.maxRayDistance;
-  const array<bool> &smooth = targetMesh->get_smooth();
-  sources->smooth.resize(targetMesh->num_triangles(), 1);
-  for (size_t t = 0; t < sources->smooth.size() && t < smooth.size(); ++t) {
-    sources->smooth[t] = smooth[t];
-  }
-  /* Blender's cage: the same triangles as the target, other positions. */
-  const Object *cage = FindBakeObject(scene, settings.cage, 0);
-  if (cage) {
-    if (static_cast<const Mesh *>(cage->get_geometry())->num_triangles() ==
-        targetMesh->num_triangles())
-    {
-      sources->cage = WorldCorners(cage);
+  /* Blender's cage: the same triangles as the target, other positions. Of a Maya shape with
+   * several materials, the same render items. */
+  const std::vector<Object *> cage = FindBakeObjects(scene, settings.cage, 0);
+  const auto sameTriangles = [](const Object *a, const Object *b) {
+    return static_cast<const Mesh *>(a->get_geometry())->num_triangles() ==
+           static_cast<const Mesh *>(b->get_geometry())->num_triangles();
+  };
+  if (std::equal(cage.begin(), cage.end(), targets.begin(), targets.end(), sameTriangles)) {
+    for (const Object *object : cage) {
+      const std::vector<float3> corners = WorldCorners(object);
+      sources->cage.insert(sources->cage.end(), corners.begin(), corners.end());
     }
+  }
+  else if (!settings.cage.empty()) {
+    TF_WARN("Bake cage %s: not found, or other triangles or materials than the bake object: using "
+            "the extrusion",
+            settings.cage.c_str());
   }
 
 #ifdef WITH_EMBREE
@@ -218,9 +285,11 @@ std::shared_ptr<const BakeSources> SnapshotBakeSources(
    * meshes it does not bake from). Named sources are baked from also when hidden. */
   const bool allMeshes = settings.sources == "/";
   sources->scene = rtcNewScene(device);
-  for (const Object *object : scene->objects) {
+  for (Object *object : scene->objects) {
     /* Not the cage. */
-    if (object == target || object == cage || (allMeshes && object->get_visibility() == 0) ||
+    if (std::find(targets.begin(), targets.end(), object) != targets.end() ||
+        std::find(cage.begin(), cage.end(), object) != cage.end() ||
+        (allMeshes && object->get_visibility() == 0) ||
         object->is_instance_array() || !object->get_geometry() ||
         !object->get_geometry()->is_mesh() ||
         !names.count(object->name.string()))
@@ -272,14 +341,13 @@ bool CastBakeRay(const BakeMesh &mesh, float *primitive, float *object)
     return false;
   }
   const size_t c = size_t(__float_as_uint(primitive[2])) * 3;
+  const BakeMesh::Part &part = mesh.PartOf(c / 3);
   const float w[3] = {primitive[0], primitive[1], 1.0f - primitive[0] - primitive[1]};
   float3 P = w[0] * mesh.P[c] + w[1] * mesh.P[c + 1] + w[2] * mesh.P[c + 2];
-  float3 N = (!mesh.N.empty() && sources.smooth[c / 3]) ?
-                 w[0] * mesh.N[c] + w[1] * mesh.N[c + 1] + w[2] * mesh.N[c + 2] :
-                 cross(mesh.P[c + 1] - mesh.P[c], mesh.P[c + 2] - mesh.P[c]);
-  if (!mesh.transformApplied) {
-    P = transform_point(&mesh.tfm, P);
-    N = transform_direction_transposed(&sources.inverseTfm, N);
+  float3 N = w[0] * mesh.N[c] + w[1] * mesh.N[c + 1] + w[2] * mesh.N[c + 2];
+  if (!part.transformApplied) {
+    P = transform_point(&part.tfm, P);
+    N = transform_direction_transposed(&part.inverseTfm, N);
   }
   N = safe_normalize(N);
   /* shortcut: the extrusion is in world units (Blender's in object units), the same without
@@ -327,38 +395,32 @@ bool CastBakeRay(const BakeMesh &mesh, float *primitive, float *object)
 #endif
 }
 
-/* The target triangle and barycentrics of each pixel of the tile, and their derivatives. */
+/* The target triangle (of all its parts) and barycentrics of each pixel of the tile, and their
+ * derivatives. */
 void RasterizeBake(const BakeMesh &mesh,
                    const OutputDriver::Tile &tile,
                    std::vector<float> &primitive,
                    std::vector<float> &differential);
 
-}  // namespace
-
-BakeMesh SnapshotBakeMesh(Scene *scene,
-                          const BakeSettings &settings,
-                          const std::vector<std::string> &sourcePrims,
-                          const unsigned int sourcesVersion,
-                          const std::shared_ptr<const BakeSources> &previousSources)
+/* Adds an object to the bake target, false when it has no triangles or no bake UV map. */
+bool AppendBakeObject(BakeMesh &bake, const Object *object, const BakeSettings &settings)
 {
-  BakeMesh bake;
-  Object *const object = FindBakeObject(scene, settings.object, settings.instance);
-  if (!object) {
-    return bake;
-  }
   const Mesh *const mesh = static_cast<const Mesh *>(object->get_geometry());
   const Attribute *const attrP = mesh->attributes.find(ATTR_STD_POSITION);
   /* The bake UV map, which the mesh exports for the target (HdCyclesMesh::PopulatePrimvars). */
-  const Attribute *const attrUV = settings.uvMap.empty() ?
-                                      mesh->attributes.find(ATTR_STD_UV) :
+  const Attribute *attrUV = mesh->attributes.find(kHostBakeUV);
+  if (!attrUV) {
+    attrUV = settings.uvMap.empty() ? mesh->attributes.find(ATTR_STD_UV) :
                                       mesh->attributes.find(ustring(settings.uvMap));
+  }
   const size_t num = mesh->num_triangles();
   if (!attrP || !attrUV || num == 0 || attrUV->type != TypeFloat2 ||
       (attrUV->element != ATTR_ELEMENT_CORNER && attrUV->element != ATTR_ELEMENT_VERTEX))
   {
-    return bake;
+    return false;
   }
   const Attribute *const attrN = mesh->attributes.find(ATTR_STD_VERTEX_NORMAL);
+  const Attribute *const attrCornerN = mesh->attributes.find(ATTR_STD_CORNER_NORMAL);
   /* MikkTSpace tangents, which Cycles computes while baking (Scene::need_global_attribute), of
    * the default UV map.
    * shortcut: other UV maps get per triangle tangents; request "<map>.tangent" if their normal
@@ -372,43 +434,147 @@ BakeMesh SnapshotBakeMesh(Scene *scene,
   const array<int> &triangles = mesh->get_triangles();
   const packed_float3 *const P = attrP->data<packed_float3>();
   const packed_normal *const N = attrN ? attrN->data<packed_normal>() : nullptr;
+  const packed_normal *const cornerN = attrCornerN ? attrCornerN->data<packed_normal>() : nullptr;
+  const array<bool> &smooth = mesh->get_smooth();
   const float2 *const uvs = attrUV->data<float2>();
   const bool cornerUV = attrUV->element == ATTR_ELEMENT_CORNER;
 
-  bake.object = object;
-  bake.objectIndex = object->get_device_index();
-  bake.deviceObjects = scene->dscene.object_rows.size();
-  bake.deviceTriangles = scene->dscene.tri_vindex.size();
-  bake.numTriangles = num;
-  bake.tfm = object->get_tfm();
-  bake.transformApplied = mesh->transform_applied;
-  bake.uv.resize(num * 3);
-  bake.P.resize(num * 3);
-  if (N) {
-    bake.N.resize(num * 3);
-  }
+  BakeMesh::Part part;
+  part.objectIndex = object->get_device_index();
+  part.firstTriangle = bake.numTriangles;
+  part.tfm = object->get_tfm();
+  part.inverseTfm = transform_inverse(part.tfm);
+  part.transformApplied = mesh->transform_applied;
+  part.tangents = tangents;
+  bake.parts.push_back(part);
+  const size_t first = bake.numTriangles * 3;
+  bake.numTriangles += num;
+  bake.uv.resize(first + num * 3);
+  bake.P.resize(first + num * 3);
+  bake.N.resize(first + num * 3);
   if (tangents) {
-    bake.tangent.resize(num * 3);
-    bake.sign.resize(num * 3);
+    bake.tangent.resize(first + num * 3);
+    bake.sign.resize(first + num * 3);
   }
   /* The image holds one UDIM tile (Karma Texture Baker renders one per tile). */
   const int udim = std::max(settings.udim - 1001, 0);
   const float2 udimOffset = make_float2(float(udim % 10), float(udim / 10));
   for (size_t c = 0; c < num * 3; ++c) {
     const int v = triangles[c];
-    bake.uv[c] = (cornerUV ? uvs[c] : uvs[v]) - udimOffset;
-    bake.P[c] = make_float3(P[v]);
-    if (N) {
-      bake.N[c] = N[v].decode();
+    const size_t out = first + c;
+    bake.uv[out] = (cornerUV ? uvs[c] : uvs[v]) - udimOffset;
+    bake.P[out] = make_float3(P[v]);
+    /* The normal the kernel shades with: of the corner (hard edges) or vertex, else the face's. */
+    const size_t t = c / 3;
+    if ((cornerN || N) && (t >= smooth.size() || smooth[t])) {
+      bake.N[out] = cornerN ? cornerN[c].decode() : N[v].decode();
+    }
+    else {
+      const float3 p0 = make_float3(P[triangles[t * 3]]);
+      bake.N[out] = safe_normalize(cross(make_float3(P[triangles[t * 3 + 1]]) - p0,
+                                         make_float3(P[triangles[t * 3 + 2]]) - p0));
     }
     if (tangents) {
-      bake.tangent[c] = make_float3(attrT->data<packed_float3>()[c]);
-      bake.sign[c] = attrS->data<float>()[c];
+      bake.tangent[out] = make_float3(attrT->data<packed_float3>()[c]);
+      bake.sign[out] = attrS->data<float>()[c];
     }
   }
-  if (settings.useSources()) {
+  return true;
+}
+
+}  // namespace
+
+void ApplyHostBakeUVs(Mesh *mesh, const VtVec3fArray &points, const bool isBakeTarget)
+{
+  if (mesh->attributes.find(kHostBakeUV)) {
+    mesh->attributes.remove(kHostBakeUV);
+  }
+  std::shared_ptr<const HostBakeUVs> host;
+  if (isBakeTarget) {
+    const std::lock_guard lock(hostBakeUVsMutex);
+    host = hostBakeUVs;
+  }
+  if (!host) {
+    return;
+  }
+  const array<int> &triangles = mesh->get_triangles();
+  const size_t num = mesh->num_triangles();
+  /* The UVs of the host face that has the three points of a triangle as corners. The others, and
+   * faces without UVs, stay one point, which bakes nothing.
+   * shortcut: of faces with the same points (a card with a front and a back face) all triangles
+   * get the first; match by normals too if that matters. */
+  std::vector<float2> uvs(num * 3, zero_float2());
+  size_t matched = 0;
+  for (size_t t = 0; t < num; ++t) {
+    const std::vector<std::pair<int, float2>> *corners[3] = {};
+    for (int k = 0; k < 3; ++k) {
+      const size_t v = size_t(triangles[t * 3 + k]);
+      if (v < points.size()) {
+        const auto it = host->corners.find(host->Key(points[v]));
+        corners[k] = it == host->corners.end() ? nullptr : &it->second;
+      }
+    }
+    if (!corners[0] || !corners[1] || !corners[2]) {
+      continue;
+    }
+    for (const auto &[face, uv] : *corners[0]) {
+      const auto sameFace = [face = face](const auto &corner) { return corner.first == face; };
+      const auto b = std::find_if(corners[1]->begin(), corners[1]->end(), sameFace);
+      const auto c = std::find_if(corners[2]->begin(), corners[2]->end(), sameFace);
+      if (b != corners[1]->end() && c != corners[2]->end()) {
+        uvs[t * 3 + 0] = uv;
+        uvs[t * 3 + 1] = b->second;
+        uvs[t * 3 + 2] = c->second;
+        ++matched;
+        break;
+      }
+    }
+  }
+  const Attribute *const uvMap = mesh->attributes.find(ATTR_STD_UV);
+  if (matched < num) {
+    TF_WARN("Bake UVs: %zu of %zu triangles of %s are not on a face with UVs%s",
+            num - matched,
+            num,
+            mesh->name.c_str(),
+            matched || !uvMap ? "" : ": baking its default UV map");
+  }
+  if (matched == 0) {
+    return;
+  }
+  /* The default UV map has MikkTSpace tangents. */
+  if (uvMap && uvMap->type == TypeFloat2 && uvMap->element == ATTR_ELEMENT_CORNER) {
+    const float2 *const data = uvMap->data<float2>();
+    if (std::equal(uvs.begin(), uvs.end(), data, [](const float2 a, const float2 b) {
+          return len(a - b) < 1e-5f;
+        }))
+    {
+      return;
+    }
+  }
+  Attribute *const attr = uvMap ?
+                              mesh->attributes.add(kHostBakeUV, TypeFloat2, ATTR_ELEMENT_CORNER) :
+                              mesh->attributes.add(ATTR_STD_UV, ustring("st"));
+  std::copy(uvs.begin(), uvs.end(), attr->data_for_write<float2>());
+}
+
+BakeMesh SnapshotBakeMesh(Scene *scene,
+                          const BakeSettings &settings,
+                          const std::vector<std::string> &sourcePrims,
+                          const unsigned int sourcesVersion,
+                          const std::shared_ptr<const BakeSources> &previousSources)
+{
+  BakeMesh bake;
+  std::vector<Object *> targets;
+  for (Object *const object : FindBakeObjects(scene, settings.object, settings.instance)) {
+    if (AppendBakeObject(bake, object, settings)) {
+      targets.push_back(object);
+    }
+  }
+  bake.deviceObjects = scene->dscene.object_rows.size();
+  bake.deviceTriangles = scene->dscene.tri_vindex.size();
+  if (settings.useSources() && bake.valid()) {
     bake.sources = SnapshotBakeSources(
-        scene, settings, sourcePrims, sourcesVersion, object, previousSources);
+        scene, settings, sourcePrims, sourcesVersion, targets, previousSources);
   }
   return bake;
 }
@@ -502,19 +668,16 @@ void ConvertBakeNormals(const BakeMesh &mesh,
   if (!tile.get_pass_pixels(kBakePrimitivePass, 3, primitive.data())) {
     return;
   }
-  /* In the target's frame also with Selected to Active, whose pass holds the source triangles:
-   * the pixels the pass covers, at the target triangles of its UV map. */
-  std::vector<float> target;
-  if (mesh.sources) {
-    std::vector<float> differential;
-    RasterizeBake(mesh, tile, target, differential);
-    for (size_t i = 0; i < num; ++i) {
-      if (__float_as_uint(primitive[i * 3 + 2]) == ~0u) {
-        target[i * 3 + 2] = AsFloat(~0u);
-      }
+  /* The pass holds triangles of the target's parts, or of the sources with Selected to Active:
+   * the pixels it covers, at the target triangles of the UV map. */
+  std::vector<float> target, differential;
+  RasterizeBake(mesh, tile, target, differential);
+  for (size_t i = 0; i < num; ++i) {
+    if (__float_as_uint(primitive[i * 3 + 2]) == ~0u) {
+      target[i * 3 + 2] = AsFloat(~0u);
     }
-    primitive.swap(target);
   }
+  primitive.swap(target);
 
   for (size_t i = 0; i < num; ++i) {
     const uint prim = __float_as_uint(primitive[i * 3 + 2]);
@@ -525,23 +688,23 @@ void ConvertBakeNormals(const BakeMesh &mesh,
                         primitive[i * 3 + 1],
                         1.0f - primitive[i * 3 + 0] - primitive[i * 3 + 1]};
     const size_t c = size_t(prim) * 3;
+    const BakeMesh::Part &part = mesh.PartOf(prim);
     float3 n = make_float3(
         pixels[i * channels + 0], pixels[i * channels + 1], pixels[i * channels + 2]);
     /* World to mesh (and object) space: transposed object transform, for normals. The mesh is
      * in world space when Cycles applied the object transform to it. */
-    if (!mesh.transformApplied || space == BakeNormalSpace::Object) {
-      n = transform_direction_transposed(&mesh.tfm, n);
+    if (!part.transformApplied || space == BakeNormalSpace::Object) {
+      n = transform_direction_transposed(&part.tfm, n);
     }
     n = safe_normalize(n);
     float3 result = n;
     if (space == BakeNormalSpace::Tangent || space == BakeNormalSpace::TangentSigned) {
       const float3 &p0 = mesh.P[c], &p1 = mesh.P[c + 1], &p2 = mesh.P[c + 2];
-      const float3 ns = mesh.N.empty() ? safe_normalize(cross(p1 - p0, p2 - p0)) :
-                                         safe_normalize(w[0] * mesh.N[c] + w[1] * mesh.N[c + 1] +
-                                                        w[2] * mesh.N[c + 2]);
+      const float3 ns = safe_normalize(w[0] * mesh.N[c] + w[1] * mesh.N[c + 1] +
+                                       w[2] * mesh.N[c + 2]);
       float3 tangent;
       float sign = 1.0f;
-      if (!mesh.tangent.empty()) {
+      if (part.tangents) {
         tangent = w[0] * mesh.tangent[c] + w[1] * mesh.tangent[c + 1] + w[2] * mesh.tangent[c + 2];
         sign = (w[0] * mesh.sign[c] + w[1] * mesh.sign[c + 1] + w[2] * mesh.sign[c + 2]) < 0.0f ?
                    -1.0f :
@@ -577,8 +740,8 @@ void ConvertBakeNormals(const BakeMesh &mesh,
 
 void SetBakeTarget(Scene *scene, const BakeSettings &bake)
 {
-  Object *const target = FindBakeObject(scene, bake.object, bake.instance);
-  if (!target && !bake.object.empty()) {
+  const std::vector<Object *> targets = FindBakeObjects(scene, bake.object, bake.instance);
+  if (targets.empty() && !bake.object.empty()) {
     /* Once per setting (the mutex: two render delegates hold different scene locks): the
      * instances of the prim, or the mesh prims of the same name elsewhere (a prototype path Hydra
      * changed). */
@@ -617,17 +780,18 @@ void SetBakeTarget(Scene *scene, const BakeSettings &bake)
   }
   bool changed = false;
   for (Object *object : scene->objects) {
-    if (object->get_is_bake_target() != (object == target)) {
-      object->set_is_bake_target(object == target);
+    const bool isTarget = std::find(targets.begin(), targets.end(), object) != targets.end();
+    if (object->get_is_bake_target() != isTarget) {
+      object->set_is_bake_target(isTarget);
       object->tag_update(scene);
       changed = true;
     }
   }
   scene->bake_manager->set_use_camera(false);
-  scene->bake_manager->set_baking(scene, target != nullptr);
+  scene->bake_manager->set_baking(scene, !targets.empty());
   /* The kernel's target object index and triangle offset: again when they may have moved, with
    * object or geometry updates, which reset the render anyway (a bake update alone does too). */
-  if (target &&
+  if (!targets.empty() &&
       (changed || scene->object_manager->need_update() || scene->geometry_manager->need_update()))
   {
     scene->bake_manager->tag_update();
@@ -703,24 +867,29 @@ bool FillBakeTile(const BakeMesh &mesh, const OutputDriver::Tile &tile)
   std::vector<float> primitive, differential;
   RasterizeBake(mesh, tile, primitive, differential);
 
-  /* The object of each pixel, when the bake object pass exists (Selected to Active): the target,
-   * or the source surface the ray from the target pixel hits. Without differentials (Blender's
-   * are zero too), so those pixels are not anti-aliased. */
+  /* The object of each pixel and its triangle in it: of the target, or the source surface the ray
+   * from the target pixel hits. That without differentials (Blender's are zero too), so those
+   * pixels are not anti-aliased. */
   const size_t num = size_t(tile.size.x) * tile.size.y;
-  std::vector<float> object(num, AsFloat(uint(mesh.objectIndex)));
-  if (mesh.sources) {
-    parallel_for(size_t(0), num, [&](const size_t i) {
-      if (__float_as_uint(primitive[i * 3 + 2]) == ~0u) {
-        return;
-      }
-      std::fill_n(&differential[i * 4], 4, 0.0f);
-      if (!CastBakeRay(mesh, &primitive[i * 3], &object[i])) {
-        primitive[i * 3 + 2] = AsFloat(~0u);
-      }
-    });
-  }
-  if (!tile.set_pass_pixels(kBakeObjectPass, 1, object.data()) && mesh.sources) {
-    /* No object pass yet (passes not rebuilt): source triangles would be read as the target's. */
+  std::vector<float> object(num, 0.0f);
+  parallel_for(size_t(0), num, [&](const size_t i) {
+    const uint triangle = __float_as_uint(primitive[i * 3 + 2]);
+    if (triangle == ~0u) {
+      return;
+    }
+    if (!mesh.sources) {
+      const BakeMesh::Part &part = mesh.PartOf(triangle);
+      primitive[i * 3 + 2] = AsFloat(uint(triangle - part.firstTriangle));
+      object[i] = AsFloat(uint(part.objectIndex));
+      return;
+    }
+    std::fill_n(&differential[i * 4], 4, 0.0f);
+    if (!CastBakeRay(mesh, &primitive[i * 3], &object[i])) {
+      primitive[i * 3 + 2] = AsFloat(~0u);
+    }
+  });
+  if (!tile.set_pass_pixels(kBakeObjectPass, 1, object.data())) {
+    /* No object pass yet (passes not rebuilt): the triangles would be read as another object's. */
     RasterizeBake(BakeMesh(), tile, primitive, differential);
   }
 
@@ -858,3 +1027,30 @@ void ApplyBakeShifts(const std::vector<BakeShift> &shifts,
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
+
+/* The UVs to bake into, for hosts that do not give the bake object's to Hydra (mayaHydra gives a
+ * mesh only the UV set its viewport shading reads, or none): for each face corner its point (3
+ * floats, in object space as Hydra gets them), UV (2 floats) and face. They replace the UV map
+ * setting from the next change of the bake settings on. 0 corners: none. */
+extern "C" ARCH_EXPORT void HdCyclesSetBakeUVs(const float *points,
+                                               const float *uvs,
+                                               const int *faces,
+                                               const int corners)
+{
+  using namespace HD_CYCLES_NS;
+  std::shared_ptr<HostBakeUVs> host;
+  if (points && uvs && faces && corners > 0) {
+    host = std::make_shared<HostBakeUVs>();
+    float largest = 1e-20f;
+    for (size_t i = 0; i < size_t(corners) * 3; ++i) {
+      largest = std::max(largest, std::fabs(points[i]));
+    }
+    host->scale = 1e5f / largest;
+    for (size_t c = 0; c < size_t(corners); ++c) {
+      host->corners[host->Key(GfVec3f(points + c * 3))].emplace_back(
+          faces[c], CCL_NS::make_float2(uvs[c * 2], uvs[c * 2 + 1]));
+    }
+  }
+  const std::lock_guard lock(hostBakeUVsMutex);
+  hostBakeUVs = std::move(host);
+}
