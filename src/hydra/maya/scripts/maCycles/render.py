@@ -76,11 +76,12 @@ def _camera_dof(camera):
 
 
 @contextmanager
-def final_settings(camera, batch=False):
+def final_settings(camera, batch=False, extra=None):
     """Final samples, denoising and the render camera's depth of field for the delegate, and its
     final-frame path (houdini:viewport off: tiles, denoising at the end, final adaptive sampling
     and denoiser settings), the viewport settings again afterwards. Not in the undo queue.
-    batch: a background session (renderMode batch), which only applies to a new delegate."""
+    batch: a background session (renderMode batch), which only applies to a new delegate.
+    extra: more settings, or other values for these (bake.py)."""
     if not ensure_globals():
         raise RuntimeError('Cycles: mayaHydra is not loaded')
     ensure_final_globals()
@@ -96,6 +97,7 @@ def final_settings(camera, batch=False):
         values[VIEWPORT] = False
     if batch and cmds.attributeQuery(attr_name(RENDER_MODE), node=GLOBALS, exists=True):
         values[RENDER_MODE] = 'batch'
+    values.update(extra or {})
     undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
     cmds.undoInfo(stateWithoutFlush=False)
     old = {key: get_setting(key) for key in values}
@@ -259,6 +261,16 @@ def _prepare_scene():
 
 # Batch: Render -r cycles, Maya's Batch Render, mayapy
 
+def batch_environment():
+    """The environment of the delegate in batch mode, before mayaHydra loads it."""
+    # The delegate renders into CPU buffers: its display driver cannot draw offscreen.
+    os.environ['HDCYCLES_DISPLAY_DRIVER'] = '0'
+    # Render -device sets it with MEL putenv, which Python's environment does not see.
+    device = mel.eval('getenv "CYCLES_DEVICE"')
+    if device:
+        os.environ['CYCLES_DEVICE'] = device
+
+
 def batch_render(option=None):
     """commandRenderProcedure and batchRenderProcedure of the renderer: the frames of the render
     settings for each renderable camera of the current render layer (mayaBatchRenderProcedure
@@ -268,12 +280,7 @@ def batch_render(option=None):
         option = mel.eval('global string $maCyclesBatchOption; $tmp = $maCyclesBatchOption')
     match = re.search(r'-layer\s+(\S+)', option or '')
     layer = match.group(1) if match else None
-    # The delegate renders into CPU buffers: its display driver cannot draw offscreen.
-    os.environ['HDCYCLES_DISPLAY_DRIVER'] = '0'
-    # Render -device sets it with MEL putenv, which Python's environment does not see.
-    device = mel.eval('getenv "CYCLES_DEVICE"')
-    if device:
-        os.environ['CYCLES_DEVICE'] = device
+    batch_environment()
     _prepare_scene()
     cameras = renderable_cameras()
     if not cameras:
@@ -616,6 +623,9 @@ def _add_menu_items():
     cmds.menuItem(label='Render Sequence', command=render_sequence,
                   annotation='Final render of the frame range of the render settings to image '
                              'files')
+    from . import bake
+    cmds.menuItem(label='Bake Textures...', command=bake.show,
+                  annotation='Bake a mesh to texture files in its UV space')
 
 
 def register():

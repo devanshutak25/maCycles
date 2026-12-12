@@ -76,6 +76,10 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   `ogsRender`'s images), with the renderer output transform of Maya's color management (EXR as 32-bit floats);
   `Render` starts one Maya. No render
   passes (AOVs) or motion blur yet.
+- **Baking**: **Cycles > Bake Textures...** bakes a mesh in its UV space to a texture file per pass (combined,
+  albedo, normal, AO, emission, roughness; PNG, TIFF, OpenEXR, JPEG, TGA) with a UV set, UDIM tiles, margin,
+  normal space and Selected to Active with a cage, like Blender. In scripts, also in `mayapy` and batch:
+  `maCycles.bake.bake('ball', passes=('albedo', 'normal'), path='D:/tex/ball_<Pass>.png', size=2048, samples=64)`.
 - Textured display for Cycles viewports, which mayaHydra needs to get the UVs of meshes, and one restart of the
   viewport render a few seconds after it starts in scenes with file textures (Maya adds the UVs once it has loaded
   them, which mayaHydra misses).

@@ -72,6 +72,11 @@ Cycles menu (main menu bar):
   Renderer > Hydra Cycles opens the same window. Some settings restart the viewport render.
 - Render Viewport with Cycles, Restart Viewport Render.
 - Render Current Frame, Render Sequence (final frames, see section 4).
+- Bake Textures...: bakes the selected mesh in its UV space to a texture file per pass (combined,
+  albedo, normal, ambient occlusion, emission, roughness). Select the mesh and choose Use Selection;
+  with more meshes selected the last one is baked and the others are the sources of Selected to
+  Active (high to low poly, with an optional cage). The mesh must be visible. It stays in the
+  scene during Selected to Active bakes and shadows its sources in Combined and AO.
 - Translate Maya Materials (on by default), Update Materials.
 
 Materials:
@@ -122,7 +127,7 @@ world and depth of field), with the final samples.
   32-bit float.
 
 Not yet: render passes / AOVs and multi-layer EXR (only the beauty image), motion blur, render
-layers other than the master layer (untested), and baking. During a render in Maya, Cycles
+layers other than the master layer (untested). During a render in Maya, Cycles
 viewports pause and then start again, and Maya waits for the render (like Maya Software): Esc
 stops it; the Render View's stop button is for IPR only.
 
