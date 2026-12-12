@@ -91,7 +91,7 @@ def final_settings(camera, batch=False):
         'cycles:camera:aperture_size': aperture,
         'cycles:camera:focal_distance': focus,
     }
-    from . import attr_name
+    from . import attr_name, settings
     if cmds.attributeQuery(attr_name(VIEWPORT), node=GLOBALS, exists=True):
         values[VIEWPORT] = False
     if batch and cmds.attributeQuery(attr_name(RENDER_MODE), node=GLOBALS, exists=True):
@@ -102,6 +102,8 @@ def final_settings(camera, batch=False):
     try:
         for key, value in values.items():
             set_setting(key, value)
+        # The frame of the animated seed: batch mode has no timeChanged events.
+        settings.sync_frame()
         yield
     finally:
         for key, value in old.items():
