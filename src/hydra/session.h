@@ -865,7 +865,18 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   void SetViewport(const bool viewport)
   {
+    /* The viewport lighting and light mix stop applying, or apply again (a host that renders
+     * final frames with the delegate of its viewport, like Maya). */
+    const int overrideLighting = GetOverrideLighting();
+    const bool lightMix = GetLightMix();
     _viewport = viewport;
+    if (GetLightMix() != lightMix) {
+      lightMixChanged = true;
+    }
+    if (GetOverrideLighting() != overrideLighting) {
+      const SceneLock lock(this);
+      lightsChanged = true;
+    }
   }
 
   /* The Cycles session thread writes the AOVs (output driver) while Hydra changes the bindings
