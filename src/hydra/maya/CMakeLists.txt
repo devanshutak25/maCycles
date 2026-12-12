@@ -13,6 +13,8 @@ delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "maCycles.mod" ${CMAKE_INSTALL_PRE
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/plug-ins" "maCycles.py" "${CMAKE_INSTALL_PREFIX}/plug-ins")
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/scripts/ DESTINATION scripts
         PATTERN "__pycache__" EXCLUDE)
+# Blender's studio HDRIs (CC0, license.txt) for the viewport lighting.
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/studiolights/ DESTINATION studiolights)
 # Render -r cycles (MAYA_RENDER_DESC_PATH in maCycles.mod).
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "cyclesRenderer.xml" "${CMAKE_INSTALL_PREFIX}/renderDesc")
 
