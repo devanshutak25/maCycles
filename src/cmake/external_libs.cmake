@@ -622,6 +622,7 @@ if(WITH_CYCLES_OPENVDB)
   set(WITH_OPENVDB ON)
 
   if(NOT USD_OVERRIDE_OPENVDB)
+    set(OpenVDB_ROOT ${OPENVDB_ROOT_DIR})  # Before the precompiled one in CMAKE_PREFIX_PATH.
     find_package(OpenVDB REQUIRED)
 
     if(WIN32 AND NOT OPENVDB_ROOT_DIR STREQUAL "${_cycles_lib_dir}/openvdb")
