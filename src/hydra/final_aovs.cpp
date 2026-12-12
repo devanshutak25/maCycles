@@ -11,6 +11,7 @@
 #include "scene/pass.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
+#include "util/color.h"
 #include "util/murmurhash.h"
 #include "util/string.h"
 
@@ -169,6 +170,30 @@ bool NeedsFullFloat(const PassType type)
          type == PASS_DENOISING_DEPTH;
 }
 
+/* Writes interleaved float pixels, rows bottom up. */
+bool WritePixels(const std::string &path,
+                 const OIIO::ImageSpec &spec,
+                 const std::vector<float> &pixels)
+{
+  auto out = OIIO::ImageOutput::create(path);
+  if (!out || !out->open(path, spec)) {
+    TF_RUNTIME_ERROR("Cycles: cannot write %s: %s", path.c_str(), OIIO::geterror().c_str());
+    return false;
+  }
+  /* Files are top down: start at the last row with a negative row stride. */
+  const OIIO::stride_t rowBytes = OIIO::stride_t(spec.width) * spec.nchannels * sizeof(float);
+  const bool written = out->write_image(OIIO::TypeDesc::FLOAT,
+                                        pixels.data() + size_t(spec.height - 1) *
+                                                            spec.width * spec.nchannels,
+                                        OIIO::AutoStride,
+                                        -rowBytes);
+  if (!written || !out->close()) {
+    TF_RUNTIME_ERROR("Cycles: cannot write %s: %s", path.c_str(), out->geterror().c_str());
+    return false;
+  }
+  return true;
+}
+
 bool WriteExr(const std::string &path,
               const std::vector<const Layer *> &layers,
               const bool prefixed,
@@ -209,22 +234,48 @@ bool WriteExr(const std::string &path,
     first += layer->channels;
   }
 
-  auto out = OIIO::ImageOutput::create(path);
-  if (!out || !out->open(path, spec)) {
-    TF_RUNTIME_ERROR("Cycles: cannot write %s: %s", path.c_str(), OIIO::geterror().c_str());
-    return false;
+  return WritePixels(path, spec, pixels);
+}
+
+/* Passes of numbers, not colors: integer textures hold them as they are, not sRGB encoded. */
+bool IsDataPass(const PassType type)
+{
+  return NeedsFullFloat(type) || type == PASS_NORMAL || type == PASS_ROUGHNESS ||
+         type == PASS_AO || type == PASS_MIST || type == PASS_MOTION ||
+         type == PASS_DENOISING_NORMAL;
+}
+
+/* A layer as a texture: RGB, or Y for one channel. OpenEXR linear, in half or full floats, other
+ * formats in 16 or 8 bits, colors sRGB encoded. Signed normals are mapped from -1..1 to 0..1. */
+bool WriteTexture(const std::string &path,
+                  const Layer &layer,
+                  const bool bits16,
+                  const bool signedNormals)
+{
+  const bool exr = TfStringEndsWith(TfStringToLower(path), ".exr");
+  const int channels = std::min(layer.channels, 3);
+  const bool srgb = !exr && !IsDataPass(layer.type);
+  const bool map = signedNormals && layer.type == PASS_NORMAL;
+  std::vector<float> pixels(size_t(store.width) * store.height * channels);
+  for (size_t i = 0; i < pixels.size(); ++i) {
+    const float value = layer.pixels[i / channels * layer.channels + i % channels];
+    pixels[i] = srgb ? color_linear_to_srgb(value) : map ? value * 0.5f + 0.5f : value;
   }
-  /* Files are top down: start at the last row with a negative row stride. */
-  const OIIO::stride_t rowBytes = OIIO::stride_t(width * channels * sizeof(float));
-  const bool written = out->write_image(OIIO::TypeDesc::FLOAT,
-                                        pixels.data() + size_t(height - 1) * width * channels,
-                                        OIIO::AutoStride,
-                                        -rowBytes);
-  if (!written || !out->close()) {
-    TF_RUNTIME_ERROR("Cycles: cannot write %s: %s", path.c_str(), out->geterror().c_str());
-    return false;
+  OIIO::ImageSpec spec(store.width,
+                       store.height,
+                       channels,
+                       exr ? (bits16 ? OIIO::TypeDesc::HALF : OIIO::TypeDesc::FLOAT) :
+                             (bits16 ? OIIO::TypeDesc::UINT16 : OIIO::TypeDesc::UINT8));
+  spec.channelnames = channels == 1 ? std::vector<std::string>{"Y"} :
+                                      std::vector<std::string>{"R", "G", "B"};
+  spec.channelnames.resize(channels);
+  if (exr) {
+    spec.attribute("compression", "zip");
   }
-  return true;
+  else {
+    spec.attribute("oiio:ColorSpace", srgb ? "sRGB" : "Raw");
+  }
+  return WritePixels(path, spec, pixels);
 }
 
 }  // namespace
@@ -312,7 +363,9 @@ void FinishFinalAovs(
   AddCryptomatteMetadata(scene, store.metadata);
 }
 
-void StoreFinalAovs(const HdCyclesSession *session, const OutputDriver::Tile &tile)
+void StoreFinalAovs(const HdCyclesSession *session,
+                    const OutputDriver::Tile &tile,
+                    const std::function<void(const std::string &, float *, size_t)> &convert)
 {
   const std::lock_guard<std::mutex> lock(store.mutex);
   if (store.owner != session || store.layers.empty()) {
@@ -337,6 +390,11 @@ void StoreFinalAovs(const HdCyclesSession *session, const OutputDriver::Tile &ti
     pixels.resize(size_t(tile.size.x) * tile.size.y * layer.channels);
     if (!tile.get_pass_pixels(layer.pass, layer.channels, pixels.data())) {
       continue;
+    }
+    if (layer.type != PASS_CRYPTOMATTE && layer.type != PASS_OBJECT_ID &&
+        layer.type != PASS_MATERIAL_ID)
+    {
+      convert(layer.name, pixels.data(), layer.channels);
     }
     const size_t rowFloats = size_t(tile.size.x) * layer.channels;
     for (int y = 0; y < tile.size.y; ++y) {
@@ -367,8 +425,11 @@ extern "C" ARCH_EXPORT void HdCyclesSetFinalAovs(const char *names)
 /* Writes the final AOVs of the last final frame to OpenEXR: all in one multi-layer file (the
  * beauty as RGBA, the others as "<name>.R" ...), or with "<RenderPass>" in the path one file per
  * AOV, the token replaced by its name (':' as '_'). flags: 1 half floats (but IDs, Cryptomatte,
- * depth, position, UV), 2 skip the beauty ("combined"). compression: OpenEXR compression ("zip",
- * "piz", "dwaa", "none", ...). Returns the number of AOVs written, -1 on errors. */
+ * depth, position, UV), 2 skip the beauty ("combined"), 4 textures (with "<RenderPass>"): RGB
+ * files of the format of the path's extension, 16 bits per channel with flag 1, else 8 (OpenEXR
+ * 32), colors sRGB encoded but in OpenEXR, 8 with 4: the normals are -1..1 (baked in object or
+ * world space), written as 0..1. compression: OpenEXR compression ("zip", "piz",
+ * "dwaa", "none", ...). Returns the number of AOVs written, -1 on errors. */
 extern "C" ARCH_EXPORT int HdCyclesWriteFinalAovs(const char *path,
                                                   const int flags,
                                                   const char *compression)
@@ -394,11 +455,10 @@ extern "C" ARCH_EXPORT int HdCyclesWriteFinalAovs(const char *path,
   }
   else {
     for (const Layer *layer : layers) {
-      ok = ok && WriteExr(TfStringReplace(file, token, TfStringReplace(layer->name, ":", "_")),
-                          {layer},
-                          false,
-                          half,
-                          comp);
+      const std::string layerFile = TfStringReplace(
+          file, token, TfStringReplace(layer->name, ":", "_"));
+      ok = ok && ((flags & 4) ? WriteTexture(layerFile, *layer, half, flags & 8) :
+                                WriteExr(layerFile, {layer}, false, half, comp));
     }
   }
   if (!ok) {

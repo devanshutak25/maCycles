@@ -246,7 +246,6 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
   const auto bindingsLock = _renderParam->LockAovBindings();
   const unsigned int resets = _renderParam->GetConvergedResets();
   update_render_buffers(tile, true);
-  StoreFinalAovs(_renderParam, tile);
 
   // A finished final render writes its deep product, a canceled one does not
   const HdCyclesSession::DeepOutput deep = _renderParam->GetDeepOutput();
@@ -734,6 +733,16 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
       }
       renderBuffer->Unmap();
     }
+  }
+  if (final) {
+    StoreFinalAovs(_renderParam,
+                   tile,
+                   [&](const std::string &name, float *data, const size_t channels) {
+                     HdRenderPassAovBinding aovBinding;
+                     aovBinding.aovName = TfToken(name);
+                     bakeNormals(aovBinding, data, channels);
+                     bakeMargin(aovBinding, data, channels);
+                   });
   }
   if (batch && !skipOtherAovs) {
     _aovsUpdateTime = time_dt();
