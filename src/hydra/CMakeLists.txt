@@ -203,9 +203,12 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
   set(SRC_HD_CYCLES_PLUGIN
     plugin.h
     plugin.cpp
-    shader_registry.h
-    shader_registry.cpp
   )
+  # Not in Maya: its module defines the same node identifiers in cycles_nodes.mtlx, and any use of
+  # the shader registry would load hdCycles.
+  if(NOT WITH_CYCLES_HYDRA_MAYA_MODULE)
+    list(APPEND SRC_HD_CYCLES_PLUGIN shader_registry.h shader_registry.cpp)
+  endif()
   set(HdCyclesPluginName hdCycles)
   add_library(${HdCyclesPluginName} SHARED ${SRC_HD_CYCLES_PLUGIN})
 
@@ -326,6 +329,15 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
     ${CMAKE_CURRENT_BINARY_DIR}/resources/plugInfo.json
     @ONLY
   )
+  if(WITH_CYCLES_HYDRA_MAYA_MODULE)
+    # Without the shader registry plugins, see SRC_HD_CYCLES_PLUGIN.
+    file(READ ${CMAKE_CURRENT_BINARY_DIR}/resources/plugInfo.json _plug_info)
+    foreach(_type SdrCyclesDiscoveryPlugin SdrCyclesParserPlugin)
+      string(JSON _plug_info REMOVE "${_plug_info}" Plugins 0 Info Types ${_type})
+    endforeach()
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/resources/plugInfo.json "${_plug_info}")
+    unset(_plug_info)
+  endif()
 
   # The imaging plugin folder is a sibling of the delegate's, its library next to hdCycles.
   set(PLUG_INFO_IMAGING_LIBRARY_PATH
