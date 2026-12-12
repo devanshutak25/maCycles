@@ -16,6 +16,11 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/scripts/ DESTINATION scripts
 # Render -r cycles (MAYA_RENDER_DESC_PATH in maCycles.mod).
 delayed_install("${CMAKE_CURRENT_SOURCE_DIR}" "cyclesRenderer.xml" "${CMAKE_INSTALL_PREFIX}/renderDesc")
 
+# The Cycles Script node compiles OSL shaders with oslc to read their parameters (script.py).
+if(WITH_CYCLES_OSL)
+  install(PROGRAMS ${OSL_COMPILER} DESTINATION bin)
+endif()
+
 # The Cycles shader node registry, like for hcycles' Houdini shader nodes (nodes/ is from
 # its houdini folder: shaders.cpp, blender_layout.py, blender_node_layouts.json).
 set(LIB
@@ -29,6 +34,9 @@ set(LIB
   cycles_graph
   cycles_util
 )
+if(WITH_CYCLES_OSL)
+  list(APPEND LIB cycles_kernel_osl)
+endif()
 cycles_external_libraries_append(LIB)
 
 add_executable(maya_shaders_node_dump nodes/shaders.cpp ../dome_texture.cpp ../outline.cpp

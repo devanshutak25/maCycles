@@ -22,7 +22,7 @@ from xml.sax.saxutils import quoteattr
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import defer, nodes
+from . import defer, nodes, script
 
 DOC_ATTR = 'renderDocument'
 SYNC_VAR = 'maCyclesMaterialSync'
@@ -215,8 +215,8 @@ CYCLES_TERMINALS = {'surface': 'surfaceshader', 'volume': 'volumeshader',
 RAMP_TABLE_SIZE = 256
 
 
-def is_cycles_shader(node_type):
-    data = nodes.find(node_type)
+def is_cycles_shader(node):
+    data = nodes.describe(node)
     return bool(data) and data['kind'] in ('surface', 'volume')
 
 
@@ -228,6 +228,7 @@ class Document(object):
         self.shader = shader
         self.graph = []
         self.shaders = []
+        self.definitions = {}
         self.names = set()
         self.cache = {}
         self.visiting = set()
@@ -267,7 +268,10 @@ class Document(object):
         outputs = {}
 
         def element(category, ref, inputs, in_graph):
-            lines = ['<%s name=%s type=%s>' % (category, quoteattr(ref.name), quoteattr(ref.type))]
+            definition = ' nodedef="cycles_script__%s"' % ref.name \
+                if ref.name in self.definitions else ''
+            lines = ['<%s name=%s type=%s%s>' % (category, quoteattr(ref.name),
+                                                 quoteattr(ref.type), definition)]
             for item in inputs:
                 name, type, value = item[:3]
                 attrs = 'name=%s type=%s' % (quoteattr(name), quoteattr(type))
@@ -307,7 +311,9 @@ class Document(object):
             graph.append('</nodegraph>')
         else:
             graph = []
-        lines = ['<?xml version="1.0"?>', '<materialx version="1.38">'] + graph + body + [
+        definitions = [line for lines in self.definitions.values() for line in lines]
+        lines = ['<?xml version="1.0"?>', '<materialx version="1.38">'] + definitions + graph + \
+            body + [
             '<surfacematerial name=%s type="material">' % quoteattr(material)]
         lines += ['  <input name=%s type=%s nodename=%s />' % (
             quoteattr(type), quoteattr(type), quoteattr(ref.name)) for type, ref in terminals]
@@ -398,7 +404,7 @@ class Document(object):
         node_type = cmds.nodeType(node)
         if node_type in SURFACES:
             return self.surface(node)
-        cycles = nodes.find(node_type)
+        cycles = nodes.describe(node)
         if cycles:
             ref = self.cycles_output(node, cycles, attr)
             if ref is not None:
@@ -438,8 +444,6 @@ class Document(object):
             return self.cache[key]
         if terminal:
             type = CYCLES_TERMINALS[terminal]
-        elif data['kind'] in ('surface', 'volume'):
-            type = 'BSDF'
         elif len(data['outputs']) == 1:
             type = data['outputs'][0]['mtlx']
         else:
@@ -464,6 +468,9 @@ class Document(object):
             inputs.append(('interpolate', 'boolean', any(i != 0 for i in interps)))
         ref = self.node('cycles_' + data['name'], type, inputs,
                         ('SR_' if terminal else '') + node, shader=bool(terminal))
+        if data['name'] == 'script':
+            self.definitions[ref.name] = script.definition(
+                'cycles_script__' + ref.name, data, CYCLES_TERMINALS.get(terminal))
         self.cache[key] = ref
         return ref
 
@@ -529,10 +536,10 @@ class Document(object):
 
     def cycles_terminals(self):
         """Volume shader of the shading group of a Cycles surface shader."""
-        if not nodes.find(cmds.nodeType(self.shader)):
+        if not nodes.describe(self.shader):
             return []
         src = shading_group_source(self.shader, 'volumeShader')
-        data = nodes.find(cmds.nodeType(src[0])) if src else None
+        data = nodes.describe(src[0]) if src else None
         if data and data['kind'] in ('surface', 'volume'):
             return [('volumeshader', self.cycles(src[0], data, 'volume'))]
         return []
@@ -711,8 +718,8 @@ class Document(object):
             ref = self.layered_shader(node)
         elif node_type == 'aiStandardHair':
             ref = self.hair(node)
-        elif is_cycles_shader(node_type):
-            ref = self.cycles(node, nodes.find(node_type), 'surface')
+        elif is_cycles_shader(node):
+            ref = self.cycles(node, nodes.describe(node), 'surface')
         else:
             ref = None
         self.cache[key] = ref
@@ -1678,7 +1685,7 @@ TEXTURES = {
 
 def document(shader):
     """MaterialX document of a Maya surface shader, '' if it has no translation."""
-    if cmds.nodeType(shader) not in SURFACES and not is_cycles_shader(cmds.nodeType(shader)):
+    if cmds.nodeType(shader) not in SURFACES and not is_cycles_shader(shader):
         return ''
     doc = Document(shader)
     text = doc.xml()
@@ -1706,8 +1713,9 @@ def _mobject(name):
     return selection.getDependNode(0)
 
 
-def write(shader, text):
-    """Set the document attribute of a shader, through the API: no undo queue entries."""
+def write(shader, text, force=False):
+    """Set the document attribute of a shader, through the API: no undo queue entries. force: also
+    the same text, for files that changed."""
     fn = om.MFnDependencyNode(_mobject(shader))
     if not fn.hasAttribute(DOC_ATTR):
         if not text:
@@ -1718,7 +1726,7 @@ def write(shader, text):
         typed.hidden = True
         fn.addAttribute(attr)
     plug = fn.findPlug(DOC_ATTR, False)
-    if plug.asString() != text:
+    if force or plug.asString() != text:
         plug.setString(text)
 
 
@@ -1750,7 +1758,7 @@ def terminal_nodes(shader):
     """Displacement node of the shading group of a shader and the volume shader of Cycles
     surface shaders, which its document includes (Document.displacement, cycles_terminals)."""
     attrs = ['displacementShader']
-    if nodes.find(cmds.nodeType(shader)):
+    if nodes.describe(shader):
         attrs.append('volumeShader')
     return [src[0] for src in (shading_group_source(shader, a) for a in attrs) if src]
 
@@ -1760,8 +1768,7 @@ def surface_shaders():
     for engine in cmds.ls(type='shadingEngine') or []:
         for shader in cmds.listConnections(engine + '.surfaceShader', source=True,
                                            destination=False) or []:
-            node_type = cmds.nodeType(shader)
-            if node_type in SURFACES or is_cycles_shader(node_type):
+            if cmds.nodeType(shader) in SURFACES or is_cycles_shader(shader):
                 shaders.add(shader)
     return shaders
 
@@ -1872,6 +1879,17 @@ def sync_all():
     """Write the documents of every surface shader again."""
     for shader in surface_shaders():
         write(shader, document(shader))
+
+
+def refresh(node):
+    """Write the documents of the shaders using a Script node again, also unchanged: its shader
+    file may have changed."""
+    if not enabled():
+        return
+    for shader in surface_shaders():
+        if node in (cmds.listHistory([shader] + terminal_nodes(shader)) or []):
+            write(shader, document(shader), force=True)
+    _sync.on_scene()  # It may be a surface shader only now.
 
 
 def remove_all():
