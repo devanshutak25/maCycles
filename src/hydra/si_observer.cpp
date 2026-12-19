@@ -71,7 +71,7 @@ const std::vector<MovedType> &MovedTypes()
       {HdPrimTypeTokens->mesh, HdPrimTypeTokens->mesh, OBSERVE_GEOMETRY, 4},
       {HdPrimTypeTokens->basisCurves, HdPrimTypeTokens->basisCurves, OBSERVE_GEOMETRY, 4},
       {HdPrimTypeTokens->points, HdPrimTypeTokens->points, OBSERVE_GEOMETRY, 4},
-#if PXR_VERSION >= 2511
+#if PXR_VERSION >= 2603
       {HdPrimTypeTokens->particleField, HdPrimTypeTokens->particleField, OBSERVE_GEOMETRY, 4},
 #endif
 #ifdef WITH_OPENVDB

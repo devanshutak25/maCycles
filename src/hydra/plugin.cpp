@@ -183,7 +183,7 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
   const VtArray<TfToken> geometryTypes = {HdPrimTypeTokens->mesh,
                                           HdPrimTypeTokens->basisCurves,
                                           HdPrimTypeTokens->points,
-#if PXR_VERSION >= 2511
+#if PXR_VERSION >= 2603
                                           HdPrimTypeTokens->particleField,
 #endif
                                           HdPrimTypeTokens->volume};

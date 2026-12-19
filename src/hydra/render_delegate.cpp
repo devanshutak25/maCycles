@@ -139,7 +139,7 @@ const TfTokenVector kSupportedRPrimTypes = {
     HdPrimTypeTokens->basisCurves,
     HdPrimTypeTokens->mesh,
     HdPrimTypeTokens->points,
-#if PXR_VERSION >= 2511
+#if PXR_VERSION >= 2603
     HdPrimTypeTokens->particleField,
 #endif
 #ifdef WITH_OPENVDB
@@ -1552,7 +1552,7 @@ HdRprim *HdCyclesDelegate::CreateGeometry(const TfToken &typeId, const SdfPath &
   if (typeId == HdPrimTypeTokens->points) {
     return new HdCyclesPoints(rprimId);
   }
-#if PXR_VERSION >= 2511
+#if PXR_VERSION >= 2603
   if (typeId == HdPrimTypeTokens->particleField) {
     return new HdCyclesPoints(rprimId, true);
   }
