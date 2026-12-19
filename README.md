@@ -1,11 +1,11 @@
-Cycles for Maya 2026
-====================
+Cycles for Maya 2026 and 2027
+=============================
 
 Blender's [Cycles](https://www.cycles-renderer.org) path tracer as a **Hydra render delegate** in **Maya 2026**
-through mayaHydra, with NVIDIA GPU rendering (OptiX / CUDA), denoising, Cycles shader nodes laid out like Blender,
+and **Maya 2027**, through mayaHydra, with NVIDIA GPU rendering (OptiX / CUDA), denoising, Cycles shader nodes laid out like Blender,
 and Blender-style render settings.
 
-## Maya 2026
+## Maya 2026 and 2027
 
 > **Status: viewport and final renders.** Cycles renders in the Maya viewport through **mayaHydra** (Hydra for
 > Maya, part of MayaUSD): native Maya meshes, materials, lights, cameras and USD stages, on OptiX (default), CUDA or
@@ -14,6 +14,7 @@ and Blender-style render settings.
 | | |
 |---|---|
 | Maya | 2026, MayaUSD 0.34.5 with **USD 0.25.5** (mayaHydra 0.7.3), Windows 11 |
+| | 2027, MayaUSD 0.38.0 with **USD 0.25.11** (mayaHydra 0.8.3): a build of its own, against that USD |
 | GPU | NVIDIA RTX 4090, OptiX 8.0 SDK, CUDA 12.8 |
 | Not yet | USD 0.24.11 (its OpenImageIO 2.3 is too old) |
 
@@ -48,6 +49,8 @@ PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx
 MAYA_RENDER_DESC_PATH+:=renderDesc
 ```
 
+(Maya 2027: `+ MAYAVERSION:2027 PLATFORM:win64 maCycles 0.1.0 <install>/usd-0.25.11`, and one more line
+`MAYA_HYDRA_USE_CAMERA_PRIM=0`: the camera prims of mayaHydra 0.8 miss the film fit.) For Maya 2026,
 start Maya with `maya.exe -usdVersion 0.25.5` (Maya 2026 starts with USD 0.24.11 by default; then the module finds
 no folder and stays off), load the `mayaUsdPlugin`, `mayaHydra` and `maCycles` plug-ins, and choose
 **Renderer > (Technology Preview) Hydra Cycles** in the viewport, or **Cycles > Render Viewport with Cycles**.
