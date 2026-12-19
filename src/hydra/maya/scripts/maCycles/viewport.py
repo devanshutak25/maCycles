@@ -19,7 +19,7 @@ import maya.cmds as cmds
 from PySide6.QtCore import QTimer
 
 from . import GLOBALS, OVERRIDE, apply_setting, attr_name, cycles_panels, defer, ensure_globals, \
-    restart_viewports
+    overrides, restart_viewports
 
 APERTURE = 'cycles:camera:aperture_size'
 FOCUS = 'cycles:camera:focal_distance'
