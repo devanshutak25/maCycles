@@ -1491,7 +1491,8 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
 
 HdResourceRegistrySharedPtr HdCyclesDelegate::GetResourceRegistry() const
 {
-  return HdResourceRegistrySharedPtr();
+  /* Cycles has no Hydra resources, but hosts use the registry unchecked (mayaHydra 0.8). */
+  return _resourceRegistry;
 }
 
 bool HdCyclesDelegate::IsPauseSupported() const

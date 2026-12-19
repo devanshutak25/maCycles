@@ -9,6 +9,7 @@
 #include "hydra/resync_scene_index.h"
 
 #include <pxr/imaging/hd/renderDelegate.h>
+#include <pxr/imaging/hd/resourceRegistry.h>
 #include <pxr/imaging/hgi/hgi.h>
 
 #include <atomic>
@@ -227,6 +228,8 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   /* HDCYCLES_DISPLAY_DRIVER=0 when the delegate was created: no Cycles display driver. */
   bool _displayDriverDisabled = false;
   std::unique_ptr<HdCyclesSession> _renderParam;
+  PXR_NS::HdResourceRegistrySharedPtr _resourceRegistry =
+      std::make_shared<PXR_NS::HdResourceRegistry>();
   /* After _renderParam: its prims finalize with the session. */
   std::unique_ptr<HdCyclesSceneIndexObserver> _observer;
   /* The resync scene index of the render index, once the render pass is created. */
