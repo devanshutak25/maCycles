@@ -140,6 +140,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
     _geom->set_used_shaders(usedShaders);
   }
+  PopulateSubsets(sceneDelegate, *dirtyBits);
 
   /* Light linking categories the prim belongs to (HdsiLightLinkingSceneIndex). */
   if (*dirtyBits & HdChangeTracker::DirtyCategories) {
@@ -615,10 +616,17 @@ void HdCyclesGeometry<Base, CyclesBase>::UpdateObjectSettings(
   static const std::string geometrySettings[] = {
       "use_motion_blur",
       "motion_steps",
+      "transform_samples",
+      "deform_samples",
+      "samples_from_stage",
       "use_adaptive_subdivision",
       "dicing_rate",
       "volume_step_size",
       "volume_space",
+      "volume_clipping",
+      "volume_precision",
+      "volume_velocity_scale",
+      "volume_velocity_unit",
       "use_camera_cull",
       "use_distance_cull",
       "curve_shape",
@@ -925,11 +933,15 @@ void HdCyclesGeometry<Base, CyclesBase>::SetInstancePrimvars(
   }
 
   /* The Object Info color from a per-instance displayColor (or Cd), unless the prototype has its
-   * own constant color (SetInstanceColor). */
+   * own constant color (SetInstanceColor), with a value: a blocked one is none. */
   const HdPrimvarsSchema ownPrimvars = HdPrimvarsSchema::GetFromParent(primDs);
+  const auto ownConstant = [&](const TfToken &name) {
+    return ReadPrimvarInterpolation(ownPrimvars, name) == HdInterpolationConstant &&
+           PrimvarAsFloats(ReadPrimvar(ownPrimvars, name)).GetArraySize() == 1;
+  };
   bool ownColor = false;
   for (const TfToken &name : {HdTokens->displayColor, Cd}) {
-    ownColor |= ReadPrimvarInterpolation(ownPrimvars, name) == HdInterpolationConstant &&
+    ownColor |= ownConstant(name) &&
                 PrimvarStandard(ownPrimvars, name, TfToken()) == ATTR_STD_VERTEX_COLOR;
   }
   const HdCyclesInstancer::Primvar *color = find(HdTokens->displayColor);
@@ -937,8 +949,7 @@ void HdCyclesGeometry<Base, CyclesBase>::SetInstancePrimvars(
     color = find(Cd);
   }
   /* The Object Info alpha from a per-instance displayOpacity, like the color. */
-  const bool ownAlpha = ReadPrimvarInterpolation(ownPrimvars, HdTokens->displayOpacity) ==
-                        HdInterpolationConstant;
+  const bool ownAlpha = ownConstant(HdTokens->displayOpacity);
   const HdCyclesInstancer::Primvar *alpha = find(HdTokens->displayOpacity);
 
   if (_instanceArray) {
@@ -1038,6 +1049,37 @@ void HdCyclesGeometry<Base, CyclesBase>::SetInstanceAlpha(const VtValue &value)
   for (Object *instance : _instances) {
     instance->set_alpha(alpha);
   }
+}
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::SetPrimvarAttribute(AttributeSet &attributes,
+                                                             const ustring &name,
+                                                             const VtValue &value,
+                                                             const AttributeElement elem,
+                                                             const AttributeStandard std,
+                                                             const bool dropExtraValues)
+{
+  /* ApplyPrimvars writes nothing for other sizes. */
+  const size_t size = Attribute::element_size(_geom, elem, attributes.prim);
+  if (value.GetArraySize() == size || (dropExtraValues && value.GetArraySize() > size)) {
+    _newPrimvarAttributes.emplace_back(name, std);
+  }
+  ApplyPrimvars(attributes, name, value, elem, std, dropExtraValues);
+}
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::RemoveStalePrimvarAttributes(AttributeSet &attributes)
+{
+  for (const auto &[name, standard] : _primvarAttributes) {
+    const Attribute *const attr = attributes.find(name);
+    if (attr && attr->std == standard &&
+        std::ranges::none_of(_newPrimvarAttributes,
+                             [&](const auto &written) { return written.first == attr->name; }))
+    {
+      attributes.remove(attr->name);
+    }
+  }
+  _primvarAttributes = std::exchange(_newPrimvarAttributes, {});
 }
 
 template<typename Base, typename CyclesBase>

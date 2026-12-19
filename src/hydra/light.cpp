@@ -623,9 +623,10 @@ static std::string LightTextureColorSpace(const HdContainerDataSourceHandle &pri
 
 /* A material bound to the light (Assign Material) with a Cycles network, empty for none. Others
  * are skipped, so a material assigned to the whole stage does not become the world or replace the
- * shader of every light. */
+ * shader of every light, and returned in `ignored`. */
 static std::string BoundCyclesMaterial(HdSceneDelegate *sceneDelegate,
-                                       const HdContainerDataSourceHandle &primDs)
+                                       const HdContainerDataSourceHandle &primDs,
+                                       std::string &ignored)
 {
   const HdMaterialBindingsSchema bindings = HdMaterialBindingsSchema::GetFromParent(primDs);
   HdMaterialBindingSchema binding = bindings.GetMaterialBinding(HdTokens->full);
@@ -646,6 +647,7 @@ static std::string BoundCyclesMaterial(HdSceneDelegate *sceneDelegate,
   if (material.dataSource &&
       !HdMaterialSchema::GetFromParent(material.dataSource).GetMaterialNetwork(_tokens->cycles))
   {
+    ignored = path.GetString();
     return "";
   }
   return path.GetString();
@@ -688,7 +690,7 @@ static void WarnMaterialReplacesShading(const HdContainerDataSourceHandle &light
   for (const HdCyclesLightFilter &filter : filters) {
     if (filter.id == _tokens->gobo || filter.id == _tokens->barndoor ||
         filter.id == _tokens->blocker || filter.id == _tokens->attenuation ||
-        !filter.links.empty())
+        !filter.links.empty() || filter.linkBit >= 0)
     {
       ignored.push_back("light filter " + filter.path.GetString());
     }
@@ -799,9 +801,12 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
       ReadSky(lightDs, renderParam);
       material = GetTypedValue<std::string>(lightDs, _tokens->worldMaterial, "");
     }
+    std::string ignoredMaterial;
     if (material.empty()) {
-      material = BoundCyclesMaterial(sceneDelegate, primDs);
+      material = BoundCyclesMaterial(sceneDelegate, primDs, ignoredMaterial);
     }
+    static_cast<HdCyclesSession *>(renderParam)
+        ->SetIgnoredMaterial(_light, ignoredMaterial, _lightType);
     if (!SdfPath::IsValidPathString(material)) {
       material.clear();
     }
@@ -1087,6 +1092,11 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
        * light strength into sampled world light, so keep it at one (zero: hidden). */
       _domeStrength = strength;
       _light->set_strength(strength != zero_float3() ? one_float3() : zero_float3());
+      if (_light->strength_is_modified() || _object->lightgroup_is_modified()) {
+        /* UpdateScene() picks the visible domes and takes the light group of the first one. The
+         * session thread may clear the light manager's tags before it runs. */
+        static_cast<HdCyclesSession *>(renderParam)->lightsChanged = true;
+      }
     }
     else {
       _light->set_strength(strength);
@@ -2461,6 +2471,7 @@ void HdCyclesLight::Finalize(HdRenderParam *renderParam)
   const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
   static_cast<HdCyclesSession *>(renderParam)->RemoveLinking(_object->name.string());
   static_cast<HdCyclesSession *>(renderParam)->RemoveWorldMaterial(_light);
+  static_cast<HdCyclesSession *>(renderParam)->SetIgnoredMaterial(_light, "", _lightType);
   static_cast<HdCyclesSession *>(renderParam)->RemoveWorldSource(_shader);
   static_cast<HdCyclesSession *>(renderParam)->atmospheres.erase(this);
   static_cast<HdCyclesSession *>(renderParam)->RemoveSun(GetId());
@@ -2871,8 +2882,6 @@ void HdCyclesLightInstances::Update(Scene *scene,
         _lights[i] = scene->create_node<AreaLight>();
       }
       _lights[i]->name = light->name;
-      array<Node *> usedShaders = light->get_used_shaders();
-      _lights[i]->set_used_shaders(usedShaders);
     }
     else if (!ownLight && _lights[i]) {
       session->DeleteNode(_lights[i]);
@@ -2880,6 +2889,8 @@ void HdCyclesLightInstances::Update(Scene *scene,
     }
     if (Light *own = _lights[i]) {
       CopySockets(own, *light, {"strength", "radius"});
+      /* An array socket, which CopySockets() skips. It changes when the light gets its material. */
+      session->SetLightShader(own, light->get_shader());
       own->set_strength(light->get_strength() * strengthScale);
       if (light->is_point_light()) {
         static_cast<PointLight *>(own)->set_radius(static_cast<PointLight *>(light)->get_radius() *

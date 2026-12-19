@@ -126,8 +126,8 @@ HdDirtyBits HdCyclesPoints::_PropagateDirtyBits(HdDirtyBits bits) const
   if (bits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths)) {
     bits |= HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths;
   }
-  /* Splats export the primvars (gsplat_albedo) the material reads only in the primvar update. */
-  if (_gaussianSplats && (bits & HdChangeTracker::DirtyMaterialId)) {
+  /* Only the primvars that the material reads are exported, for splats also gsplat_albedo. */
+  if (bits & HdChangeTracker::DirtyMaterialId) {
     bits |= HdChangeTracker::DirtyPrimvar;
   }
 
@@ -195,6 +195,10 @@ void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     PopulateWidths(sceneDelegate);
 
     rebuild = _geom->num_points() != numPoints;
+    if (rebuild) {
+      /* The resized attributes have no values for new points. */
+      dirtyBits |= HdChangeTracker::DirtyPrimvar;
+    }
 
     array<int> shaders;
     shaders.reserve(_geom->num_points());
@@ -216,9 +220,9 @@ void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   /* A new shape is a new Embree geometry type, and Embree copies the normals of oriented discs:
    * rebuild, with the geometry tagged modified (an attribute edit alone builds no BVH).
    * shortcut: rebuild on every primvar edit of oriented discs; refit if that is slow. */
-  rebuild |= _geom->traced_point_shape() != shape;
-  if (shape == POINT_DISC_ORIENTED &&
-      (dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals)))
+  if (_geom->traced_point_shape() != shape ||
+      (shape == POINT_DISC_ORIENTED &&
+       (dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals))))
   {
     rebuild = true;
     _geom->tag_modified();
@@ -331,12 +335,11 @@ void HdCyclesPoints::PopulatePoints(HdSceneDelegate *sceneDelegate)
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   const VtValue value = ReadPrimvar(primvars, HdTokens->points);
 
+  /* Missing points are no points. */
   if (!value.IsHolding<VtVec3fArray>()) {
     TF_WARN("Invalid points data for %s", GetId().GetText());
-    return;
   }
-
-  const auto &points = value.UncheckedGet<VtVec3fArray>();
+  const VtVec3fArray points = value.GetWithDefault<VtVec3fArray>();
 
   _geom->resize(int(points.size()));
 
@@ -454,14 +457,16 @@ void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       for (const ustring &name : names) {
-        ApplyPrimvars(_geom->attributes,
-                      name,
-                      value,
-                      interpolation.second,
-                      name == ownName ? std : ATTR_STD_NONE);
+        SetPrimvarAttribute(_geom->attributes,
+                            name,
+                            value,
+                            interpolation.second,
+                            name == ownName ? std : ATTR_STD_NONE);
       }
     }
   }
+
+  RemoveStalePrimvarAttributes(_geom->attributes);
 }
 
 Shader *HdCyclesPoints::GetDefaultShader(Scene *scene) const
@@ -558,6 +563,7 @@ void HdCyclesPoints::PopulateGaussianSplats(HdSceneDelegate *sceneDelegate)
   const size_t n = positions.size();
 
   _geom->clear(true);
+  _primvarAttributes.clear(); /* The albedo below can have the name of a former primvar. */
   _geom->set_render_as(PointCloud::RENDER_AS_GSPLATS);
   _geom->resize(int(n));
   Attribute *attr_P = _geom->attributes.add(ATTR_STD_POSITION);

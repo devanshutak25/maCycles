@@ -7,6 +7,7 @@
 #include "hydra/field.h"
 #include "hydra/geometry.inl"
 #include "hydra/util.h"
+#include "scene/integrator.h"
 #include "scene/volume.h"
 
 #include <pxr/imaging/hd/sceneGlobalsSchema.h>
@@ -39,6 +40,29 @@ HdDirtyBits HdCyclesVolume::GetInitialDirtyBitsMask() const
   return bits;
 }
 
+void HdCyclesVolume::MergeVelocity(Scene *scene)
+{
+  const Attribute *const x = _geom->attributes.find(ATTR_STD_VOLUME_VELOCITY_X);
+  const Attribute *const y = _geom->attributes.find(ATTR_STD_VOLUME_VELOCITY_Y);
+  const Attribute *const z = _geom->attributes.find(ATTR_STD_VOLUME_VELOCITY_Z);
+  if (!(x && y && z) || _geom->attributes.find(ATTR_STD_VOLUME_VELOCITY)) {
+    return;
+  }
+
+  const std::array<ImageHandle, 3> components = {
+      x->data_voxel(), y->data_voxel(), z->data_voxel()};
+  if (!_mergedVelocity.empty() && components == _velocityComponents) {
+    _geom->attributes.add(ATTR_STD_VOLUME_VELOCITY)->data_voxel_for_write() = _mergedVelocity;
+    return;
+  }
+
+  _geom->merge_grids(scene);
+
+  const Attribute *const merged = _geom->attributes.find(ATTR_STD_VOLUME_VELOCITY);
+  _mergedVelocity = merged ? merged->data_voxel() : ImageHandle();
+  _velocityComponents = components;
+}
+
 void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
 {
   Scene *const scene = (Scene *)_geom->get_owner();
@@ -54,7 +78,10 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
    * the deformation samples. */
   const std::vector<float> motionTimes = GetObjectMotionTimes(nullptr, true);
   float velocityScale = 0.0f;
-  if (motionTimes.size() > 1) {
+  /* Not for a motion pass without motion blur: the kernel would move the density to the center of
+   * the shutter. */
+  const bool motionBlur = scene->integrator->get_motion_blur();
+  if (motionBlur && motionTimes.size() > 1) {
     velocityScale = VtValue::Cast<float>(GetObjectSetting(primvars, "volume_velocity_scale"))
                         .GetWithDefault(1.0f);
     if (GetMenuSetting(GetObjectSetting(primvars, "volume_velocity_unit")) != "frame") {
@@ -94,7 +121,10 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   _precision = precision;
   _resolution = resolution;
 
-  if ((dirtyBits & HdChangeTracker::DirtyVolumeField) || motionChanged || gridsChanged) {
+  /* Another material can read other fields. */
+  if ((dirtyBits & (HdChangeTracker::DirtyVolumeField | HdChangeTracker::DirtyMaterialId)) ||
+      motionChanged || gridsChanged)
+  {
     HdVolumeFieldBindingSchema bindings = HdVolumeFieldBindingSchema::GetFromParent(
         prim.dataSource);
 
@@ -108,6 +138,12 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
       else {
         ++it;
       }
+    }
+
+    if (gridsChanged) {
+      /* The fields only drop images of other settings that no volume holds (GetImageHandle). */
+      _velocityComponents = {};
+      _mergedVelocity.clear();
     }
 
     /* A field kept for the bounds when the shaders need none (density first). */
@@ -140,9 +176,11 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
         const AttributeStandard std = Attribute::name_volume_standard(name);
 
         // Skip attributes that are not needed
-        if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
-            _geom->need_attribute(scene, name))
-        {
+        /* Without motion blur a motion pass would still ask for the velocity
+         * (Scene::need_global_attribute): only what the shaders read then. */
+        const bool needStd = motionBlur ? _geom->need_attribute(scene, std) :
+                                          _geom->needed_attributes().find(std);
+        if ((std != ATTR_STD_NONE && needStd) || _geom->need_attribute(scene, name)) {
           Attribute *const attr = (std != ATTR_STD_NONE) ?
                                       _geom->attributes.add(std) :
                                       _geom->attributes.add(name, TypeFloat, ATTR_ELEMENT_VOXEL);
@@ -174,9 +212,10 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
           scene, clipping, precision, resolution);
     }
 
-    _geom->merge_grids(scene);
+    MergeVelocity(scene);
 
     rebuild = true;
+    _geom->tag_modified();
   }
 
   /* Also when the instance primvars replaced the object attributes (HdCyclesGeometry::Sync). */

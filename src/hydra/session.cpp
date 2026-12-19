@@ -984,6 +984,11 @@ void HdCyclesSession::FlushDeletedNodes()
     }
     scene->delete_nodes(shaders);
     _deletedShaders.clear();
+    /* A material back at its path before this flush (an undo while the commit was deferred) found
+     * no geometry to bind again in its first sync. */
+    for (const Shader *shader : scene->shaders) {
+      RequestRebind(shader->name.string());
+    }
   }
 }
 
@@ -1370,6 +1375,9 @@ void HdCyclesSession::ReleaseWorldShader(Shader *shader)
 {
   Scene *const scene = session->scene.get();
   RemoveWorldSource(shader);
+  if (keep_nodes) {
+    return;
+  }
   if (scene->background->get_shader() == shader) {
     scene->background->set_shader(scene->default_background);
     scene->background->tag_update(scene);
@@ -1438,6 +1446,27 @@ void HdCyclesSession::DeferSyncLightsOf(const std::string &material)
   for (const auto &[light, world] : _worldMaterials) {
     if (!world.world && world.material == material) {
       DeferSync(SdfPath(light->name.string()), world.sprimType);
+    }
+  }
+}
+
+void HdCyclesSession::SetIgnoredMaterial(Light *light,
+                                         const std::string &material,
+                                         const TfToken &sprimType)
+{
+  if (material.empty()) {
+    _ignoredMaterials.erase(light);
+  }
+  else {
+    _ignoredMaterials[light] = {material, sprimType};
+  }
+}
+
+void HdCyclesSession::DeferSyncLightsIgnoring(const std::string &material)
+{
+  for (const auto &[light, ignored] : _ignoredMaterials) {
+    if (ignored.first == material) {
+      DeferSync(SdfPath(light->name.string()), ignored.second);
     }
   }
 }
@@ -1634,7 +1663,7 @@ void HdCyclesSession::SetSun(const SdfPath &id, const float3 &direction, const f
 
 void HdCyclesSession::RemoveSun(const SdfPath &id)
 {
-  if (_suns.erase(id)) {
+  if (_suns.erase(id) && !keep_nodes) {
     UpdateSun();
   }
 }
@@ -1807,7 +1836,9 @@ void HdCyclesSession::SetInstanceCategories(const std::string &prototype,
 
 void HdCyclesSession::SetKarmaDielectricPriority(const SdfPath &id, const bool used)
 {
-  if (used ? _karmaPriorityPrims.insert(id).second : _karmaPriorityPrims.erase(id) != 0) {
+  if (used ? _karmaPriorityPrims.insert(id).second :
+             !keep_nodes && _karmaPriorityPrims.erase(id) != 0)
+  {
     UpdateDielectricDefault();
   }
 }

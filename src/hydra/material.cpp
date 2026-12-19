@@ -47,6 +47,7 @@
 #include <pxr/imaging/hd/materialNodeSchema.h>
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/overlayContainerDataSource.h>
+#include <pxr/imaging/hd/retainedDataSource.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/usd/ar/asset.h>
 #include <pxr/usd/ar/resolvedPath.h>
@@ -423,7 +424,6 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
     (wrapS)
     (wrapT)
     (periodic)
-    (black)
     (specularColor)
     (useSpecularWorkflow)
     (ior)
@@ -657,10 +657,6 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
         if (valueString == "repeat") {
           *value = VtValue(CyclesMaterialTokens->periodic);
         }
-        /* Black until finalize() reads the file's wrap metadata. */
-        else if (valueString == "useMetadata") {
-          *value = VtValue(CyclesMaterialTokens->black);
-        }
 
         return "extension";
       }
@@ -701,8 +697,12 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
   }
 
   bool isInputUsed(const TfToken &name,
-                   const HdMaterialNodeParameterContainerSchema & /*params*/) const override
+                   const HdMaterialNodeParameterContainerSchema &params) const override
   {
+    /* Both set the one extension: useMetadata must not replace the mode of the other direction. */
+    if (name == CyclesMaterialTokens->wrapS || name == CyclesMaterialTokens->wrapT) {
+      return GetParameter(params, name, std::string()) != "useMetadata";
+    }
     /* Applied to the outputs in finalize(), they are not the texture mapping "Scale". */
     return name != CyclesMaterialTokens->scale && name != CyclesMaterialTokens->bias &&
            name != CyclesMaterialTokens->fallback;
@@ -1378,10 +1378,7 @@ class UsdToCyclesVexPrincipled : public UsdToCyclesMapping {
     bsdf->set_emission_strength(value("emitint", 0.0f));
     const float3 opacity = color("opaccolor", 1.0f) * value("opac", 1.0f);
     const std::string alphaMode = GetParameter(params, TfToken("alphablendmode"), string("blend"));
-    const float alpha = average(opacity);
-    bsdf->set_alpha(alphaMode == "opaque" ? 1.0f :
-                    alphaMode == "mask"   ? (alpha < value("alphacutoff", 0.5f) ? 0.0f : 1.0f) :
-                                            alpha);
+    bsdf->set_alpha(alphaMode == "opaque" ? 1.0f : average(opacity));
 
     /* The point color Cd (displayColor) tints a color when its Use Point Color is on, 1 without
      * it. */
@@ -1454,6 +1451,25 @@ class UsdToCyclesVexPrincipled : public UsdToCyclesMapping {
         map = channel(graph, map, GetParameter(params, TfToken(parm + "_monoChannel"), 0));
       }
       multiply(graph, map, input);
+    }
+
+    /* Mask cuts the finished opacity out below the cutoff and keeps it above. */
+    if (alphaMode == "mask") {
+      const float cutoff = value("alphacutoff", 0.5f);
+      if (ShaderOutput *link = bsdf->input("Alpha")->link) {
+        MathNode *below = graph->create_node<MathNode>();
+        below->set_math_type(NODE_MATH_LESS_THAN);
+        below->set_value2(cutoff);
+        MathNode *keep = graph->create_node<MathNode>();
+        keep->set_math_type(NODE_MATH_SUBTRACT);
+        keep->set_value1(1.0f);
+        graph->connect(link, below->input("Value1"));
+        graph->connect(below->output("Value"), keep->input("Value2"));
+        multiply(graph, keep->output("Value"), bsdf->input("Alpha"));
+      }
+      else if (bsdf->get_alpha() < cutoff) {
+        bsdf->set_alpha(0.0f);
+      }
     }
 
     /* A negative anisotropy turns the direction (after its texture) by 90 degrees. */
@@ -3878,6 +3894,11 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
     }
 
+    /* Lights bound to the material before it had a Cycles network take it in their next sync. */
+    if (matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles)) {
+      session->DeferSyncLightsIgnoring(id.GetString());
+    }
+
     const HdCyclesSession::WorldMaterial *const world = session->GetWorldOf(id.GetString());
     const Transform *const worldRotation = world ? &world->rotation : nullptr;
 
@@ -3896,7 +3917,14 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       /* Prims without a material too (in the resync after an override change, which reset the
        * default surface). Its own graph: a graph belongs to one shader. */
       if (hash != _overrideHash || session->materialsResyncing) {
-        session->UpdateDefaultSurface(buildGraph(id, network, prim.dataSource));
+        unique_ptr<ShaderGraph> defaultGraph = buildGraph(id, network, prim.dataSource);
+        if (defaultGraph) {
+          SetUdimTiles(defaultGraph.get());
+          KarmaFakeCaustics fakeCaustics;
+          GetKarmaMaterialSettings(id, network, fakeCaustics);
+          AddFakeCaustics(defaultGraph.get(), session->GetFakeCaustics(), fakeCaustics);
+        }
+        session->UpdateDefaultSurface(std::move(defaultGraph));
       }
       _overrideHash = hash;
     }
@@ -4030,9 +4058,6 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     auto valueDs = params.Get(paramName).GetValue();
     if (!valueDs) {
       continue;
-    }
-    if (paramName == kScriptFilepath && nodeDesc.node->special_type == SHADER_SPECIAL_TYPE_OSL) {
-      continue; /* Used to create the node. */
     }
     if (paramName.GetString().starts_with("karma:")) {
       continue; /* Karma Material Properties, see GetKarmaMaterialSettings(). */
@@ -4313,6 +4338,7 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(
     nodeNames[nodePath] = nodeName;
 
     NodeDesc nodeDesc = {};
+    HdMaterialNodeParameterContainerSchema params = nodeSchema.GetParameters();
 
     const auto nodeIt = _nodes.find(nodePath);
     /* Create new node only if it does not exist yet. */
@@ -4359,16 +4385,20 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(
       }
 
       if (isNativeNode && cyclesType == "script") {
-        nodeDesc.node = CreateScriptNode(graph.get(), scene, nodeSchema.GetParameters(), nodePath);
+        nodeDesc.node = CreateScriptNode(graph.get(), scene, params, nodePath);
         if (!nodeDesc.node) {
           continue;
         }
+        /* The file is not a value of the shader, which may have a parameter of that name. */
+        params = HdMaterialNodeParameterContainerSchema(HdOverlayContainerDataSource::New(
+            HdRetainedContainerDataSource::New(kScriptFilepath, HdBlockDataSource::New()),
+            params.GetContainer()));
         _nodes.emplace(nodePath, nodeDesc);
       }
       /* If it's a native Cycles' node-type, just do the lookup now. */
       else if (const NodeType *nodeType = NodeType::find(cyclesType)) {
         nodeDesc.node = graph->create_node(nodeType);
-        AddRaycastAttributeOutputs(nodeDesc.node, nodeSchema.GetParameters());
+        AddRaycastAttributeOutputs(nodeDesc.node, params);
         if (nodeDesc.mapping) {
           nodeDesc.mapping->initialize(nodeDesc.node);
         }
@@ -4402,7 +4432,7 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(
       }
     }
 
-    UpdateParameters(nodeDesc, nodeSchema.GetParameters(), nodePath);
+    UpdateParameters(nodeDesc, params, nodePath);
   }
 
 #ifdef WITH_HYDRA_MATERIALX

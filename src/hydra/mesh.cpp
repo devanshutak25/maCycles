@@ -23,12 +23,32 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 namespace {
 
-void RemoveUVTangents(AttributeSet &attributes, const ustring &name)
+/* Remove the tangents of all UV maps: they follow the UVs, positions and normals, and Cycles
+ * computes only missing ones. */
+void RemoveTangents(AttributeSet &attributes)
 {
-  for (const char *suffix :
-       {".tangent", ".tangent_sign", ".undisplaced_tangent", ".undisplaced_tangent_sign"})
+  std::vector<ustring> uvNames;
+  for (const Attribute &attr : attributes.attributes) {
+    if (attr.type == TypeFloat2) {
+      uvNames.push_back(attr.name);
+    }
+  }
+  for (const ustring &name : uvNames) {
+    for (const char *suffix :
+         {".tangent", ".tangent_sign", ".undisplaced_tangent", ".undisplaced_tangent_sign"})
+    {
+      attributes.remove(ustring(name.string() + suffix));
+    }
+  }
+  /* Tangents without a UV map. */
+  for (const AttributeStandard std : {ATTR_STD_UV_TANGENT,
+                                      ATTR_STD_UV_TANGENT_SIGN,
+                                      ATTR_STD_UV_TANGENT_UNDISPLACED,
+                                      ATTR_STD_UV_TANGENT_SIGN_UNDISPLACED})
   {
-    attributes.remove(ustring(name.string() + suffix));
+    while (attributes.find(std)) {
+      attributes.remove(std);
+    }
   }
 }
 
@@ -125,6 +145,25 @@ bool ValidPolygons(const VtIntArray &counts, const VtIntArray &indices, const in
   }
   return numCorners == indices.size() &&
          std::ranges::all_of(indices, [numVerts](const int v) { return v >= 0 && v < numVerts; });
+}
+
+/* Creases from the scene, for the same reason. The sharpnesses are one per crease or one per
+ * edge. */
+bool ValidCreases(const PxOsdSubdivTags &tags, const int numVerts)
+{
+  const VtIntArray lengths = tags.GetCreaseLengths();
+  const VtIntArray indices = tags.GetCreaseIndices();
+  const size_t numWeights = tags.GetCreaseWeights().size();
+  return ValidPolygons(lengths, indices, numVerts) &&
+         std::ranges::all_of(lengths, [](const int length) { return length > 0; }) &&
+         (numWeights == lengths.size() || numWeights == indices.size() - lengths.size());
+}
+
+/* Karma in husk ignores a primvars:vm_cuspangle, so does this. */
+float KarmaCuspAngle(const HdPrimvarsSchema &primvars)
+{
+  const VtValue angle = ReadPrimvar(primvars, TfToken("karma:object:cuspangle"));
+  return VtValue::Cast<float>(angle).GetWithDefault(60.0f);
 }
 
 /* Reverse the winding of every face in an array of per-corner values, keeping the first
@@ -361,6 +400,10 @@ HdDirtyBits HdCyclesMesh::_PropagateDirtyBits(HdDirtyBits bits) const
     // Update used shaders from geometry subsets if any exist in the topology
     bits |= HdChangeTracker::DirtyTopology;
   }
+  if (_invalidTopology && (bits & HdChangeTracker::DirtyPoints)) {
+    /* The faces can be valid with the new points. */
+    bits |= HdChangeTracker::DirtyTopology;
+  }
 
   if (bits & (HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyDisplayStyle |
               HdChangeTracker::DirtySubdivTags))
@@ -390,6 +433,25 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
     dirtyBits |= HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPoints |
                  HdChangeTracker::DirtyNormals;
   }
+  /* Subdivided meshes ignore authored normals. Removing their computed ones without new points or
+   * a new topology, which populate the normals too, would leave the diced mesh without any. */
+  if (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE) {
+    dirtyBits &= ~HdChangeTracker::DirtyNormals;
+  }
+  /* New normals displace the authored points again. */
+  if ((dirtyBits & HdChangeTracker::DirtyNormals) && _geom->has_true_displacement()) {
+    dirtyBits |= HdChangeTracker::DirtyPoints;
+  }
+
+  /* The cusp angle is a constant primvar, whose edits only dirty the primvars. */
+  if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
+    const float cuspAngle = KarmaCuspAngle(
+        HdPrimvarsSchema::GetFromParent(GetPrim(sceneDelegate, GetId()).dataSource));
+    if (cuspAngle != _cuspAngle) {
+      _cuspAngle = cuspAngle;
+      dirtyBits |= HdChangeTracker::DirtyNormals;
+    }
+  }
 
   const bool topologyDirty = HdChangeTracker::IsTopologyDirty(dirtyBits, GetId());
   if (topologyDirty) {
@@ -411,15 +473,33 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
   }
 
   /* Moved points change the pointiness, and shader changes resync the primvars. Before the
-   * primvars, which tag an attribute-only update. */
+   * attribute-only update is tagged. */
   if (dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyPrimvar)) {
     PopulateIslandAttributes(
         _geom, (Scene *)_geom->get_owner(), _topology, _primitiveParams, _util);
   }
 
+  const bool attributesDirty = dirtyBits &
+                               (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyNormals |
+                                HdChangeTracker::DirtyPrimvar);
+  if (attributesDirty) {
+    RemoveTangents(_geom->attributes);
+  }
+
   // Must happen after topology update, so that appropriate attribute set can be selected
   if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
     PopulatePrimvars(sceneDelegate);
+  }
+
+  if (attributesDirty && _geom->get_subdivision_type() == Mesh::SUBDIVISION_NONE &&
+      !_geom->is_modified())
+  {
+    /* An attribute-only edit does not need a BVH update. */
+    Scene *const scene = (Scene *)_geom->get_owner();
+    _geom->add_vertex_normals();
+    _geom->update_tangents(scene, true);
+    _geom->update_tangents(scene, false);
+    _geom->tag_update(scene, false);
   }
 
   rebuild = (_geom->triangles_is_modified()) || (_geom->subd_start_corner_is_modified()) ||
@@ -614,15 +694,11 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
   /* Also for subdivision schemes: Karma uses the authored normals at refine level 0. */
   const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->normals);
   /* A polygon mesh (scheme "none") without normals is cusped like Karma: faceted where the faces
-   * turn more than Karma's Cusp Angle (60 degrees by default; Karma in husk ignores a
-   * primvars:vm_cuspangle, so does this). Cusp angle 0 is faceted, as USD specifies. */
+   * turn more than Karma's Cusp Angle (60 degrees by default). Cusp angle 0 is faceted, as USD
+   * specifies. */
   const bool cusp = interpolation == HdInterpolationCount &&
                     _topology.GetScheme() == PxOsdOpenSubdivTokens->none;
-  float cuspAngle = 180.0f;
-  if (cusp) {
-    const VtValue angle = ReadPrimvar(primvars, TfToken("karma:object:cuspangle"));
-    cuspAngle = VtValue::Cast<float>(angle).GetWithDefault(60.0f);
-  }
+  const float cuspAngle = cusp ? _cuspAngle : 180.0f;
   /* Uniform normals are the faces' own (Cycles computes them in the kernel): flat faces. */
   const bool faceted = interpolation == HdInterpolationUniform || cuspAngle <= 0.0f;
   const bool smooth = !_flatShading && !faceted;
@@ -709,12 +785,6 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
 
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
   AttributeSet &attributes = subdivision ? _geom->subd_attributes : _geom->attributes;
-
-  /* Remove UVs before reading them again. */
-  while (const Attribute *previous = attributes.find(ATTR_STD_UV)) {
-    RemoveUVTangents(_geom->attributes, previous->name);
-    attributes.remove(previous->name);
-  }
 
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
@@ -820,11 +890,10 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
           if (previous->std == ATTR_STD_NONE || previous->std == ATTR_STD_UV ||
               previous->std == ATTR_STD_VERTEX_COLOR)
           {
-            RemoveUVTangents(_geom->attributes, name);
             attributes.remove(name);
           }
         }
-        ApplyPrimvars(
+        SetPrimvarAttribute(
             attributes, name, value, elem, name == ownName ? std : ATTR_STD_NONE, unusedPoints);
         if (subdivision && elem == ATTR_ELEMENT_CORNER &&
             _topology.GetOrientation() == HdTokens->leftHanded)
@@ -846,29 +915,17 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
     }
   }
 
+  RemoveStalePrimvarAttributes(attributes);
+
   if (!subdivision) {
+    const bool hasUVMap = attributes.find(ATTR_STD_UV) != nullptr;
     ApplyHostBakeUVs(_geom,
                      ReadPrimvar(primvars, HdTokens->points).GetWithDefault<VtVec3fArray>(),
                      isBakeTarget);
-  }
-
-  /* Tangents are derived from UVs and may include named or fallback maps. */
-  for (const AttributeStandard std : {ATTR_STD_UV_TANGENT,
-                                      ATTR_STD_UV_TANGENT_SIGN,
-                                      ATTR_STD_UV_TANGENT_UNDISPLACED,
-                                      ATTR_STD_UV_TANGENT_SIGN_UNDISPLACED})
-  {
-    while (_geom->attributes.find(std)) {
-      _geom->attributes.remove(std);
+    /* The host's UVs as the UV map: no primvar, so the next sync removes them. */
+    if (const Attribute *const uvMap = hasUVMap ? nullptr : attributes.find(ATTR_STD_UV)) {
+      _primvarAttributes.emplace_back(uvMap->name, uvMap->std);
     }
-  }
-
-  if (!subdivision && !_geom->is_modified()) {
-    /* An attribute-only edit does not need a BVH update. */
-    _geom->add_vertex_normals();
-    _geom->update_tangents(scene, true);
-    _geom->update_tangents(scene, false);
-    _geom->tag_update(scene, false);
   }
 }
 
@@ -878,6 +935,73 @@ bool HdCyclesMesh::IsAdaptiveSubdivision(HdSceneDelegate *sceneDelegate) const
   return VtValue::Cast<bool>(GetObjectSetting(HdPrimvarsSchema::GetFromParent(prim.dataSource),
                                               "use_adaptive_subdivision"))
       .GetWithDefault(false);
+}
+
+void HdCyclesMesh::PopulateSubsets(HdSceneDelegate *sceneDelegate, const HdDirtyBits dirtyBits)
+{
+  if (!HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
+    return;
+  }
+
+  /* Geom subsets are published as child prims of the mesh in the scene index. */
+  _geomSubsets.clear();
+  _subsetShaders.clear();
+  if (HdSceneIndexBaseRefPtr si = sceneDelegate->GetRenderIndex().GetTerminalSceneIndex()) {
+    for (const SdfPath &childPath : si->GetChildPrimPaths(GetId())) {
+      const HdSceneIndexPrim childPrim = si->GetPrim(childPath);
+      if (childPrim.primType != HdPrimTypeTokens->geomSubset) {
+        continue;
+      }
+      const HdGeomSubsetSchema subsetSchema = HdGeomSubsetSchema::GetFromParent(
+          childPrim.dataSource);
+      /* Only face subsets supported here, not point or curve subsets. */
+      if (auto typeDs = subsetSchema.GetType()) {
+        if (typeDs->GetTypedValue(0.0f) != HdGeomSubsetSchemaTokens->typeFaceSet) {
+          continue;
+        }
+      }
+      HdGeomSubset subset;
+      subset.type = HdGeomSubset::TypeFaceSet;
+      subset.id = childPath;
+      if (auto ds = subsetSchema.GetIndices()) {
+        subset.indices = ds->GetTypedValue(0.0f);
+      }
+      subset.materialId = GetMaterialBindingPath(childPrim.dataSource);
+      _geomSubsets.push_back(subset);
+    }
+  }
+  if (_geomSubsets.empty()) {
+    return;
+  }
+
+  array<Node *> usedShaders = _geom->get_used_shaders();
+  // Remove any previous materials except for the material assigned to the prim
+  usedShaders.resize(1);
+
+  std::unordered_map<SdfPath, int, SdfPath::Hash> materials;
+
+  for (const HdGeomSubset &geomSubset : _geomSubsets) {
+    int shader = 0;
+    const auto it = materials.find(geomSubset.materialId);
+    if (it != materials.end()) {
+      shader = it->second;
+    }
+    else {
+      const HdCyclesMaterial *const material = FindMaterial(sceneDelegate->GetRenderIndex(),
+                                                            geomSubset.materialId);
+
+      if (material && material->GetCyclesShader()) {
+        material->GetCyclesShader()->tag_used((Scene *)_geom->get_owner());
+        shader = static_cast<int>(usedShaders.size());
+        usedShaders.push_back_slow(material->GetCyclesShader());
+
+        materials.emplace(geomSubset.materialId, shader);
+      }
+    }
+    _subsetShaders.push_back(shader);
+  }
+
+  _geom->set_used_shaders(usedShaders);
 }
 
 void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
@@ -934,10 +1058,10 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   /* Hydra's triangulation checks the indices against their count only, and the mesh allocates
    * as many vertices as the largest index asks for. An empty mesh instead. */
-  if (!ValidPolygons(faceVertexCounts,
-                     faceVertexIndices,
-                     int(ReadPrimvar(primvars, HdTokens->points).GetArraySize())))
-  {
+  _invalidTopology = !ValidPolygons(faceVertexCounts,
+                                    faceVertexIndices,
+                                    int(ReadPrimvar(primvars, HdTokens->points).GetArraySize()));
+  if (_invalidTopology) {
     TF_WARN("Invalid topology for %s", GetId().GetText());
     faceVertexCounts = VtIntArray();
     faceVertexIndices = VtIntArray();
@@ -981,33 +1105,7 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
                              holeIndices,
                              useSubdivision ? refineLevel : 0);
 
-  /* Geom subsets are published as child prims of the mesh in the scene index. */
-  HdGeomSubsets geomSubsetsList;
-  if (HdSceneIndexBaseRefPtr si = sceneDelegate->GetRenderIndex().GetTerminalSceneIndex()) {
-    for (const SdfPath &childPath : si->GetChildPrimPaths(GetId())) {
-      const HdSceneIndexPrim childPrim = si->GetPrim(childPath);
-      if (childPrim.primType != HdPrimTypeTokens->geomSubset) {
-        continue;
-      }
-      const HdGeomSubsetSchema subsetSchema = HdGeomSubsetSchema::GetFromParent(
-          childPrim.dataSource);
-      /* Only face subsets supported here, not point or curve subsets. */
-      if (auto typeDs = subsetSchema.GetType()) {
-        if (typeDs->GetTypedValue(0.0f) != HdGeomSubsetSchemaTokens->typeFaceSet) {
-          continue;
-        }
-      }
-      HdGeomSubset subset;
-      subset.type = HdGeomSubset::TypeFaceSet;
-      subset.id = childPath;
-      if (auto ds = subsetSchema.GetIndices()) {
-        subset.indices = ds->GetTypedValue(0.0f);
-      }
-      subset.materialId = GetMaterialBindingPath(childPrim.dataSource);
-      geomSubsetsList.push_back(subset);
-    }
-  }
-  _topology.SetGeomSubsets(geomSubsetsList);
+  _topology.SetGeomSubsets(_geomSubsets);
 
   const TfToken subdivScheme = _topology.GetScheme();
   if (subdivScheme == PxOsdOpenSubdivTokens->bilinear && _topology.GetRefineLevel() > 0) {
@@ -1026,48 +1124,18 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
   // Initialize lookup table from polygon face to material shader index
   VtIntArray faceShaders(_topology.GetNumFaces(), 0);
 
-  const HdGeomSubsets &geomSubsets = _topology.GetGeomSubsets();
-  if (!geomSubsets.empty()) {
-    array<Node *> usedShaders = std::move(_geom->get_used_shaders());
-    // Remove any previous materials except for the material assigned to the prim
-    usedShaders.resize(1);
-
-    std::unordered_map<SdfPath, int, SdfPath::Hash> materials;
-
-    for (const HdGeomSubset &geomSubset : geomSubsets) {
-      TF_VERIFY(geomSubset.type == HdGeomSubset::TypeFaceSet);
-
-      int shader = 0;
-      const auto it = materials.find(geomSubset.materialId);
-      if (it != materials.end()) {
-        shader = it->second;
+  for (size_t i = 0; i < _geomSubsets.size(); ++i) {
+    size_t outOfRange = 0;
+    for (const int face : _geomSubsets[i].indices) {
+      if (face < 0 || face >= int(faceShaders.size())) {
+        outOfRange++;
+        continue;
       }
-      else {
-        const HdCyclesMaterial *const material = FindMaterial(sceneDelegate->GetRenderIndex(),
-                                                              geomSubset.materialId);
-
-        if (material && material->GetCyclesShader()) {
-          shader = static_cast<int>(usedShaders.size());
-          usedShaders.push_back_slow(material->GetCyclesShader());
-
-          materials.emplace(geomSubset.materialId, shader);
-        }
-      }
-
-      size_t outOfRange = 0;
-      for (const int face : geomSubset.indices) {
-        if (face < 0 || face >= int(faceShaders.size())) {
-          outOfRange++;
-          continue;
-        }
-        faceShaders[face] = shader;
-      }
-      if (outOfRange) {
-        TF_WARN("%zu faces of %s out of range", outOfRange, geomSubset.id.GetText());
-      }
+      faceShaders[face] = _subsetShaders[i];
     }
-
-    _geom->set_used_shaders(usedShaders);
+    if (outOfRange) {
+      TF_WARN("%zu faces of %s out of range", outOfRange, _geomSubsets[i].id.GetText());
+    }
   }
 
   const VtIntArray vertIndx = _topology.GetFaceVertexIndices();
@@ -1191,7 +1259,10 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
     _geom->tag_subd_ptex_offset_modified();
 
     const VtIntArray creaseLengths = subdivTags.GetCreaseLengths();
-    if (!creaseLengths.empty()) {
+    if (!creaseLengths.empty() && !ValidCreases(subdivTags, _topology.GetNumPoints())) {
+      TF_WARN("Invalid creases for %s", GetId().GetText());
+    }
+    else if (!creaseLengths.empty()) {
       size_t numCreases = 0;
       for (const int creaseLength : creaseLengths) {
         numCreases += creaseLength - 1;

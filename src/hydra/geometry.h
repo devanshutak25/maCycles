@@ -8,12 +8,14 @@
 #include "hydra/config.h"
 #include "hydra/instancer.h"
 #include "hydra/mesh_light.h"
+#include "scene/attribute.h"
 
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/rprim.h>
 #include <pxr/imaging/hd/tokens.h>
 
 #include <functional>
+#include <utility>
 #include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -55,10 +57,28 @@ class HdCyclesGeometry : public Base, public HdCyclesRenderTagVisibility {
                         PXR_NS::HdDirtyBits dirtyBits,
                         bool &rebuild) = 0;
 
+  /* Adds the shaders of geometry subsets to the used shaders, before the instance primvars those
+   * read are synced. */
+  virtual void PopulateSubsets(PXR_NS::HdSceneDelegate * /*sceneDelegate*/,
+                               PXR_NS::HdDirtyBits /*dirtyBits*/)
+  {
+  }
+
   /* Object color of every instance, from a constant displayColor value. */
   void SetInstanceColor(const PXR_NS::VtValue &value);
   /* Object alpha of every instance, from a constant displayOpacity value. */
   void SetInstanceAlpha(const PXR_NS::VtValue &value);
+
+  /* Export a primvar as the attribute `name`, see ApplyPrimvars. */
+  void SetPrimvarAttribute(CCL_NS::AttributeSet &attributes,
+                           const CCL_NS::ustring &name,
+                           const PXR_NS::VtValue &value,
+                           CCL_NS::AttributeElement elem,
+                           CCL_NS::AttributeStandard std,
+                           bool dropExtraValues = false);
+  /* After the last primvar: remove the attributes of the previous sync that this one did not
+   * export again, because their primvar is gone, blocked or has a wrong number of values. */
+  void RemoveStalePrimvarAttributes(CCL_NS::AttributeSet &attributes);
 
   /* The first numPoints of the points primvar, at the motion steps when they move over the
    * shutter. `points` is its value at the current frame. `remap`, if set, converts the points
@@ -95,6 +115,10 @@ class HdCyclesGeometry : public Base, public HdCyclesRenderTagVisibility {
   bool _cameraCull = false;
   bool _distanceCull = false;
   HdCyclesSession *_session = nullptr;
+  /* Attributes that the last sync and the running one exported from primvars. With their standard,
+   * because a computed attribute can have the name of a former primvar. */
+  std::vector<std::pair<CCL_NS::ustring, CCL_NS::AttributeStandard>> _primvarAttributes;
+  std::vector<std::pair<CCL_NS::ustring, CCL_NS::AttributeStandard>> _newPrimvarAttributes;
 
  private:
   /* Dirty bits of syncs skipped while the scene was locked (HdCyclesSession::CanDeferSync), and

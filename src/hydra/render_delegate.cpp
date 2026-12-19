@@ -95,6 +95,9 @@
 #include <pxr/imaging/hd/volumeFieldBindingSchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/imaging/hgi/tokens.h>
+#include <pxr/usd/usdGeom/metrics.h>
+#include <pxr/usdImaging/usdImaging/dataSourcePrim.h>
+#include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -1327,6 +1330,34 @@ HdCyclesResyncSceneIndexPtr FindResyncSceneIndex(const HdSceneIndexBaseRefPtr &s
   return nullptr;
 }
 
+/* UsdImagingDataSourcePrim shows its USD prim to derived classes only. */
+struct UsdPrimDataSource : UsdImagingDataSourcePrim {
+  using UsdImagingDataSourcePrim::_GetUsdPrim;
+};
+
+/* The upAxis of the USD stage behind the scene index, empty if not found. Neither Hydra nor
+ * Houdini passes it on without a dome light, so ask the stage of a root prim. Houdini's viewport
+ * always has one that works, its free camera. Prims with API schemas may hide theirs. */
+TfToken FindStageUpAxis(const HdSceneIndexBaseRefPtr &sceneIndex)
+{
+  if (TfDynamic_cast<UsdImagingStageSceneIndexRefPtr>(sceneIndex)) {
+    for (const SdfPath &path : sceneIndex->GetChildPrimPaths(SdfPath::AbsoluteRootPath())) {
+      if (const auto prim = UsdImagingDataSourcePrim::Cast(sceneIndex->GetPrim(path).dataSource)) {
+        return UsdGeomGetStageUpAxis(((*prim).*(&UsdPrimDataSource::_GetUsdPrim))().GetStage());
+      }
+    }
+  }
+  else if (auto filtering = TfDynamic_cast<HdFilteringSceneIndexBaseRefPtr>(sceneIndex)) {
+    for (const HdSceneIndexBaseRefPtr &input : filtering->GetInputScenes()) {
+      const TfToken upAxis = FindStageUpAxis(input);
+      if (!upAxis.IsEmpty()) {
+        return upAxis;
+      }
+    }
+  }
+  return TfToken();
+}
+
 /* Viewport CPU renders leave two threads to the Houdini UI, which otherwise stalls on redraws
  * while the render holds every core (about 6 % less render speed). Only the render arena shrinks:
  * a session thread count would limit TBB in the whole Houdini process (see SetRenderSetting). An
@@ -1651,6 +1682,14 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
       printf("hdCycles timing: %d syncs deferred (scene locked), %d deferred syncs ran again\n",
              deferred,
              retried);
+    }
+  }
+
+  /* The viewport's studio light stands on the stage's up axis, which may change with the stage. */
+  if (_renderIndex && _renderParam->IsViewport() && _renderParam->GetOverrideLighting() == 3) {
+    const TfToken upAxis = FindStageUpAxis(_renderIndex->GetTerminalSceneIndex());
+    if (!upAxis.IsEmpty()) {
+      _renderParam->SetStageUpAxis(upAxis);
     }
   }
 
@@ -2875,9 +2914,14 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
       VtValue::Cast<TfToken>(value).GetWithDefault(_renderParam->GetStageUpAxis()));
   }
   else if (key == HdCyclesRenderSettingsTokens->timeLimit) {
-    session->set_time_limit(value.IsEmpty() ? SessionParams().time_limit :
-                                              VtValue::Cast<double>(value).GetWithDefault(
-                                                  session->params.time_limit));
+    const double timeLimit = value.IsEmpty() ? SessionParams().time_limit :
+                                               VtValue::Cast<double>(value).GetWithDefault(
+                                                   session->params.time_limit);
+    /* Only a reset continues a render that stopped at the old limit. */
+    if (timeLimit != session->params.time_limit) {
+      session->set_time_limit(timeLimit);
+      ++_settingsVersion;
+    }
   }
   else if (key == HdCyclesRenderSettingsTokens->samples) {
     static const int max_samples = Integrator::MAX_SAMPLES;
@@ -2885,7 +2929,12 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
                       SessionParams().samples :
                       VtValue::Cast<int>(value).GetWithDefault(session->params.samples);
     samples = std::min(std::max(1, samples), max_samples);
-    session->set_samples(samples);
+    /* Only a reset continues a render that adaptive sampling finished, or shows the new samples
+     * of one that rendered all the old ones. */
+    if (samples != session->params.samples) {
+      session->set_samples(samples);
+      ++_settingsVersion;
+    }
   }
   else if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
     session->params.sample_subset_offset = value.IsEmpty() ?

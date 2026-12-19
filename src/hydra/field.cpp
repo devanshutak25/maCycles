@@ -9,6 +9,7 @@
 #include "util/log.h"
 
 #include <exception>
+#include <string_view>
 
 #ifdef WITH_OPENVDB
 #  ifdef WITH_HOUDINI_VOLUMES
@@ -124,7 +125,7 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
       return;
     }
     if (IsHoudiniVolumePath(filePath)) {
-      grid = LoadHoudiniVdbGrid(filePath, gridName);
+      grid = LoadHoudiniVdbGrid(filePath, gridName, fieldIndex);
       if (!grid) {
         LOG_ERROR << "Error loading Houdini volume: grid '" << gridName << "' not found in "
                   << filePath;
@@ -144,12 +145,15 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
       const bool file_opened = file.open(false);
 #  endif
       if (file_opened) {
-        grid = file.readGrid(gridName);
+        /* OpenVDB finds one of several grids with the same name by "name[index]". */
+        const std::string indexedName = gridName + "[" + std::to_string(fieldIndex) + "]";
+        grid = file.readGrid(fieldIndex > 0 && file.hasGrid(indexedName) ? indexedName : gridName);
       }
     }
     catch (const std::exception &e) {
+      /* For a damaged file the message can hold gigabytes of padding. */
       LOG_ERROR << "Error loading OpenVDB file '" << filePath << "', grid '" << gridName
-                << "': " << e.what();
+                << "': " << std::string_view(e.what()).substr(0, 1000);
     }
     catch (...) {
       LOG_ERROR << "Error loading OpenVDB file '" << filePath << "', grid '" << gridName

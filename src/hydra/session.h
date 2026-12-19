@@ -906,7 +906,12 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   void SetStageUpAxis(const PXR_NS::TfToken stageUpAxis)
   {
-    _stageUpAxis = stageUpAxis;
+    if (stageUpAxis != _stageUpAxis) {
+      const SceneLock lock(this);
+      _stageUpAxis = stageUpAxis;
+      _studioBuilt = StudioLight(); /* Never equal to a light in use, which has a file. */
+      lightsChanged = true;
+    }
   }
 
   PXR_NS::HdRenderPassAovBinding GetDisplayAovBinding() const
@@ -1037,6 +1042,12 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   bool IsLightMaterial(const std::string &material) const;
   // Sync again the non-dome lights using the material, once its shader exists
   void DeferSyncLightsOf(const std::string &material);
+  /* The material bound to a light that renders its own shader because the material has no Cycles
+   * network ("" for none). The light syncs again once the network is there. Scene locked. */
+  void SetIgnoredMaterial(CCL_NS::Light *light,
+                          const std::string &material,
+                          const PXR_NS::TfToken &sprimType);
+  void DeferSyncLightsIgnoring(const std::string &material);
   // The shader of the material at a path, nullptr before its first sync. Scene locked.
   CCL_NS::Shader *FindMaterialShader(const std::string &material) const;
   void SetLightShader(CCL_NS::Light *light, CCL_NS::Shader *shader);
@@ -1191,6 +1202,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
                        const CCL_NS::SceneParams &scene_params);
 
   CCL_NS::Session *session;
+  /* The scene outlives its prims (HdCyclesFileReader): finalizing them must not change it. */
   bool keep_nodes;
 
   std::atomic<bool> resyncMaterials = false;
@@ -1316,6 +1328,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::set<PXR_NS::SdfPath> _karmaPriorityPrims;
   bool _dielectricDefaultAuthored = false;
   std::map<CCL_NS::Light *, WorldMaterial> _worldMaterials;
+  /* SetIgnoredMaterial(): the material's path and the light's sprim type. */
+  std::map<CCL_NS::Light *, std::pair<std::string, PXR_NS::TfToken>> _ignoredMaterials;
   CCL_NS::Shader *GetWorldShader(CCL_NS::Light *light) const;
   CCL_NS::Shader *UpdateCombinedWorld(const std::vector<CCL_NS::Light *> &domes);
   // Creates or deletes the Override Lighting headlight. Scene locked.

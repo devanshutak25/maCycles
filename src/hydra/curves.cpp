@@ -120,6 +120,10 @@ HdDirtyBits HdCyclesCurves::_PropagateDirtyBits(HdDirtyBits bits) const
     bits |= HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths |
             HdChangeTracker::DirtyPrimvar;
   }
+  /* Only the primvars that the material reads are exported. */
+  if (bits & HdChangeTracker::DirtyMaterialId) {
+    bits |= HdChangeTracker::DirtyPrimvar;
+  }
 
   return bits;
 }
@@ -155,12 +159,12 @@ void HdCyclesCurves::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     PopulateTopology(sceneDelegate);
   }
 
-  const bool wasCollapsed = _pointsCollapsed;
   if (dirtyBits & HdChangeTracker::DirtyPoints) {
     PopulatePoints(sceneDelegate);
   }
 
-  if ((dirtyBits & HdChangeTracker::DirtyWidths) || _pointsCollapsed != wasCollapsed) {
+  /* Also with new points: the radii have the motion steps of the points. */
+  if (dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths)) {
     PopulateWidths(sceneDelegate);
   }
 
@@ -340,6 +344,9 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
 
   if (!setRadius(value, _geom->get_radius_for_write())) {
     TF_WARN("Invalid widths data for %s", GetId().GetText());
+    attr_R->remove_motion();
+    std::fill_n(_geom->get_radius_for_write(), _geom->num_keys(), halfScale);
+    return;
   }
 
   /* Motion blur: radii at the motion steps of the points, when the widths are animated. Cycles
@@ -445,16 +452,22 @@ void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       for (const ustring &name : names) {
-        ApplyPrimvars(_geom->attributes, name, value, elem, name == ownName ? std : ATTR_STD_NONE);
+        SetPrimvarAttribute(
+            _geom->attributes, name, value, elem, name == ownName ? std : ATTR_STD_NONE);
       }
     }
   }
 
+  RemoveStalePrimvarAttributes(_geom->attributes);
+
   /* Oriented ribbons without normals face the object's +Z axis, like Karma's. */
   if (_geom->curve_oriented && !_geom->attributes.find(ATTR_STD_VERTEX_NORMAL)) {
-    std::fill_n(_geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>(),
+    Attribute *const attr_N = _geom->attributes.add(ATTR_STD_VERTEX_NORMAL);
+    std::fill_n(attr_N->data_for_write<packed_normal>(),
                 _geom->num_keys(),
                 packed_normal(make_float3(0.0f, 0.0f, 1.0f)));
+    /* Until a later sync has authored normals. */
+    _primvarAttributes.emplace_back(attr_N->name, attr_N->std);
   }
 }
 
@@ -526,7 +539,10 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
   }
   const bool indexed = !curveIndices.empty();
   const auto cv = [&](const int i) { return indexed ? curveIndices[i] : i; };
-  const bool identity = !cubic && !periodic && !indexed;
+  /* A curve without control points gets one zero key from the key map: Cycles counts a segment
+   * less than keys per curve. */
+  const bool identity = !cubic && !periodic && !indexed &&
+                        std::ranges::all_of(vertCounts, [](const int count) { return count > 0; });
   std::vector<int> keyCounts;
   for (const int count : vertCounts) {
     keyCounts.push_back(std::max(count, 0));
