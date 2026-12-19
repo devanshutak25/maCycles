@@ -113,6 +113,8 @@ endif()
 # Workarounds for what mayaHydra gives the render delegate (see HdCyclesLightMultiplier).
 if(WITH_CYCLES_HYDRA_MAYA_MODULE)
   add_definitions(-DWITH_HYDRA_MAYA)
+  list(APPEND SRC_HD_CYCLES maya_index_guard.cpp)
+  list(APPEND SRC_HD_CYCLES_HEADERS maya_index_guard.h)
   # mayaHydra's Maya lights describe their spot cone only in their GlfSimpleLight.
   if(TARGET glf)
     add_definitions(-DWITH_HYDRA_MAYA_GLF)

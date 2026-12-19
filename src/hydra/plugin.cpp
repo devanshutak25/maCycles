@@ -5,6 +5,9 @@
 
 #include "hydra/plugin.h"
 #include "hydra/implicit_mesh.h"
+#ifdef WITH_HYDRA_MAYA
+#  include "hydra/maya_index_guard.h"
+#endif
 #include "hydra/mesh_light.h"
 #include "hydra/motion_capture_scene_index.h"
 #include "hydra/render_delegate.h"
@@ -75,6 +78,9 @@ HdRenderDelegate *HdCyclesPlugin::CreateRenderDelegate()
 
 HdRenderDelegate *HdCyclesPlugin::CreateRenderDelegate(const HdRenderSettingsMap &settingsMap)
 {
+#ifdef WITH_HYDRA_MAYA
+  HD_CYCLES_NS::InstallMayaIndexGuard();
+#endif
   return new HD_CYCLES_NS::HdCyclesDelegate(settingsMap);
 }
 
