@@ -95,9 +95,11 @@
 #include <pxr/imaging/hd/volumeFieldBindingSchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/imaging/hgi/tokens.h>
-#include <pxr/usd/usdGeom/metrics.h>
-#include <pxr/usdImaging/usdImaging/dataSourcePrim.h>
-#include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
+#ifndef WITH_HYDRA_MAYA
+#  include <pxr/usd/usdGeom/metrics.h>
+#  include <pxr/usdImaging/usdImaging/dataSourcePrim.h>
+#  include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
+#endif
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -1330,6 +1332,7 @@ HdCyclesResyncSceneIndexPtr FindResyncSceneIndex(const HdSceneIndexBaseRefPtr &s
   return nullptr;
 }
 
+#ifndef WITH_HYDRA_MAYA
 /* UsdImagingDataSourcePrim shows its USD prim to derived classes only. */
 struct UsdPrimDataSource : UsdImagingDataSourcePrim {
   using UsdImagingDataSourcePrim::_GetUsdPrim;
@@ -1357,6 +1360,7 @@ TfToken FindStageUpAxis(const HdSceneIndexBaseRefPtr &sceneIndex)
   }
   return TfToken();
 }
+#endif
 
 /* Viewport CPU renders leave two threads to the Houdini UI, which otherwise stalls on redraws
  * while the render holds every core (about 6 % less render speed). Only the render arena shrinks:
@@ -1685,13 +1689,16 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
     }
   }
 
-  /* The viewport's studio light stands on the stage's up axis, which may change with the stage. */
+#ifndef WITH_HYDRA_MAYA
+  /* The viewport's studio light stands on the stage's up axis, which may change with the stage.
+   * Not in Maya: its scene has its own (cycles:world:z_up), and a USD stage in it may differ. */
   if (_renderIndex && _renderParam->IsViewport() && _renderParam->GetOverrideLighting() == 3) {
     const TfToken upAxis = FindStageUpAxis(_renderIndex->GetTerminalSceneIndex());
     if (!upAxis.IsEmpty()) {
       _renderParam->SetStageUpAxis(upAxis);
     }
   }
+#endif
 
   /* The locked work below only applies what prims and settings changed under a SceneLock (they
    * all lock: deleted nodes, lights, light linking, the world) and the COP images. Without such
