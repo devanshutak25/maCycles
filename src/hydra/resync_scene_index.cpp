@@ -18,6 +18,7 @@
 #include <pxr/imaging/hd/cameraSchema.h>
 #include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
+#include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/overlayContainerDataSource.h>
 #include <pxr/imaging/hd/sceneIndexPrimView.h>
 #include <pxr/imaging/hd/primvarSchema.h>
@@ -534,6 +535,20 @@ void HdCyclesResyncSceneIndex::_PrimsDirtied(
   std::optional<HdSceneIndexObserver::DirtiedPrimEntries> mapped;
   for (size_t i = 0; i < entries.size(); ++i) {
     const HdDataSourceLocatorSet &locators = entries[i].dirtyLocators;
+#if defined(WITH_HYDRA_MAYA) && PXR_VERSION >= 2511
+    /* mayaHydra 0.8 dirties an edited material before Maya updates its shader: the sync reads the
+     * previous values (Hydra Storm shows them too). Its second notice, once they are there, names
+     * all primvars instead (a selection: single ones). */
+    if (locators.Contains(HdPrimvarsSchema::GetDefaultLocator()) &&
+        !locators.Intersects(HdMaterialSchema::GetDefaultLocator()) &&
+        _GetInputSceneIndex()->GetPrim(entries[i].primPath).primType == HdPrimTypeTokens->material)
+    {
+      if (!mapped) {
+        mapped = entries;
+      }
+      (*mapped)[i].dirtyLocators.insert(HdMaterialSchema::GetDefaultLocator());
+    }
+#endif
     /* Nor light filters to their lights: dirty the lights for any change of a filter (its
      * material network, or another locator its adapter reports). */
     if (locators.Intersects(HdLightSchema::GetDefaultLocator())) {
