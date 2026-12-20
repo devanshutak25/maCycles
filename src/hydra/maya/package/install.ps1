@@ -4,13 +4,14 @@
 
 <#
 .SYNOPSIS
-Install or uninstall Cycles for Maya 2026 (maCycles) for the current user. No administrator rights needed.
+Install or uninstall Cycles for Maya 2026 or 2027 (maCycles) for the current user. No administrator rights needed.
 
 .DESCRIPTION
-Run from the unzipped package (install.bat runs this). It checks Maya 2026 and MayaUSD, copies the package to
-the install folder (default %LOCALAPPDATA%\maCycles), writes the Maya module file maCycles.mod into the user's
-Maya modules folder and adds "Maya 2026 (Cycles)" shortcuts (desktop and Start menu) that start Maya with
-USD 0.25.5 and load the maCycles plug-in. Files it replaces are kept as <file>.maCycles-backup and put back by
+Run from the unzipped package (install.bat runs this). The package is for one Maya version, told by its usd-*
+folder (usd-0.25.5: Maya 2026, usd-0.25.11: Maya 2027). It checks that Maya and MayaUSD, copies the package to
+the install folder (default %LOCALAPPDATA%\maCycles, maCycles-2027 for Maya 2027), writes the Maya module file
+(maCycles.mod or maCycles-2027.mod) into the user's Maya modules folder and adds "Maya <version> (Cycles)"
+shortcuts (desktop and Start menu) that start Maya with the right USD and load the maCycles plug-in. Files it replaces are kept as <file>.maCycles-backup and put back by
 -Uninstall. Maya's preferences (pluginPrefs.mel) are not changed: the shortcut loads the plug-ins.
 
 .EXAMPLE
@@ -19,9 +20,9 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -InstallDir D:\Tools\maCycl
 powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 #>
 param(
-    # Install folder; asked for when not given (default %LOCALAPPDATA%\maCycles).
+    # Install folder; asked for when not given (default %LOCALAPPDATA%\maCycles, maCycles-2027 for Maya 2027).
     [string]$InstallDir,
-    # Maya 2026 folder; default from the registry, else C:\Program Files\Autodesk\Maya2026.
+    # Maya folder; default from the registry, else C:\Program Files\Autodesk\Maya<version>.
     [string]$MayaDir,
     # Folder for the shortcuts instead of the desktop and Start menu (tests).
     [string]$ShortcutDir,
@@ -33,9 +34,15 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
 # The build links MayaUSD's own USD libraries: only this MayaUSD and USD version work.
-$MayaVersion = '2026'
-$MayaUsdVersion = '0.34.5'
-$UsdVersion = '0.25.5'
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'usd-0.25.11')) {
+    $MayaVersion, $MayaUsdVersion, $UsdVersion = '2027', '0.38.0', '0.25.11'
+    $DefaultName, $ModName, $ModFolder, $UsdArgs = 'maCycles-2027', 'maCycles-2027.mod', 'usd-0.25.11', ''
+} else {
+    $MayaVersion, $MayaUsdVersion, $UsdVersion = '2026', '0.34.5', '0.25.5'
+    $DefaultName, $ModName = 'maCycles', 'maCycles.mod'
+    # Maya 2026 has two USD versions: no module folder with its default one, 0.24.11.
+    $ModFolder, $UsdArgs = 'usd-%MULTI_USD_VERSION%', '-usdVersion 0.25.5 '
+}
 $StateName = 'maCycles-install.json'
 $ShortcutName = "Maya $MayaVersion (Cycles).lnk"
 # The GPU kernels are built with CUDA 12.8: the driver must be R570 or newer.
@@ -115,8 +122,13 @@ function Test-MayaUsd {
                     "(it uses MayaUSD's own USD $UsdVersion libraries). Maya may fail to load Cycles or crash.`n" +
                     "If it does, install MayaUSD $MayaUsdVersion or ask for a Cycles build for MayaUSD $version.") -ForegroundColor Yellow
     }
-    $line = $text | Select-String '^\+ USD %MULTI_USD_VERSION% (.+)$' | Select-Object -First 1
+    $line = $text | Select-String '^\+ USD (?:%MULTI_USD_VERSION%|[\d.]+) (.+)$' | Select-Object -First 1
     $usd = if ($line) { $line.Matches[0].Groups[1].Value.Trim() -replace '%MULTI_USD_VERSION%', $UsdVersion } else { '' }
+    # Maya 2027's MayaUSD has one USD folder: its module file tells the version.
+    $single = $text | Select-String '^\+ USD ([\d.]+) ' | Select-Object -First 1
+    if ($single -and $single.Matches[0].Groups[1].Value -ne $UsdVersion) {
+        Fail "MayaUSD $version has USD $($single.Matches[0].Groups[1].Value), this build needs USD $UsdVersion. Install MayaUSD $MayaUsdVersion."
+    }
     if (-not $usd -or -not (Test-Path -LiteralPath $usd)) {
         Fail "MayaUSD $version has no USD $UsdVersion folder ($usd). Install MayaUSD $MayaUsdVersion."
     }
@@ -158,9 +170,9 @@ function New-Shortcut($path, $maya, $dir) {
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut($path)
     $lnk.TargetPath = "$maya\bin\maya.exe"
-    # Cycles needs MayaUSD's USD 0.25.5 (Maya starts with 0.24.11); the plug-in also loads mayaHydra.
+    # Maya 2026 needs MayaUSD's USD 0.25.5 (it starts with 0.24.11); the plug-in also loads mayaHydra.
     # -log: Maya's output window in a file, for bug reports (README.txt).
-    $lnk.Arguments = "-usdVersion $UsdVersion -command `"evalDeferred(\`"loadPlugin -quiet maCycles\`")`" -log `"$dir\maya_output.txt`""
+    $lnk.Arguments = "$UsdArgs-command `"evalDeferred(\`"loadPlugin -quiet maCycles\`")`" -log `"$dir\maya_output.txt`""
     $lnk.WorkingDirectory = "$maya\bin"
     $lnk.IconLocation = "$maya\bin\maya.exe,0"
     $lnk.Description = "Maya $MayaVersion with USD $UsdVersion and Cycles (maCycles)"
@@ -177,7 +189,7 @@ function Invoke-Uninstall {
     $dir = $InstallDir
     if (-not $dir) {
         # uninstall.bat in the install folder, else the default folder.
-        $dir = if (Read-State $PSScriptRoot) { $PSScriptRoot } else { Join-Path $env:LOCALAPPDATA 'maCycles' }
+        $dir = if (Read-State $PSScriptRoot) { $PSScriptRoot } else { Join-Path $env:LOCALAPPDATA $DefaultName }
     }
     $state = Read-State $dir
     if (-not $state) { Fail "No maCycles installation in $dir (no $StateName). Pass -InstallDir `"<folder>`"." }
@@ -213,7 +225,7 @@ function Invoke-Install {
 
     $dir = $InstallDir
     if (-not $dir) {
-        $default = Join-Path $env:LOCALAPPDATA 'maCycles'
+        $default = Join-Path $env:LOCALAPPDATA $DefaultName
         $answer = Read-Host "Install folder (press Enter for $default)"
         $answer = "$answer".Trim().Trim('"')
         $dir = if ($answer) { $answer } else { $default }
@@ -241,18 +253,20 @@ function Invoke-Install {
         Get-ChildItem -LiteralPath $dir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
     }
 
-    # 2. Maya module: the folder for the USD version Maya runs with (none with Maya's default 0.24.11).
+    # 2. Maya module, for this Maya version only.
     $modules = Join-Path (Get-MayaAppDir) 'modules'
-    $modFile = Join-Path $modules 'maCycles.mod'
+    $modFile = Join-Path $modules $ModName
     New-Item -ItemType Directory -Force $modules | Out-Null
     Save-Original $modFile $ours
     $root = $dir -replace '\\', '/'
     Set-Content -LiteralPath $modFile -Encoding ascii -Value @(
-        "+ MAYAVERSION:$MayaVersion PLATFORM:win64 maCycles $moduleVersion $root/usd-%MULTI_USD_VERSION%"
+        "+ MAYAVERSION:$MayaVersion PLATFORM:win64 maCycles $moduleVersion $root/$ModFolder"
         'PXR_PLUGINPATH_NAME+:=hydra'
         'PATH+:=.'
         'PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx'
         'MAYA_RENDER_DESC_PATH+:=renderDesc'
+        # mayaHydra 0.8 sends the Maya camera without its film fit and overscan: use the viewport's matrices.
+        if ($MayaVersion -eq '2027') { 'MAYA_HYDRA_USE_CAMERA_PRIM=0' }
     )
     Say "Maya module: $modFile"
 

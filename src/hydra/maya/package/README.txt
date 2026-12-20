@@ -1,7 +1,7 @@
-Cycles for Maya 2026 (maCycles) - test build
+Cycles for Maya @MAYA@ (maCycles) - test build
 ============================================
 
-Blender's Cycles path tracer inside Maya 2026. Cycles renders in the Maya viewport (through mayaHydra,
+Blender's Cycles path tracer inside Maya @MAYA@. Cycles renders in the Maya viewport (through mayaHydra,
 which comes with MayaUSD): your Maya meshes, materials, lights and cameras, and USD stages. It adds a
 Cycles menu with render settings, translates Maya materials, and has Blender's Cycles shader nodes.
 
@@ -12,15 +12,15 @@ This is a test build. Please report problems (see "Reporting a problem" below).
 ---------------
 
 - Windows 10 or 11, 64-bit.
-- Autodesk Maya 2026 with MayaUSD 0.34.5. The installer warns you if your MayaUSD version is
+- Autodesk Maya @MAYA@ with MayaUSD @MAYAUSD@. The installer warns you if your MayaUSD version is
   different. Other versions are untested: Cycles may not load, or Maya may crash. If that happens,
-  install MayaUSD 0.34.5.
+  install MayaUSD @MAYAUSD@.
 - Graphics card:
   - Recommended: NVIDIA RTX (20 series or newer) with NVIDIA driver 570 or newer. Cycles renders on
     the GPU with OptiX.
   - Anything else (older NVIDIA cards, AMD, Intel, or no driver update): Cycles renders on the CPU.
     Everything works, it is just slower.
-- About 160 MB of disk space. No administrator rights are needed.
+- About 400 MB of disk space. No administrator rights are needed.
 
 
 2. Install
@@ -33,15 +33,15 @@ This is a test build. Please report problems (see "Reporting a problem" below).
    - If Windows shows "Windows protected your PC", click "More info" > "Run anyway".
    - The installer checks Maya, MayaUSD and your graphics card and tells you what it found.
    - It asks for an install folder. Press Enter to use the default
-     (C:\Users\<you>\AppData\Local\maCycles), or type another folder (use a new or empty folder whose
+     (C:\Users\<you>\AppData\Local\@DIR@), or type another folder (use a new or empty folder whose
      path has only plain English letters, for example D:\maCycles).
 4. When it says "maCycles is installed", press a key to close the window. You can delete the
    unzipped folder and the zip now.
 
 The installer adds:
-- a "Maya 2026 (Cycles)" shortcut on your desktop and in the Start menu,
-- the file maCycles.mod in your Maya modules folder (Documents\maya\modules), which tells Maya where
-  Cycles is. If you already had a maCycles.mod or a "Maya 2026 (Cycles)" shortcut, the old one is kept
+- a "Maya @MAYA@ (Cycles)" shortcut on your desktop and in the Start menu,
+- the file @MOD@ in your Maya modules folder (Documents\maya\modules), which tells Maya where
+  Cycles is. If you already had a @MOD@ or a "Maya @MAYA@ (Cycles)" shortcut, the old one is kept
   as <name>.maCycles-backup and put back when you uninstall.
 It does not change your Maya preferences.
 
@@ -51,9 +51,14 @@ Installing a newer build: run its install.bat and choose the same folder. It rep
 3. First render
 ---------------
 
-1. Start Maya with the "Maya 2026 (Cycles)" shortcut.
+1. Start Maya with the "Maya @MAYA@ (Cycles)" shortcut.
+[2026]
    Important: the normal Maya 2026 icon does not have Cycles. Cycles needs Maya to start with
    MayaUSD's USD 0.25.5, which only the Cycles shortcut does. Your normal Maya is not changed.
+[/2026]
+[2027]
+   With the normal Maya 2027 icon, load maCycles first: Windows > Settings/Preferences > Plug-in Manager.
+[/2027]
 2. Make or open a scene with some objects and a light (with no light, Cycles uses a grey world light).
 3. In the viewport's panel menu choose Renderer > (Technology Preview) Hydra Cycles.
    Or use the new Cycles menu in Maya's main menu bar > Render Viewport with Cycles.
@@ -146,11 +151,9 @@ world and depth of field), with the final samples.
   is in the progress bar and under the image). Esc stops the render.
 - Cycles > Render Sequence: renders Maya's frame range (Render Settings > Common: frame range,
   renderable cameras, file name prefix, image format) into the project's images folder.
-- Batch / command line, without opening Maya (use Maya's Render.exe, in Maya's bin folder; the
-  -usdVersion 0.25.5 flag is required):
+- Batch / command line, without opening Maya (use Maya's Render.exe, in Maya's bin folder@FLAGNOTE@):
 
-    Render -usdVersion 0.25.5 -r cycles -s 1 -e 10 -rd D:
-enders scene.mb
+    Render @USDARGS@-r cycles -s 1 -e 10 -rd D:\renders scene.mb
 
   Options: -s / -e start and end frame, -rd image folder, -cam camera, -samples N, -denoise 0|1,
   -device OPTIX|CUDA|CPU. Batch renders start Maya once before the first frame. Images follow
@@ -169,7 +172,16 @@ stops it; the Render View's stop button is for IPR only.
 5. Known limitations
 --------------------
 
-- Only through the "Maya 2026 (Cycles)" shortcut (USD 0.25.5); not with Maya's default USD 0.24.11.
+[2026]
+- Only through the "Maya @MAYA@ (Cycles)" shortcut (USD 0.25.5); not with Maya's default USD 0.24.11.
+[/2026]
+[2027]
+- mayaHydra 0.8 crashes when a viewport leaves a Hydra renderer. Cycles works around it in memory while it is
+  loaded; a MayaUSD other than 0.38.0 may still crash.
+- Cycles turns off mayaHydra's camera prims (MAYA_HYDRA_USE_CAMERA_PRIM=0) for every Hydra renderer.
+[/2027]
+- The first OptiX render with a feature can freeze Maya for minutes while GPU code is prepared. OpenVDB volumes
+  together with the Script node on OptiX took more than 15 minutes here: use the CPU for that.
 - Final frames: see section 4 for what is not supported yet.
 - In scenes with file textures, a Cycles viewport restarts once about 3 seconds after it starts (this
   makes sure the textures get their UVs). This is expected.
@@ -196,7 +208,7 @@ Please send:
 - The scene, if you can share it (or a small scene that shows the problem).
 - The file BUILD_INFO.txt from the install folder (it says which build you have).
 - The Maya log: maya_output.txt in the install folder
-  (default C:\Users\<you>\AppData\Local\maCycles\maya_output.txt). The Cycles shortcut writes
+  (default C:\Users\<you>\AppData\Local\@DIR@\maya_output.txt). The Cycles shortcut writes
   everything from Maya's output window into it. It is rewritten every time Maya starts, so copy it
   before you start Maya again.
 - Errors in the Script Editor (Windows > General Editors > Script Editor): copy the text of the
@@ -212,7 +224,7 @@ Please send:
 
 1. Close Maya.
 2. Double-click uninstall.bat in the install folder
-   (default C:\Users\<you>\AppData\Local\maCycles; type %LOCALAPPDATA%\maCycles in the Explorer
+   (default C:\Users\<you>\AppData\Local\@DIR@; type %LOCALAPPDATA%\@DIR@ in the Explorer
    address bar).
 It removes the shortcuts and the Maya module file (or puts back what was there before) and deletes
 the install folder. Scenes you made keep their Cycles settings and nodes.
@@ -223,5 +235,5 @@ the install folder. Scenes you made keep their Cycles settings and nodes.
 
 Cycles is licensed under the Apache License 2.0. The third-party components and their licenses are
 listed in THIRD_PARTY_NOTICES.txt; the license texts are in the "licenses" folder and in
-usd-0.25.5\license. Not affiliated with or endorsed by the Blender Foundation, Autodesk or NVIDIA.
+usd-@USD@\license. Not affiliated with or endorsed by the Blender Foundation, Autodesk or NVIDIA.
 Maya and MayaUSD are not included and are licensed by Autodesk.
