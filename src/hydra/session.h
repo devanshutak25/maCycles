@@ -17,6 +17,7 @@
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/renderDelegate.h>
+#include <pxr/imaging/hd/sceneIndexObserver.h>
 #include <pxr/usd/sdf/path.h>
 
 #include <algorithm>
@@ -1181,6 +1182,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   // Sync a prim again that skipped its sync (CanDeferSync), by SendResync(): an rprim for an
   // empty `sprimType`, else a light of that type. The prim keeps its own dirty bits.
   void DeferSync(const PXR_NS::SdfPath &id, const PXR_NS::TfToken &sprimType);
+  /* The prims SendResync() asks to sync again for changes outside of their data: their next sync
+   * is not skipped for unchanged data (HdCyclesGeometry::Sync). Take tells and forgets it. */
+  void AddForcedSyncs(const PXR_NS::HdSceneIndexObserver::DirtiedPrimEntries &entries);
+  bool TakeForcedSync(const PXR_NS::SdfPath &id);
   // The prims DeferSync() asked for since the last call, for SendResync()
   std::vector<std::pair<PXR_NS::SdfPath, PXR_NS::TfToken>> TakeDeferredSyncs();
 
@@ -1365,6 +1370,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   size_t _numDefaultShaders = 0;
   std::atomic<bool> _resyncEnabled = false;
   std::set<std::string> _resyncMaterialIds;
+  // AddForcedSyncs()
+  std::set<PXR_NS::SdfPath> _forcedSyncs;
   // DeferSync(): prim and sprim type (empty for rprims). Rprims sync in parallel on TBB workers.
   std::vector<std::pair<PXR_NS::SdfPath, PXR_NS::TfToken>> _deferredSyncs;
   // The geometry FlushDeletedNodes() unbound, by material path, and RequestRebind()

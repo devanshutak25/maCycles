@@ -5,6 +5,8 @@
 
 #include "hydra/util.h"
 #include "hydra/material.h"
+#include "hydra/resync_scene_index.h"
+#include "hydra/si_observer.h"
 #include "kernel/types.h"
 #include "scene/attribute.h"
 #include "scene/geometry.h"
@@ -12,11 +14,15 @@
 #include "util/colorspace.h"
 #include "util/md5.h"
 
+#include <pxr/base/arch/fileSystem.h>
+#include <pxr/base/arch/hash.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
+#include <pxr/base/tf/stringUtils.h>
 #include <pxr/base/vt/array.h>
+#include <pxr/imaging/hd/instancedBySchema.h>
 #include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
 #include <pxr/imaging/hd/light.h>
 #include <pxr/imaging/hd/primvarSchema.h>
@@ -27,6 +33,7 @@
 #include <pxr/usd/ar/packageUtils.h>
 #include <pxr/usd/ar/resolvedPath.h>
 #include <pxr/usd/ar/resolver.h>
+#include <pxr/usd/sdf/assetPath.h>
 
 #include <OpenImageIO/filesystem.h>
 
@@ -156,8 +163,20 @@ static float ComponentAsFloat(const char *data, const HdType type)
   }
 }
 
-bool IsViewportOverlay(const HdContainerDataSourceHandle &primDs)
+bool IsViewportOverlay(const SdfPath &id, const HdContainerDataSourceHandle &primDs)
 {
+#ifdef WITH_HYDRA_MAYA
+  /* The selected faces and vertices of a Maya mesh have no display style of their own: mayaHydra's
+   * material, Maya's render item name ("ActivePolyVertex_<number>"). */
+  static const SdfPath selectedFaces("/__maya_faces_selection_material__");
+  if (GetMaterialBindingPath(primDs) == selectedFaces ||
+      (TfStringStartsWith(id.GetName(), "ActivePolyVertex_") && !MayaHydraDagPath(id).IsEmpty()))
+  {
+    return true;
+  }
+#else
+  (void)id;
+#endif
   const HdLegacyDisplayStyleSchema style = HdLegacyDisplayStyleSchema::GetFromParent(primDs);
   if (!style) {
     return false;
@@ -174,6 +193,95 @@ bool IsViewportOverlay(const HdContainerDataSourceHandle &primDs)
     return ds->GetTypedValue(0.0f) == constantLighting;
   }
   return false;
+}
+
+bool IsInstanced(const HdContainerDataSourceHandle &primDs)
+{
+  const HdPathArrayDataSourceHandle paths = HdInstancedBySchema::GetFromParent(primDs).GetPaths();
+  if (!paths) {
+    return false;
+  }
+  const VtArray<SdfPath> instancers = paths->GetTypedValue(0.0f);
+  return std::any_of(instancers.begin(), instancers.end(), [](const SdfPath &path) {
+    return !path.IsEmpty();
+  });
+}
+
+void HdCyclesPrimValues::Add(const void *data, const size_t size)
+{
+  if (size) {
+    hash = ArchHash64(static_cast<const char *>(data), size, hash);
+  }
+}
+
+bool HdCyclesPrimValues::Add(const HdDataSourceBaseHandle &ds)
+{
+  /* The kind and number of elements first: no two structures give the same bytes. */
+  const auto begin = [&](const char kind, const size_t count) {
+    const size_t header[] = {size_t(kind), count};
+    Add(header, sizeof(header));
+  };
+  if (const HdContainerDataSourceHandle container = HdContainerDataSource::Cast(ds)) {
+    /* Where mayaHydra puts the color of selected prims: no shader reads it. */
+    static const TfToken wireframeColor("overrideWireframeColor");
+    /* Their order means nothing and can differ from one read to the next. */
+    TfTokenVector names = container->GetNames();
+    std::sort(names.begin(), names.end());
+    begin('c', 0);
+    for (const TfToken &name : names) {
+      if (name == wireframeColor) {
+        continue;
+      }
+      begin('n', name.size());
+      Add(name.GetText(), name.size());
+      if (!Add(container->Get(name))) {
+        return false;
+      }
+    }
+    begin('e', 0);
+    return true;
+  }
+  if (const HdVectorDataSourceHandle elements = HdVectorDataSource::Cast(ds)) {
+    const size_t count = elements->GetNumElements();
+    begin('v', count);
+    for (size_t i = 0; i < count; ++i) {
+      if (!Add(elements->GetElement(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const HdSampledDataSourceHandle sampled = HdSampledDataSource::Cast(ds);
+  if (!sampled) {
+    begin('0', 0);
+    return true;
+  }
+  /* Wider than any shutter in frames. */
+  std::vector<HdSampledDataSource::Time> times;
+  if (sampled->GetContributingSampleTimesForInterval(-10.0f, 10.0f, &times)) {
+    return false;
+  }
+  const VtValue value = sampled->GetValue(0.0f);
+  const HdTupleType type = HdGetValueTupleType(value);
+  /* Hydra's size of a bool is the 4 bytes it has in GPU buffers. */
+  if (type.type != HdTypeInvalid && type.type != HdTypeBool) {
+    begin(value.IsArrayValued() ? 'a' : 's', type.count);
+    begin('t', size_t(type.type));
+    Add(HdGetValueData(value), type.count * HdDataSizeOfType(type.type));
+    return true;
+  }
+  begin('o', 0);
+  values.push_back(value);
+  if (value.IsHolding<SdfAssetPath>()) {
+    const SdfAssetPath &asset = value.UncheckedGet<SdfAssetPath>();
+    const std::string &path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() :
+                                                                asset.GetResolvedPath();
+    double time = 0.0;
+    if (!path.empty() && ArchGetModificationTime(path.c_str(), &time)) {
+      Add(&time, sizeof(time));
+    }
+  }
+  return true;
 }
 
 VtValue PrimvarAsFloats(const VtValue &value)

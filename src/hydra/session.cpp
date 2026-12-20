@@ -3175,6 +3175,20 @@ void HdCyclesSession::DeferSync(const SdfPath &id, const TfToken &sprimType)
   }
 }
 
+void HdCyclesSession::AddForcedSyncs(const HdSceneIndexObserver::DirtiedPrimEntries &entries)
+{
+  const std::lock_guard<thread_mutex> lock(_resyncMaterialIdsMutex);
+  for (const HdSceneIndexObserver::DirtiedPrimEntry &entry : entries) {
+    _forcedSyncs.insert(entry.primPath);
+  }
+}
+
+bool HdCyclesSession::TakeForcedSync(const SdfPath &id)
+{
+  const std::lock_guard<thread_mutex> lock(_resyncMaterialIdsMutex);
+  return _forcedSyncs.erase(id) != 0;
+}
+
 std::vector<std::pair<SdfPath, TfToken>> HdCyclesSession::TakeDeferredSyncs()
 {
   const std::lock_guard<thread_mutex> lock(_resyncMaterialIdsMutex);

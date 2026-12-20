@@ -147,7 +147,29 @@ PXR_NS::VtValue PrimvarAsFloats(const PXR_NS::VtValue &value);
 /* Geometry a host only draws in its viewport, not a surface to render: a wireframe-only display
  * style, or constant lighting (unlit guides), like Maya's (mayaHydra) selection highlights and
  * light and camera gizmos. */
-bool IsViewportOverlay(const PXR_NS::HdContainerDataSourceHandle &primDs);
+bool IsViewportOverlay(const PXR_NS::SdfPath &id,
+                       const PXR_NS::HdContainerDataSourceHandle &primDs);
+
+/* Whether a prim has an instancer: Hydra 1.0 prims without one can have an empty path. */
+bool IsInstanced(const PXR_NS::HdContainerDataSourceHandle &primDs);
+
+/* What a sync read from its prim, to tell whether the next one would read the same. */
+struct HdCyclesPrimValues {
+  /* Of the names and the numeric values and arrays. */
+  uint64_t hash = 0;
+  /* The other values. Not hashed: tokens and paths hash their address, which another one can get
+   * later. */
+  std::vector<PXR_NS::VtValue> values;
+
+  /* Adds the names and values in a data source, and for files their modification time. False when
+   * they change over the shutter: one value does not describe them then. */
+  bool Add(const PXR_NS::HdDataSourceBaseHandle &ds);
+  void Add(const void *data, size_t size);
+  bool operator==(const HdCyclesPrimValues &other) const
+  {
+    return hash == other.hash && values == other.values;
+  }
+};
 
 /* Float array primvar value as float2 array, dropping or zero-filling components. */
 PXR_NS::VtVec2fArray PrimvarAsFloat2(const PXR_NS::VtValue &value);

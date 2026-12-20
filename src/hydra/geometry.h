@@ -8,13 +8,16 @@
 #include "hydra/config.h"
 #include "hydra/instancer.h"
 #include "hydra/mesh_light.h"
+#include "hydra/util.h"
 #include "scene/attribute.h"
 
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/rprim.h>
 #include <pxr/imaging/hd/tokens.h>
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -127,6 +130,13 @@ class HdCyclesGeometry : public Base, public HdCyclesRenderTagVisibility {
   double _deferredSince = 0.0;
   // Refits for new points since the last BVH rebuild (dynamic BVH only)
   int _refitStreak = 0;
+
+  /* What Sync() reads: the prim's data, its geometry subsets and the shaders of its materials.
+   * Empty when that cannot tell whether a sync changes something: instances, geometry lights,
+   * volumes, motion blur samples. */
+  std::optional<HdCyclesPrimValues> ReadValues(PXR_NS::HdSceneDelegate *sceneDelegate) const;
+  // ReadValues() at the last sync
+  std::optional<HdCyclesPrimValues> _syncedValues;
 
   void Initialize(PXR_NS::HdRenderParam *renderParam);
 

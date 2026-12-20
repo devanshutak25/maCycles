@@ -26,6 +26,7 @@
 #include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
+#include <pxr/imaging/hd/selectionsSchema.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/xformSchema.h>
 
@@ -80,6 +81,26 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   /* The scene index observer's materials, before this binds them (not under the scene lock,
    * which their sync takes). */
   SyncObserverMaterials(sceneDelegate->GetRenderIndex());
+
+  /* Never drawn (IsViewportOverlay): no Cycles object, whose creation restarts the render. The
+   * dirty bits stay for when the prim becomes a surface. */
+  if (!_geom && IsViewportOverlay(id, GetPrim(sceneDelegate, id).dataSource)) {
+    _deferredBits |= *dirtyBits;
+    *dirtyBits = HdChangeTracker::Clean;
+    return;
+  }
+
+#ifdef WITH_HYDRA_MAYA
+  /* mayaHydra dirties prims that did not change, for example all data of an object when it is
+   * selected. Syncing the same data again would restart the render. */
+  const bool forced = session->TakeForcedSync(id);
+  std::optional<HdCyclesPrimValues> values = ReadValues(sceneDelegate);
+  if (_geom && !forced && !_deferredBits && values && values == _syncedValues) {
+    *dirtyBits = HdChangeTracker::Clean;
+    return;
+  }
+  _syncedValues.reset();
+#endif
 
   /* The viewport does not wait for the session thread's scene update to edit an existing prim,
    * like HdCyclesMaterial::Sync: it keeps the dirty bits itself, clears them in the change
@@ -527,6 +548,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   }
 
   *dirtyBits = HdChangeTracker::Clean;
+#ifdef WITH_HYDRA_MAYA
+  _syncedValues = std::move(values);
+#endif
 
   if (timeLock && _geom->geometry_type <= Geometry::POINTCLOUD) {
     HdCyclesSession::SyncHold &hold = session->syncHolds[_geom->geometry_type];
@@ -657,7 +681,7 @@ void HdCyclesGeometry<Base, CyclesBase>::UpdateObjectSettings(
     return socket;
   };
 
-  const uint visibleRays = Base::IsVisible() && !IsViewportOverlay(primDs) ?
+  const uint visibleRays = Base::IsVisible() && !IsViewportOverlay(Base::GetId(), primDs) ?
                                PATH_RAY_VISIBILITY_OBJECT_ALL :
                                0;
   uint visibility = visibleRays;
@@ -1225,6 +1249,53 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
   _instances.shrink_to_fit();
 
   _geom = nullptr;
+}
+
+template<typename Base, typename CyclesBase>
+std::optional<HdCyclesPrimValues> HdCyclesGeometry<Base, CyclesBase>::ReadValues(
+    HdSceneDelegate *sceneDelegate) const
+{
+  const SdfPath &id = Base::GetId();
+  HdRenderIndex &renderIndex = sceneDelegate->GetRenderIndex();
+  const HdSceneIndexBaseRefPtr sceneIndex = renderIndex.GetTerminalSceneIndex();
+  const HdSceneIndexPrim prim = sceneIndex ? sceneIndex->GetPrim(id) : HdSceneIndexPrim();
+  if (!prim.dataSource || prim.primType == HdPrimTypeTokens->volume ||
+      !Base::GetInstancerId().IsEmpty() || IsInstanced(prim.dataSource) ||
+      LightContainer(prim.dataSource))
+  {
+    return std::nullopt;
+  }
+  HdCyclesPrimValues values;
+  const int primId = Base::GetPrimId();
+  values.Add(&primId, sizeof(primId));
+  const auto addShader = [&](const HdContainerDataSourceHandle &primDs) {
+    const SdfPath path = GetMaterialBindingPath(primDs);
+    const HdCyclesMaterial *const material = FindMaterial(renderIndex, path);
+    const Shader *const shader = material ? material->GetCyclesShader() : nullptr;
+    values.Add(path.GetText(), path.GetString().size());
+    values.Add(&shader, sizeof(shader));
+  };
+  for (const TfToken &name : prim.dataSource->GetNames()) {
+    if (name == HdSelectionsSchema::GetSchemaToken()) {
+      continue;
+    }
+    values.Add(name.GetText(), name.size());
+    if (!values.Add(prim.dataSource->Get(name))) {
+      return std::nullopt;
+    }
+  }
+  addShader(prim.dataSource);
+  for (const SdfPath &childPath : sceneIndex->GetChildPrimPaths(id)) {
+    const HdSceneIndexPrim child = sceneIndex->GetPrim(childPath);
+    if (child.primType == HdPrimTypeTokens->geomSubset) {
+      values.Add(childPath.GetText(), childPath.GetString().size());
+      if (!values.Add(child.dataSource)) {
+        return std::nullopt;
+      }
+      addShader(child.dataSource);
+    }
+  }
+  return values;
 }
 
 template<typename Base, typename CyclesBase>

@@ -29,6 +29,7 @@ class HdCyclesCylinderLight final : public PXR_NS::HdLight {
  private:
   CCL_NS::Object *_object = nullptr;
   HdCyclesLightInstances _instances;
+  HdCyclesLightValues _values;
   CCL_NS::Mesh *_mesh = nullptr;
   CCL_NS::Shader *_shader = nullptr;
 };

@@ -47,6 +47,7 @@
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/retainedDataSource.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
+#include <pxr/imaging/hd/selectionsSchema.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/usd/sdf/assetPath.h>
@@ -734,6 +735,78 @@ HdDirtyBits HdCyclesLight::GetInitialDirtyBitsMask() const
   return DirtyBits::DirtyTransform | DirtyBits::DirtyParams | DirtyBits::DirtyCollection;
 }
 
+namespace {
+
+class RecordingLight final : public HdContainerDataSource {
+ public:
+  HD_DECLARE_DATASOURCE(RecordingLight);
+
+  TfTokenVector GetNames() override
+  {
+    return _light->GetNames();
+  }
+  HdDataSourceBaseHandle Get(const TfToken &name) override
+  {
+    _names->insert(name);
+    return _light->Get(name);
+  }
+
+ private:
+  RecordingLight(const HdContainerDataSourceHandle &light, std::shared_ptr<std::set<TfToken>> names)
+      : _light(light), _names(std::move(names))
+  {
+  }
+
+  HdContainerDataSourceHandle _light;
+  std::shared_ptr<std::set<TfToken>> _names;
+};
+
+}  // namespace
+
+HdContainerDataSourceHandle HdCyclesLightValues::Record(const HdContainerDataSourceHandle &lightDs)
+{
+  return lightDs ? HdContainerDataSourceHandle(RecordingLight::New(lightDs, _names)) : nullptr;
+}
+
+std::optional<HdCyclesPrimValues> HdCyclesLightValues::Read(
+    const HdContainerDataSourceHandle &primDs) const
+{
+  const HdContainerDataSourceHandle light = HdLightSchema::GetFromParent(primDs).GetContainer();
+  if (!light || IsInstanced(primDs) || !LightFilterPaths(light).empty() ||
+      !GetMaterialBindingPath(primDs).IsEmpty())
+  {
+    return std::nullopt;
+  }
+  HdCyclesPrimValues values;
+  for (const TfToken &name : primDs->GetNames()) {
+    if (name == HdSelectionsSchema::GetSchemaToken() || name == HdPrimvarsSchema::GetSchemaToken())
+    {
+      continue;
+    }
+    values.Add(name.GetText(), name.size());
+    if (!values.Add(primDs->Get(name))) {
+      return std::nullopt;
+    }
+  }
+  for (const TfToken &name : *_names) {
+    values.Add(name.GetText(), name.size());
+    if (!values.Add(light->Get(name))) {
+      return std::nullopt;
+    }
+  }
+  return values;
+}
+
+bool HdCyclesLightValues::Unchanged(const HdContainerDataSourceHandle &primDs) const
+{
+  return _synced && _synced == Read(primDs);
+}
+
+void HdCyclesLightValues::SetSynced(const HdContainerDataSourceHandle &primDs)
+{
+  _synced = Read(primDs);
+}
+
 void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
                          HdRenderParam *renderParam,
                          HdDirtyBits *dirtyBits)
@@ -744,6 +817,15 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
 
   /* An existing light does not wait for the session thread's scene update in the viewport, like
    * HdCyclesGeometry::Sync. The first sync creates the light and always waits. */
+#ifdef WITH_HYDRA_MAYA
+  const bool forced = static_cast<HdCyclesSession *>(renderParam)->TakeForcedSync(GetId());
+  if (_light && !forced && !_deferredBits &&
+      _values.Unchanged(GetPrim(sceneDelegate, GetId()).dataSource))
+  {
+    *dirtyBits = DirtyBits::Clean;
+    return;
+  }
+#endif
   const bool tryLock = _light &&
                        static_cast<HdCyclesSession *>(renderParam)->CanDeferSync(_deferredSince);
   Initialize(renderParam);
@@ -772,7 +854,8 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
 
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
-  const HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
+  const HdContainerDataSourceHandle lightDs = _values.Record(
+      HdLightSchema::GetFromParent(primDs).GetContainer());
 
   _instances.Sync(sceneDelegate, id, primDs, dirtyBits);
   if (*dirtyBits & DirtyBits::DirtyTransform) {
@@ -1160,6 +1243,9 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     _object->tag_update(lock.scene);
   }
 
+#ifdef WITH_HYDRA_MAYA
+  _values.SetSynced(primDs);
+#endif
   *dirtyBits = DirtyBits::Clean;
 }
 

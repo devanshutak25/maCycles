@@ -66,6 +66,13 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
   }
 
   auto *const session = static_cast<HdCyclesSession *>(renderParam);
+#ifdef WITH_HYDRA_MAYA
+  const bool forced = session->TakeForcedSync(GetId());
+  if (_object && !forced && _values.Unchanged(GetPrim(sceneDelegate, GetId()).dataSource)) {
+    *dirtyBits = DirtyBits::Clean;
+    return;
+  }
+#endif
   const SceneLock lock(renderParam);
 
   /* Light filter warnings in the render stats (ReadLightFilters). */
@@ -94,7 +101,8 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
 
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
-  const HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
+  const HdContainerDataSourceHandle lightDs = _values.Record(
+      HdLightSchema::GetFromParent(primDs).GetContainer());
 
   _instances.Sync(sceneDelegate, GetId(), primDs, dirtyBits);
   if (*dirtyBits & DirtyBits::DirtyTransform) {
@@ -270,6 +278,9 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
     _object->tag_update(lock.scene);
   }
 
+#ifdef WITH_HYDRA_MAYA
+  _values.SetSynced(primDs);
+#endif
   *dirtyBits = DirtyBits::Clean;
 }
 

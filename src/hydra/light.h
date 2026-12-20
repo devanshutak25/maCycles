@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "hydra/util.h"
 #include "util/transform.h"
 #include "util/types.h"
 
@@ -17,6 +18,9 @@
 #include <pxr/usd/sdf/path.h>
 
 #include <map>
+#include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -97,6 +101,27 @@ void BuildCylinderLightFilterNodes(CCL_NS::ShaderGraph *graph,
                                    const std::vector<HdCyclesLightFilter> &filters,
                                    CCL_NS::ShaderNode *emission);
 
+/* Whether a light prim has the values its last sync read. mayaHydra dirties lights that did not
+ * change: a selected one, and all of them when a highlight prim is added (light linking). Syncing
+ * one again builds its shader and restarts the render. */
+class HdCyclesLightValues {
+ public:
+  bool Unchanged(const PXR_NS::HdContainerDataSourceHandle &primDs) const;
+  /* The light container for a sync to read, which remembers the names it is asked for: Hydra 1.0
+   * lights have more values than they list. */
+  PXR_NS::HdContainerDataSourceHandle Record(const PXR_NS::HdContainerDataSourceHandle &lightDs);
+  /* After the sync. */
+  void SetSynced(const PXR_NS::HdContainerDataSourceHandle &primDs);
+
+ private:
+  /* Empty when the prim does not tell everything a sync reads: instances, light filters, bound
+   * materials. */
+  std::optional<HdCyclesPrimValues> Read(const PXR_NS::HdContainerDataSourceHandle &primDs) const;
+
+  std::shared_ptr<std::set<PXR_NS::TfToken>> _names = std::make_shared<std::set<PXR_NS::TfToken>>();
+  std::optional<HdCyclesPrimValues> _synced;
+};
+
 class HdCyclesLight final : public PXR_NS::HdLight {
  public:
   HdCyclesLight(const PXR_NS::SdfPath &sprimId, const PXR_NS::TfToken &lightType);
@@ -147,6 +172,7 @@ class HdCyclesLight final : public PXR_NS::HdLight {
 
   CCL_NS::Object *_object = nullptr;
   HdCyclesLightInstances _instances;
+  HdCyclesLightValues _values;
   CCL_NS::Light *_light = nullptr;
   // The light's own shader: a dome light uses its world material's shader instead when it has one
   // (HdCyclesSession::SetWorldMaterial)

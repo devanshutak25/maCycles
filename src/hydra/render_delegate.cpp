@@ -2001,6 +2001,10 @@ void HdCyclesDelegate::SendResync()
         sentIds.c_str(),
         listed > 8 ? " ..." : "");
   }
+#ifdef WITH_HYDRA_MAYA
+  _renderParam->AddForcedSyncs(entries);
+  _renderParam->AddForcedSyncs(observerEntries);
+#endif
   resyncSceneIndex->Resync(entries);
   if (!observerEntries.empty()) {
     _observer->Dirty(observerEntries);
