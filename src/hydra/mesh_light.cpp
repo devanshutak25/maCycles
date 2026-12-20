@@ -53,23 +53,26 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
 );
 // clang-format on
 
-namespace {
-
-/* The light container of a gprim, null when it is no light: gprims of scene delegates (legacy
- * UsdImaging, usdrecord) all have one, where isLight has no value unless they are lights. */
+/* Gprims of scene delegates (legacy UsdImaging, usdrecord) all have a light container, where
+ * isLight has no value unless they are lights. mayaHydra 0.8 gives meshes one without any. */
 HdContainerDataSourceHandle LightContainer(const HdContainerDataSourceHandle &primDs)
 {
   const HdContainerDataSourceHandle light = HdLightSchema::GetFromParent(primDs).GetContainer();
   if (light) {
     const TfTokenVector names = light->GetNames();
-    if (std::find(names.begin(), names.end(), HdTokens->isLight) != names.end() &&
-        !GetTypedValue<bool>(light, HdTokens->isLight, false))
+    if (std::none_of(names.begin(),
+                     names.end(),
+                     [&](const TfToken &name) { return light->Get(name) != nullptr; }) ||
+        (std::find(names.begin(), names.end(), HdTokens->isLight) != names.end() &&
+         !GetTypedValue<bool>(light, HdTokens->isLight, false)))
     {
       return nullptr;
     }
   }
   return light;
 }
+
+namespace {
 
 /* The light of a geometry light, null for other prims. */
 HdContainerDataSourceHandle GetGeometryLight(const HdSceneIndexPrim &prim)

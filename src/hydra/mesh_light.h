@@ -94,4 +94,8 @@ class HdCyclesGeometryLight {
   bool _warnedFilters = false;
 };
 
+/* The light container of a gprim, null when it is no light. */
+PXR_NS::HdContainerDataSourceHandle LightContainer(
+    const PXR_NS::HdContainerDataSourceHandle &primDs);
+
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
