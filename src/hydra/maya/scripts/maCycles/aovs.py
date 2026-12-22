@@ -5,21 +5,20 @@
 """Render passes (AOVs) of final renders: Render Sequence and batch renders write them to OpenEXR
 files next to the beauty image, all in one multi-layer EXR or one file per pass.
 
-mayaHydra binds only Hydra's color and depth AOVs. hdCycles.dll exports two functions for that,
-called with ctypes: HdCyclesSetFinalAovs names the passes final frames render besides the Hydra
+mayaHydra binds only Hydra's color and depth AOVs. hdCycles.dll exports two functions for that
+(delegate.py): HdCyclesSetFinalAovs names the passes final frames render besides the Hydra
 AOVs, HdCyclesWriteFinalAovs writes them once a frame is done. The passes, the file layout and
 the EXR settings are attributes of defaultRenderGlobals (saved with the scene), in the AOVs frame
 of the Cycles tab of the Render Settings.
 """
 
-import ctypes
 import os
 from contextlib import contextmanager
 
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import GLOBALS
+from . import GLOBALS, delegate
 
 PASSES_ATTR = 'maCyclesAovs'
 FILES_ATTR = 'maCyclesAovFiles'
@@ -116,25 +115,6 @@ def delegate_names(keys):
     return names
 
 
-# The delegate
-
-def _dll():
-    """hdCycles.dll of this module (loaded here when mayaHydra did not load it yet: the AOVs must
-    be set before the first draw that renders), else None."""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))), 'hydra', 'hdCycles.dll')
-    try:
-        dll = ctypes.CDLL(path)
-    except OSError:
-        return None
-    if not hasattr(dll, 'HdCyclesSetFinalAovs'):
-        return None
-    dll.HdCyclesSetFinalAovs.argtypes = [ctypes.c_char_p]
-    dll.HdCyclesWriteFinalAovs.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p]
-    dll.HdCyclesWriteFinalAovs.restype = ctypes.c_int
-    return dll
-
-
 def image_path(camera, frame, per_pass):
     """The EXR path of the AOVs of a frame: Maya's image file name of the render settings (images
     folder, prefix, frame padding) with the .exr extension. One file per pass keeps <RenderPass>
@@ -176,32 +156,26 @@ def final_aovs():
     the AOVs of the frame just rendered and returns the file paths (a callable doing nothing
     without AOVs)."""
     keys = enabled()
-    dll = _dll() if keys else None
-    if keys and not dll:
+    rendering = delegate.final_aovs(delegate_names(keys)) if keys else None
+    if keys and not rendering:
         om.MGlobal.displayWarning('Cycles: this hdCycles.dll cannot render AOVs, update maCycles')
-    if not dll:
+    if not rendering:
         yield lambda camera, frame: []
         return
     per_pass = _get(FILES_ATTR) == 1
-    flags = (1 if _get(HALF_ATTR) else 0) | (2 if per_pass else 0)
-    compression = COMPRESSIONS[_get(COMPRESSION_ATTR)].encode()
-    names = ' '.join(delegate_names(keys))
+    half = bool(_get(HALF_ATTR))
+    compression = COMPRESSIONS[_get(COMPRESSION_ATTR)]
 
     def write(camera, frame):
         path = image_path(camera, frame, per_pass)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        count = dll.HdCyclesWriteFinalAovs(path.encode(), flags, compression)
+        count = write_aovs(path, half, skip_beauty=per_pass, compression=compression)
         if count < 0:
             raise RuntimeError('Cycles: could not write the AOVs to %s' % path)
-        # Name the AOVs again for the next frame: each call renders them with its scene.
-        dll.HdCyclesSetFinalAovs(names.encode())
         return [path] if count else []
 
-    dll.HdCyclesSetFinalAovs(names.encode())
-    try:
+    with rendering as write_aovs:
         yield write
-    finally:
-        dll.HdCyclesSetFinalAovs(None)
 
 
 # UI: the AOVs frame of the Cycles tab

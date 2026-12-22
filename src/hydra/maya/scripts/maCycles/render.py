@@ -10,7 +10,7 @@ render override, which also works in batch mode without a display. Maya's render
 Settings "Render Using", the Render buttons, `Render -r cycles`) calls the procedures below.
 
 ogsRender draws once, while Cycles renders in its own thread: hdCycles.dll exports two functions
-for hosts like this one, called with ctypes. HdCyclesSetRenderCallback makes a draw render to
+for hosts like this one (delegate.py). HdCyclesSetRenderCallback makes a draw render to
 completion, calling back with the progress (which can cancel), and HdCyclesRenderProgress tells
 whether the frame is done or needs another draw (a resync after the first sync of a scene).
 In the GUI a draw returns every second or so (a slice), so ogsRender shows the image while Cycles
@@ -31,7 +31,9 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, OVERRIDE, ensure_globals, get_setting, motion, overrides, set_setting
+from . import (GLOBALS, OVERRIDE, delegate, ensure_globals, get_setting, motion, overrides,
+               set_setting)
+from .delegate import progress, stop
 
 NAME = 'cycles'
 SAMPLES = 'maCyclesFinalSamples'
@@ -45,8 +47,6 @@ MAX_DRAWS = 6
 # time rendered so far (an ogsRender costs about 0.1 s), at most MAX_SLICE.
 MIN_SLICE = 0.5
 MAX_SLICE = 5.0
-
-_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float)
 
 
 class Cancelled(Exception):
@@ -113,46 +113,6 @@ def final_settings(camera, batch=False, extra=None):
         cmds.undoInfo(stateWithoutFlush=undo)
 
 
-# The delegate
-
-def _delegate():
-    """hdCycles.dll once mayaHydra has loaded it, else None."""
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-    handle = kernel32.GetModuleHandleW('hdCycles.dll')
-    if not handle:
-        return None
-    dll = ctypes.CDLL('hdCycles.dll', handle=handle)
-    if not hasattr(dll, 'HdCyclesSetRenderCallback'):
-        raise RuntimeError('Cycles: this hdCycles.dll cannot render final frames, update maCycles')
-    dll.HdCyclesSetRenderCallback.argtypes = [_CALLBACK]
-    if hasattr(dll, 'HdCyclesRenderPixels'):
-        dll.HdCyclesRenderPixels.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-                                             ctypes.POINTER(ctypes.c_int)]
-        dll.HdCyclesWriteImage.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int,
-                                           ctypes.c_int]
-    return dll
-
-
-def stop():
-    """Stop the Cycles render: it pauses where it is, the next draw (e.g. a viewport's) renders
-    again. False with a delegate that cannot."""
-    dll = _delegate()
-    return bool(dll and hasattr(dll, 'HdCyclesStopRender') and dll.HdCyclesStopRender())
-
-
-def progress():
-    """(state, sample, samples, progress) of the newest Cycles render: state 1 when it is done,
-    0 while it renders, -1 without a render."""
-    dll = _delegate()
-    if not dll:
-        return (-1, 0, 0, 0.0)
-    sample, samples, fraction = ctypes.c_int(), ctypes.c_int(), ctypes.c_float()
-    state = dll.HdCyclesRenderProgress(ctypes.byref(sample), ctypes.byref(samples),
-                                       ctypes.byref(fraction))
-    return (state, sample.value, samples.value, fraction.value)
-
-
 def render_frame(camera, width, height, report, progressive=None, **flags):
     """Render the current frame with ogsRender until Cycles is done, return the image path.
 
@@ -185,17 +145,14 @@ def render_frame(camera, width, height, report, progressive=None, **flags):
             return 1
         return 0
 
-    # Keep the ctypes function alive while the delegate holds it.
-    callback = _CALLBACK(callback)
     cmds.ogsRender(edit=True, activeRenderOverride=OVERRIDE)
     path = None
-    try:
+    with delegate.rendering(callback) as rendering:
         draw = 0
         while draw < MAX_DRAWS:
             # mayaHydra loads hdCycles.dll at its first draw: set the callback before each one.
-            dll = _delegate()
-            if dll:
-                dll.HdCyclesSetRenderCallback(callback if draw else _CALLBACK(0))
+            armed = rendering.arm(wait=draw > 0)
+            if armed:
                 # Light and object settings, before the draw that renders.
                 overrides.push(refresh=False)
             state['rendered'] = state['sliced'] = False
@@ -209,15 +166,11 @@ def render_frame(camera, width, height, report, progressive=None, **flags):
             if state['sliced']:
                 progressive(path)
                 continue  # The same render goes on: not another draw.
-            if draw and dll and not state['rendered'] and progress()[0] == 1:
+            if draw and armed and not state['rendered'] and progress()[0] == 1:
                 return path
             draw += 1
         om.MGlobal.displayWarning('Cycles: the render of %s did not finish' % camera)
         return path
-    finally:
-        dll = _delegate()
-        if dll:
-            dll.HdCyclesSetRenderCallback(_CALLBACK(0))
 
 
 # Cameras, frames and output
@@ -325,21 +278,6 @@ def release():
     cmds.file(new=True, force=True)
 
 
-def _pixels():
-    """Cycles' color AOV as a numpy array (height, width, RGBA), rows bottom-up, linear."""
-    import numpy
-    dll = _delegate()
-    if not dll or not hasattr(dll, 'HdCyclesRenderPixels'):
-        raise RuntimeError('Cycles: this hdCycles.dll cannot write batch images, update maCycles')
-    width, height = ctypes.c_int(), ctypes.c_int()
-    dll.HdCyclesRenderPixels(None, ctypes.byref(width), ctypes.byref(height))
-    pixels = numpy.zeros((height.value, width.value, 4), numpy.float32)
-    if not pixels.size or not dll.HdCyclesRenderPixels(
-            pixels.ctypes.data, ctypes.byref(width), ctypes.byref(height)):
-        raise RuntimeError('Cycles: no image to write')
-    return pixels
-
-
 def _ocio_config():
     path = cmds.colorManagementPrefs(query=True, configFilePath=True)
     if not path or not cmds.colorManagementPrefs(query=True, cmConfigFileEnabled=True):
@@ -380,15 +318,15 @@ def write_image(path):
     profile) composites nothing into ogsRender's images; mayapy's does, but the same code writes
     them, so that both write the same."""
     import numpy
-    pixels = _pixels()
+    pixels = delegate.pixels()
+    if pixels is None:
+        raise RuntimeError('Cycles: no image to write')
     height, width = pixels.shape[:2]
     _output_transform(pixels)
     ext = os.path.splitext(path)[1].lower().lstrip('.')
     if ext == 'exr':
         # MImage fails on float EXR: the delegate's OpenImageIO writes them.
-        dll = _delegate()
-        if not dll.HdCyclesWriteImage(path.encode(), pixels.ctypes.data, width, height):
-            raise RuntimeError('Cycles: cannot write %s' % path)
+        delegate.write_image(path, pixels)
         return
     data = (numpy.clip(pixels, 0.0, 1.0) * 255.0 + 0.5).astype(numpy.uint8)
     image = om.MImage()
