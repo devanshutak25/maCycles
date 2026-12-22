@@ -16,6 +16,7 @@ children too (Cycles attributes of a group pass down), the nearest entry wins, a
 of changed entries again.
 """
 
+import collections
 import json
 
 import maya.api.OpenMaya as om
@@ -27,53 +28,75 @@ LIGHT = 'light'
 OBJECT = 'object'
 DISPLACEMENT = 'displacement'
 
-# (attribute, type, default, nice name, applies to): Blender's defaults, except that lights are not
-# visible to the camera (Maya and Arnold), like the delegate's default for USD lights.
-ATTRIBUTES = [
-    ('cyclesCastShadow', 'bool', True, 'Cast Shadow', LIGHT),
-    ('cyclesUseMis', 'bool', True, 'Multiple Importance', LIGHT),
-    ('cyclesUseCaustics', 'bool', False, 'Shadow Caustics', LIGHT),
-    ('cyclesMaxBounces', 'long', 1024, 'Max Bounces', LIGHT),
+# Blender's defaults, except that lights are not visible to the camera (Maya and Arnold), like the
+# delegate's default for USD lights.
+# key: the delegate's setting ('' when the attribute has code of its own below).
+# combined: Maya and Arnold attributes of the same meaning; one that is not the default is enough
+# (a visibility that is off, a holdout that is on).
+# limits: flags of addExtension.
+Attribute = collections.namedtuple(
+    'Attribute', 'name type default label applies key combined limits', defaults=('', (), {}))
+ATTRIBUTES = [Attribute(*row) for row in (
+    ('cyclesCastShadow', 'bool', True, 'Cast Shadow', LIGHT, '', ('aiCastShadows',)),
+    ('cyclesUseMis', 'bool', True, 'Multiple Importance', LIGHT, 'use_mis'),
+    ('cyclesUseCaustics', 'bool', False, 'Shadow Caustics', LIGHT, 'use_caustics'),
+    ('cyclesMaxBounces', 'long', 1024, 'Max Bounces', LIGHT, 'max_bounces', (),
+     {'minValue': 0, 'softMaxValue': 1024}),
     ('cyclesSoftFalloff', 'bool', True, 'Soft Falloff', LIGHT),
-    ('cyclesSpread', 'float', 180.0, 'Spread', LIGHT),
+    ('cyclesSpread', 'float', 180.0, 'Spread', LIGHT, '', (), {'minValue': 0.0, 'maxValue': 180.0}),
     ('cyclesIsPortal', 'bool', False, 'Portal', LIGHT),
     ('cyclesUseMayaDecay', 'bool', False, 'Use Maya Decay Rate', LIGHT),
-    ('cyclesVisibleCamera', 'bool', False, 'Camera', LIGHT),
-    ('cyclesVisibleDiffuse', 'bool', True, 'Diffuse', LIGHT),
-    ('cyclesVisibleGlossy', 'bool', True, 'Glossy', LIGHT),
-    ('cyclesVisibleTransmission', 'bool', True, 'Transmission', LIGHT),
-    ('cyclesVisibleVolumeScatter', 'bool', True, 'Volume Scatter', LIGHT),
-    ('cyclesLightGroup', 'string', '', 'Light Group', LIGHT),
+    ('cyclesVisibleCamera', 'bool', False, 'Camera', LIGHT, 'visible_camera'),
+    ('cyclesVisibleDiffuse', 'bool', True, 'Diffuse', LIGHT, 'visible_diffuse'),
+    ('cyclesVisibleGlossy', 'bool', True, 'Glossy', LIGHT, 'visible_glossy'),
+    ('cyclesVisibleTransmission', 'bool', True, 'Transmission', LIGHT, 'visible_transmission'),
+    ('cyclesVisibleVolumeScatter', 'bool', True, 'Volume Scatter', LIGHT,
+     'visible_volume_scatter'),
+    ('cyclesLightGroup', 'string', '', 'Light Group', LIGHT, 'lightgroup'),
 
-    ('cyclesVisibleCamera', 'bool', True, 'Camera', OBJECT),
-    ('cyclesVisibleDiffuse', 'bool', True, 'Diffuse', OBJECT),
-    ('cyclesVisibleGlossy', 'bool', True, 'Glossy', OBJECT),
-    ('cyclesVisibleTransmission', 'bool', True, 'Transmission', OBJECT),
-    ('cyclesVisibleVolumeScatter', 'bool', True, 'Volume Scatter', OBJECT),
-    ('cyclesVisibleShadow', 'bool', True, 'Shadow', OBJECT),
-    ('cyclesVisibleRaycast', 'bool', True, 'Raycast', OBJECT),
-    ('cyclesHoldout', 'bool', False, 'Holdout', OBJECT),
-    ('cyclesShadowCatcher', 'bool', False, 'Shadow Catcher', OBJECT),
-    ('cyclesCausticsCaster', 'bool', False, 'Cast Shadow Caustics', OBJECT),
-    ('cyclesCausticsReceiver', 'bool', False, 'Receive Shadow Caustics', OBJECT),
-    ('cyclesPassIndex', 'long', 0, 'Pass Index', OBJECT),
-    ('cyclesDielectricPriority', 'long', -1, 'Dielectric Priority', OBJECT),
-    ('cyclesLightGroup', 'string', '', 'Light Group', OBJECT),
-    ('cyclesUseMotionBlur', 'bool', True, 'Motion Blur', OBJECT),
-    ('cyclesMotionSteps', 'long', 0, 'Motion Steps', OBJECT),
-    ('cyclesUseAdaptiveSubdivision', 'bool', False, 'Adaptive Subdivision', OBJECT),
-    ('cyclesDicingRate', 'float', 1.0, 'Dicing Rate', OBJECT),
-    ('cyclesCameraCull', 'bool', False, 'Camera Culling', OBJECT),
-    ('cyclesDistanceCull', 'bool', False, 'Distance Culling', OBJECT),
-    ('cyclesAoDistance', 'float', 0.0, 'AO Distance', OBJECT),
-    ('cyclesTerminatorGeometryOffset', 'float', 0.1, 'Shadow Terminator Geometry Offset', OBJECT),
-    ('cyclesTerminatorShadingOffset', 'float', 0.0, 'Shadow Terminator Shading Offset', OBJECT),
+    ('cyclesVisibleCamera', 'bool', True, 'Camera', OBJECT, 'visible_camera',
+     ('primaryVisibility',)),
+    ('cyclesVisibleDiffuse', 'bool', True, 'Diffuse', OBJECT, 'visible_diffuse',
+     ('aiVisibleInDiffuseReflection',)),
+    ('cyclesVisibleGlossy', 'bool', True, 'Glossy', OBJECT, 'visible_glossy',
+     ('visibleInReflections', 'aiVisibleInSpecularReflection')),
+    ('cyclesVisibleTransmission', 'bool', True, 'Transmission', OBJECT, 'visible_transmission',
+     ('visibleInRefractions', 'aiVisibleInSpecularTransmission')),
+    ('cyclesVisibleVolumeScatter', 'bool', True, 'Volume Scatter', OBJECT,
+     'visible_volume_scatter', ('aiVisibleInVolume',)),
+    ('cyclesVisibleShadow', 'bool', True, 'Shadow', OBJECT, 'visible_shadow', ('castsShadows',)),
+    ('cyclesVisibleRaycast', 'bool', True, 'Raycast', OBJECT, 'visible_raycast'),
+    ('cyclesHoldout', 'bool', False, 'Holdout', OBJECT, 'use_holdout', ('aiMatte',)),
+    ('cyclesShadowCatcher', 'bool', False, 'Shadow Catcher', OBJECT, 'is_shadow_catcher'),
+    ('cyclesCausticsCaster', 'bool', False, 'Cast Shadow Caustics', OBJECT, 'is_caustics_caster'),
+    ('cyclesCausticsReceiver', 'bool', False, 'Receive Shadow Caustics', OBJECT,
+     'is_caustics_receiver'),
+    ('cyclesPassIndex', 'long', 0, 'Pass Index', OBJECT, 'pass_id', (),
+     {'minValue': 0, 'softMaxValue': 16}),
+    ('cyclesDielectricPriority', 'long', -1, 'Dielectric Priority', OBJECT,
+     'dielectric_priority', (), {'minValue': -1, 'softMaxValue': 100}),
+    ('cyclesLightGroup', 'string', '', 'Light Group', OBJECT, 'lightgroup'),
+    ('cyclesUseMotionBlur', 'bool', True, 'Motion Blur', OBJECT, 'use_motion_blur'),
+    ('cyclesMotionSteps', 'long', 0, 'Motion Steps', OBJECT, 'motion_steps', (),
+     {'minValue': 0, 'softMaxValue': 16}),
+    ('cyclesUseAdaptiveSubdivision', 'bool', False, 'Adaptive Subdivision', OBJECT,
+     'use_adaptive_subdivision'),
+    ('cyclesDicingRate', 'float', 1.0, 'Dicing Rate', OBJECT, 'dicing_rate', (),
+     {'minValue': 0.1, 'softMaxValue': 10.0}),
+    ('cyclesCameraCull', 'bool', False, 'Camera Culling', OBJECT, 'use_camera_cull'),
+    ('cyclesDistanceCull', 'bool', False, 'Distance Culling', OBJECT, 'use_distance_cull'),
+    ('cyclesAoDistance', 'float', 0.0, 'AO Distance', OBJECT, 'ao_distance', (),
+     {'minValue': 0.0, 'softMaxValue': 100.0}),
+    ('cyclesTerminatorGeometryOffset', 'float', 0.1, 'Shadow Terminator Geometry Offset', OBJECT,
+     'shadow_terminator_geometry_offset', (), {'minValue': 0.0, 'maxValue': 1.0}),
+    ('cyclesTerminatorShadingOffset', 'float', 0.0, 'Shadow Terminator Shading Offset', OBJECT,
+     'shadow_terminator_shading_offset', (), {'minValue': 0.0, 'maxValue': 1.0}),
     ('cyclesOutlines', 'bool', True, 'Outlines', OBJECT),
 
     # Read by materials.py (_displacement_method), not sent as an override.
     ('cyclesDisplacementMethod', 'enum', 'Both:Bump:Displacement', 'Displacement Method',
      DISPLACEMENT),
-]
+)]
 # Extension attributes: every node of these types has them, files keep the changed values.
 NODE_TYPES = {LIGHT: ['light'], OBJECT: ['transform', 'mesh', 'nurbsSurface', 'nurbsCurve'],
               DISPLACEMENT: ['displacementShader', 'cyclesDisplacement',
@@ -83,16 +106,14 @@ SHAPES = ('mesh', 'nurbsSurface', 'nurbsCurve')
 ARNOLD_LIGHTS = ('aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'aiSkyDomeLight',
                  'aiLightPortal')
 
-# Maya, Arnold and Cycles attributes the settings read, for the attribute changed callbacks.
-_MAYA_ATTRS = {
+# Maya and Arnold attributes the code of light_settings reads.
+_LIGHT_ATTRS = {
     'shadowColor', 'shadowColorR', 'shadowColorG', 'shadowColorB', 'emitDiffuse', 'emitSpecular',
-    'decayRate', 'coneAngle', 'penumbraAngle', 'dropoff', 'normalize', 'primaryVisibility',
-    'castsShadows', 'visibleInReflections', 'visibleInRefractions', 'aiExposure', 'aiNormalize',
-    'aiSpread', 'aiCastShadows', 'aiDiffuse', 'aiSpecular', 'aiVolume', 'aiMaxBounces', 'aiAov',
-    'aiDecayType', 'aiMatte', 'aiVisibleInDiffuseReflection', 'aiVisibleInSpecularReflection',
-    'aiVisibleInSpecularTransmission', 'aiVisibleInVolume',
+    'decayRate', 'coneAngle', 'penumbraAngle', 'dropoff', 'normalize', 'aiExposure', 'aiNormalize',
+    'aiSpread', 'aiDiffuse', 'aiSpecular', 'aiVolume', 'aiMaxBounces', 'aiAov', 'aiDecayType',
 }
-WATCHED = _MAYA_ATTRS | {a[0] for a in ATTRIBUTES}
+# All attributes the settings read, for the attribute changed callbacks.
+WATCHED = _LIGHT_ATTRS.union(*((a.name, *a.combined) for a in ATTRIBUTES))
 
 _warned = set()
 
@@ -101,13 +122,13 @@ _warned = set()
 
 def register_attributes():
     """Add the Cycles extension attributes (once per Maya session, they outlive the plug-in)."""
-    for name, kind, default, nice, applies in ATTRIBUTES:
+    for name, kind, default, nice, applies, _, _, limits in ATTRIBUTES:
         for node_type in NODE_TYPES[applies]:
             if applies == DISPLACEMENT and node_type not in cmds.allNodeTypes():
                 continue  # The plug-in's nodes are not registered (tests of this module alone).
             if cmds.attributeQuery(name, type=node_type, exists=True):
                 continue
-            flags = {'nodeType': node_type, 'longName': name, 'niceName': nice}
+            flags = {'nodeType': node_type, 'longName': name, 'niceName': nice, **limits}
             if kind == 'string':
                 flags['dataType'] = 'string'
             elif kind == 'enum':
@@ -115,18 +136,6 @@ def register_attributes():
             else:
                 flags['attributeType'] = kind
                 flags['defaultValue'] = default
-            if name == 'cyclesSpread':
-                flags.update(minValue=0.0, maxValue=180.0)
-            elif name == 'cyclesDicingRate':
-                flags.update(minValue=0.1, softMaxValue=10.0)
-            elif name == 'cyclesAoDistance':
-                flags.update(minValue=0.0, softMaxValue=100.0)
-            elif name.startswith('cyclesTerminator'):
-                flags.update(minValue=0.0, maxValue=1.0)
-            elif name in ('cyclesMaxBounces', 'cyclesPassIndex', 'cyclesMotionSteps'):
-                flags.update(minValue=0, softMaxValue=16 if name != 'cyclesMaxBounces' else 1024)
-            elif name == 'cyclesDielectricPriority':
-                flags.update(minValue=-1, softMaxValue=100)
             cmds.addExtension(**flags)
 
 
@@ -203,14 +212,33 @@ def _color(fn, name):
     return tuple(plug.child(i).asFloat() for i in range(3))
 
 
+def _table_settings(fn, applies, prefix):
+    """The settings of ATTRIBUTES that are not the default, and the values of the attributes
+    without a key that are not."""
+    settings, others = {}, {}
+    for name, _, default, _, node, key, combined, _ in ATTRIBUTES:
+        if node != applies:
+            continue
+        for attribute in (name, *combined):
+            value = _get(fn, attribute, default)
+            # Plugs hold single floats: their 0.1 is not Python's.
+            if abs(value - default) > 1e-6 if isinstance(default, float) else value != default:
+                if key:
+                    settings[prefix + key] = value
+                else:
+                    others[name] = value
+                break
+    return settings, others
+
+
 def light_settings(fn):
     """Light inputs of a Maya (or Arnold) light that differ from what mayaHydra and the delegate
     give it."""
-    settings = {}
     node_type = fn.typeName
     prefix = 'inputs:cycles:light:'
+    settings, others = _table_settings(fn, LIGHT, prefix)
 
-    if not (_get(fn, 'cyclesCastShadow', True) and _get(fn, 'aiCastShadows', True)):
+    if 'cyclesCastShadow' in others:
         settings['shadow:enable'] = False
     else:
         shadow = _color(fn, 'shadowColor')
@@ -221,24 +249,13 @@ def light_settings(fn):
     # as not authored (mayaHydra sends 0 and 0): both off turn off the light's rays instead.
     diffuse = float(_get(fn, 'emitDiffuse', True)) * _get(fn, 'aiDiffuse', 1.0)
     specular = float(_get(fn, 'emitSpecular', True)) * _get(fn, 'aiSpecular', 1.0)
-    visible = {
-        'visible_camera': _get(fn, 'cyclesVisibleCamera', False),
-        'visible_diffuse': _get(fn, 'cyclesVisibleDiffuse', True),
-        'visible_glossy': _get(fn, 'cyclesVisibleGlossy', True),
-        'visible_transmission': _get(fn, 'cyclesVisibleTransmission', True),
-        'visible_volume_scatter': (_get(fn, 'cyclesVisibleVolumeScatter', True) and
-                                   _get(fn, 'aiVolume', 1.0) != 0.0),
-    }
     if diffuse == 0.0 and specular == 0.0:
-        visible['visible_diffuse'] = visible['visible_glossy'] = False
+        settings[prefix + 'visible_diffuse'] = settings[prefix + 'visible_glossy'] = False
     elif diffuse != 1.0 or specular != 1.0:
         settings['diffuse'] = diffuse
         settings['specular'] = specular
-    if visible.pop('visible_camera'):
-        settings[prefix + 'visible_camera'] = True
-    for key, value in visible.items():
-        if not value:
-            settings[prefix + key] = False
+    if _get(fn, 'aiVolume', 1.0) == 0.0:
+        settings[prefix + 'visible_volume_scatter'] = False
 
     exposure = _get(fn, 'aiExposure', 0.0)
     if exposure != 0.0:
@@ -251,7 +268,7 @@ def light_settings(fn):
     # Decay Rate; Arnold's constant decay type, or Maya's Decay Rate when asked for.
     if node_type not in ('directionalLight', 'ambientLight'):
         falloff = None
-        if _get(fn, 'cyclesUseMayaDecay', False) and fn.hasAttribute('decayRate'):
+        if 'cyclesUseMayaDecay' in others and fn.hasAttribute('decayRate'):
             decay = _get(fn, 'decayRate', 2)
             falloff = ('Constant', 'Linear', 'Quadratic', 'Quadratic')[min(max(decay, 0), 3)]
             if decay == 3 and fn.name() not in _warned:
@@ -275,88 +292,33 @@ def light_settings(fn):
         dropoff = _get(fn, 'dropoff', 0.0)
         if dropoff > 0.0:
             settings['shaping:focus'] = dropoff
-    if node_type in ('pointLight', 'spotLight') and _get(fn, 'cyclesSoftFalloff', True):
+    if node_type in ('pointLight', 'spotLight') and 'cyclesSoftFalloff' not in others:
         settings[prefix + 'use_soft_falloff'] = True
     if node_type in ('areaLight', 'aiAreaLight'):
-        spread = _get(fn, 'cyclesSpread', 180.0)
-        if spread == 180.0:
-            spread = 180.0 * min(max(_get(fn, 'aiSpread', 1.0), 0.0), 1.0)
+        spread = others.get('cyclesSpread',
+                            180.0 * min(max(_get(fn, 'aiSpread', 1.0), 0.0), 1.0))
         if spread != 180.0:
             settings[prefix + 'spread'] = spread
-        if _get(fn, 'cyclesIsPortal', False):
+        if 'cyclesIsPortal' in others:
             settings[prefix + 'is_portal'] = True
 
-    if not _get(fn, 'cyclesUseMis', True):
-        settings[prefix + 'use_mis'] = False
-    if _get(fn, 'cyclesUseCaustics', False):
-        settings[prefix + 'use_caustics'] = True
-    bounces = _get(fn, 'cyclesMaxBounces', 1024)
-    if bounces == 1024:
-        bounces = _get(fn, 'aiMaxBounces', 999)
-        bounces = 1024 if bounces == 999 else bounces
-    if bounces != 1024:
-        settings[prefix + 'max_bounces'] = bounces
-    group = _get(fn, 'cyclesLightGroup', '')
-    if not group:
-        group = _get(fn, 'aiAov', 'default')
-        group = '' if group == 'default' else group
-    if group:
-        settings[prefix + 'lightgroup'] = group
+    # Arnold's, unless the Cycles attribute is set (999 is Arnold's default, 1024 is Cycles').
+    bounces = _get(fn, 'aiMaxBounces', 999)
+    if bounces not in (999, 1024):
+        settings.setdefault(prefix + 'max_bounces', bounces)
+    group = _get(fn, 'aiAov', 'default')
+    if group not in ('', 'default'):
+        settings.setdefault(prefix + 'lightgroup', group)
     return settings
 
 
 def object_settings(fn):
     """Object primvars of a shape or transform: its Cycles attributes, and Maya's Render Stats and
     Arnold's visibility of shapes. Entries of transforms apply to their children."""
-    settings = {}
     prefix = 'primvars:cycles:object:'
-    visible = {
-        'visible_camera': (_get(fn, 'cyclesVisibleCamera', True) and
-                           _get(fn, 'primaryVisibility', True)),
-        'visible_diffuse': (_get(fn, 'cyclesVisibleDiffuse', True) and
-                            _get(fn, 'aiVisibleInDiffuseReflection', True)),
-        'visible_glossy': (_get(fn, 'cyclesVisibleGlossy', True) and
-                           _get(fn, 'visibleInReflections', True) and
-                           _get(fn, 'aiVisibleInSpecularReflection', True)),
-        'visible_transmission': (_get(fn, 'cyclesVisibleTransmission', True) and
-                                 _get(fn, 'visibleInRefractions', True) and
-                                 _get(fn, 'aiVisibleInSpecularTransmission', True)),
-        'visible_volume_scatter': (_get(fn, 'cyclesVisibleVolumeScatter', True) and
-                                   _get(fn, 'aiVisibleInVolume', True)),
-        'visible_shadow': _get(fn, 'cyclesVisibleShadow', True) and _get(fn, 'castsShadows', True),
-        'visible_raycast': _get(fn, 'cyclesVisibleRaycast', True),
-    }
-    for key, value in visible.items():
-        if not value:
-            settings[prefix + key] = False
-    for name, key in (('cyclesShadowCatcher', 'is_shadow_catcher'),
-                      ('cyclesCausticsCaster', 'is_caustics_caster'),
-                      ('cyclesCausticsReceiver', 'is_caustics_receiver'),
-                      ('cyclesUseAdaptiveSubdivision', 'use_adaptive_subdivision'),
-                      ('cyclesCameraCull', 'use_camera_cull'),
-                      ('cyclesDistanceCull', 'use_distance_cull')):
-        if _get(fn, name, False):
-            settings[prefix + key] = True
-    if _get(fn, 'cyclesHoldout', False) or _get(fn, 'aiMatte', False):
-        settings[prefix + 'use_holdout'] = True
-    if not _get(fn, 'cyclesUseMotionBlur', True):
-        settings[prefix + 'use_motion_blur'] = False
-    if not _get(fn, 'cyclesOutlines', True):
+    settings, others = _table_settings(fn, OBJECT, prefix)
+    if 'cyclesOutlines' in others:
         settings['primvars:karma:object:outline_enable'] = 0.0
-    for name, key, default in (('cyclesPassIndex', 'pass_id', 0),
-                               ('cyclesDielectricPriority', 'dielectric_priority', -1),
-                               ('cyclesMotionSteps', 'motion_steps', 0),
-                               ('cyclesDicingRate', 'dicing_rate', 1.0),
-                               ('cyclesAoDistance', 'ao_distance', 0.0),
-                               ('cyclesTerminatorGeometryOffset',
-                                'shadow_terminator_geometry_offset', 0.1),
-                               ('cyclesTerminatorShadingOffset',
-                                'shadow_terminator_shading_offset', 0.0),
-                               ('cyclesLightGroup', 'lightgroup', '')):
-        value = _get(fn, name, default)
-        # Plugs hold single floats: their 0.1 is not Python's.
-        if abs(value - default) > 1e-6 if isinstance(default, float) else value != default:
-            settings[prefix + key] = value
     # A group's light group is also the one of its lights.
     if fn.typeName == 'transform' and prefix + 'lightgroup' in settings:
         settings['inputs:cycles:light:lightgroup'] = settings[prefix + 'lightgroup']
