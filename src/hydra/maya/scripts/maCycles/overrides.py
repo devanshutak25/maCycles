@@ -10,19 +10,18 @@ and no per-object attributes. This module adds Cycles attributes (extension attr
 section of the Attribute Editor) to lights, shapes and transforms, reads them with the Maya light
 attributes (shadow color, emit diffuse/specular, penumbra, dropoff, area normalize) and Arnold's
 (aiExposure, aiSpread, aiCastShadows...), and sends the non-default values to hdCycles.dll with
-HdCyclesSetPrimOverrides (ctypes): a JSON object of Maya DAG paths, as mayaHydra names its prims,
-to light inputs and "primvars:cycles:object:*" primvars. The delegate applies an entry to the DAG
+HdCyclesSetPrimOverrides (delegate.py): a JSON object of Maya DAG paths, as mayaHydra names its
+prims, to light inputs and "primvars:cycles:object:*" primvars. The delegate applies an entry to the DAG
 children too (Cycles attributes of a group pass down), the nearest entry wins, and syncs the prims
 of changed entries again.
 """
 
-import ctypes
 import json
 
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import cycles_panels, defer
+from . import cycles_panels, defer, delegate
 
 LIGHT = 'light'
 OBJECT = 'object'
@@ -524,15 +523,15 @@ class _Sync(object):
         text = self.flush()
         if text == self.pushed:
             return
-        dll = delegate()
-        if not dll:
+        applied = delegate.set_prim_overrides(text)
+        if applied is None:
             # mayaHydra loads the delegate at the first draw of a Cycles viewport: try again.
             if text != '{}' and not self.retrying and not cmds.about(batch=True) and                     cycles_panels():
                 from PySide6.QtCore import QTimer
                 self.retrying = True
                 QTimer.singleShot(1000, self.retry)
             return
-        if dll.HdCyclesSetPrimOverrides(text.encode('utf-8')) < 0:
+        if not applied:
             om.MGlobal.displayWarning('Cycles: the light and object settings were not applied')
             return
         self.pushed = text
@@ -545,25 +544,6 @@ class _Sync(object):
 
 
 _sync = _Sync()
-
-
-def delegate():
-    """hdCycles.dll once mayaHydra has loaded it and it has HdCyclesSetPrimOverrides, else None."""
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-    handle = kernel32.GetModuleHandleW('hdCycles.dll')
-    if not handle:
-        return None
-    dll = ctypes.CDLL('hdCycles.dll', handle=handle)
-    if not hasattr(dll, 'HdCyclesSetPrimOverrides'):
-        if 'dll' not in _warned:
-            _warned.add('dll')
-            om.MGlobal.displayWarning('Cycles: this hdCycles.dll has no light and object '
-                                      'settings, update maCycles')
-        return None
-    dll.HdCyclesSetPrimOverrides.argtypes = [ctypes.c_char_p]
-    dll.HdCyclesSetPrimOverrides.restype = ctypes.c_int
-    return dll
 
 
 def push(refresh=True):
@@ -588,7 +568,5 @@ def shutdown():
     if not cmds.about(batch=True):
         cmds.callbacks(clearCallbacks=True, hook='AETemplateCustomContent', owner='maCycles')
     # The delegate keeps the overrides; clear them, the plug-in may be loaded again.
-    dll = delegate()
-    if dll:
-        dll.HdCyclesSetPrimOverrides(b'{}')
+    delegate.set_prim_overrides('{}')
     _sync.pushed = None

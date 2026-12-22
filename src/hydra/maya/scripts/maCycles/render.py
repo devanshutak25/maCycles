@@ -24,53 +24,13 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, final_frame, motion
-# render_frame and final_settings: part of this module's interface for scripts.
+from . import GLOBALS, delegate, final_frame, motion
+# Some of these are only here as this module's interface for scripts.
+from .delegate import progress, stop
 from .final_frame import DENOISE, SAMPLES, Cancelled, ensure_final_globals, final_settings, \
     render_frame
 
 NAME = 'cycles'
-_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float)
-
-
-# The delegate
-
-def _delegate():
-    """hdCycles.dll once mayaHydra has loaded it, else None."""
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-    handle = kernel32.GetModuleHandleW('hdCycles.dll')
-    if not handle:
-        return None
-    dll = ctypes.CDLL('hdCycles.dll', handle=handle)
-    if not hasattr(dll, 'HdCyclesSetRenderCallback'):
-        raise RuntimeError('Cycles: this hdCycles.dll cannot render final frames, update maCycles')
-    dll.HdCyclesSetRenderCallback.argtypes = [_CALLBACK]
-    if hasattr(dll, 'HdCyclesRenderPixels'):
-        dll.HdCyclesRenderPixels.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-                                             ctypes.POINTER(ctypes.c_int)]
-        dll.HdCyclesWriteImage.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int,
-                                           ctypes.c_int]
-    return dll
-
-
-def stop():
-    """Stop the Cycles render: it pauses where it is, the next draw (e.g. a viewport's) renders
-    again. False with a delegate that cannot."""
-    dll = _delegate()
-    return bool(dll and hasattr(dll, 'HdCyclesStopRender') and dll.HdCyclesStopRender())
-
-
-def progress():
-    """(state, sample, samples, progress) of the newest Cycles render: state 1 when it is done,
-    0 while it renders, -1 without a render."""
-    dll = _delegate()
-    if not dll:
-        return (-1, 0, 0, 0.0)
-    sample, samples, fraction = ctypes.c_int(), ctypes.c_int(), ctypes.c_float()
-    state = dll.HdCyclesRenderProgress(ctypes.byref(sample), ctypes.byref(samples),
-                                       ctypes.byref(fraction))
-    return (state, sample.value, samples.value, fraction.value)
 
 
 # Cameras, frames and output
@@ -172,21 +132,6 @@ def release():
     cmds.file(new=True, force=True)
 
 
-def _pixels():
-    """Cycles' color AOV as a numpy array (height, width, RGBA), rows bottom-up, linear."""
-    import numpy
-    dll = _delegate()
-    if not dll or not hasattr(dll, 'HdCyclesRenderPixels'):
-        raise RuntimeError('Cycles: this hdCycles.dll cannot write batch images, update maCycles')
-    width, height = ctypes.c_int(), ctypes.c_int()
-    dll.HdCyclesRenderPixels(None, ctypes.byref(width), ctypes.byref(height))
-    pixels = numpy.zeros((height.value, width.value, 4), numpy.float32)
-    if not pixels.size or not dll.HdCyclesRenderPixels(
-            pixels.ctypes.data, ctypes.byref(width), ctypes.byref(height)):
-        raise RuntimeError('Cycles: no image to write')
-    return pixels
-
-
 def _ocio_config():
     path = cmds.colorManagementPrefs(query=True, configFilePath=True)
     if not path or not cmds.colorManagementPrefs(query=True, cmConfigFileEnabled=True):
@@ -227,15 +172,15 @@ def write_image(path):
     profile) composites nothing into ogsRender's images; mayapy's does, but the same code writes
     them, so that both write the same."""
     import numpy
-    pixels = _pixels()
+    pixels = delegate.pixels()
+    if pixels is None:
+        raise RuntimeError('Cycles: no image to write')
     height, width = pixels.shape[:2]
     _output_transform(pixels)
     ext = os.path.splitext(path)[1].lower().lstrip('.')
     if ext == 'exr':
         # MImage fails on float EXR: the delegate's OpenImageIO writes them.
-        dll = _delegate()
-        if not dll.HdCyclesWriteImage(path.encode(), pixels.ctypes.data, width, height):
-            raise RuntimeError('Cycles: cannot write %s' % path)
+        delegate.write_image(path, pixels)
         return
     data = (numpy.clip(pixels, 0.0, 1.0) * 255.0 + 0.5).astype(numpy.uint8)
     image = om.MImage()

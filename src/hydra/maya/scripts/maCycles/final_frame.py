@@ -132,7 +132,7 @@ def render_frame(camera, width, height, report, progressive=None, **flags):
         draw = 0
         while draw < MAX_DRAWS:
             # mayaHydra loads hdCycles.dll at its first draw: set the callback before each one.
-            loaded = rendering.arm(draw > 0)
+            loaded = rendering.arm(wait=draw > 0)
             if loaded:
                 # Light and object settings, before the draw that renders.
                 overrides.push(refresh=False)

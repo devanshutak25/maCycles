@@ -17,14 +17,14 @@ material). The bake UVs go there too (HdCyclesSetBakeUVs): mayaHydra gives a mes
 set its viewport shading reads, which is none without textures.
 """
 
-import ctypes
 import os
 from functools import partial
 
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import GLOBALS, apply_setting, attr_name, defer, ensure_globals, get_setting, set_setting
+from . import (GLOBALS, apply_setting, attr_name, defer, delegate, ensure_globals, get_setting,
+               set_setting)
 
 WINDOW = 'maCyclesBake'
 # Render settings of the delegate. Only bakes set the first five.
@@ -129,28 +129,16 @@ def image_files(path, passes, tiles, shape='bake'):
 
 # The bake
 
-def _delegate():
-    from . import aovs
-    dll = aovs._dll()
-    if not dll or not hasattr(dll, 'HdCyclesSetBakeUVs'):
-        raise RuntimeError('Cycles Bake: this hdCycles.dll cannot bake to files, update maCycles')
-    dll.HdCyclesSetBakeUVs.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                                       ctypes.c_int]
-    dll.HdCyclesSetBakeUVs.restype = None
-    return dll
-
-
-def _write(dll, files, passes, tile, bits, signed_normals):
+def _write(write, files, passes, tile, bits, signed_normals):
     """The baked passes of a tile to their files."""
     exr = files[passes[0], tile].lower().endswith('.exr')
     bits16 = bits < 32 if exr else bits > 8
-    flags = 4 | (1 if bits16 else 0) | (8 if signed_normals else 0)
     folder, name = os.path.split(files[passes[0], tile])
     os.makedirs(folder or '.', exist_ok=True)
     # The delegate names the files by AOV: written next to the textures, then renamed.
     part = '%s/.maCycles_%d_<RenderPass>%s' % (folder or '.', os.getpid(),
                                                os.path.splitext(name)[1])
-    count = dll.HdCyclesWriteFinalAovs(part.encode(), flags, b'zip')
+    count = write(part, bits16, textures=True, signed_normals=signed_normals)
     for key in passes:
         baked = part.replace('<RenderPass>', AOVS.get(key, key).replace(':', '_'))
         if count <= 0 or not os.path.exists(baked):
@@ -218,14 +206,12 @@ def bake(mesh=None, passes=('combined',), path=None, size=(1024, 1024), samples=
     batch = cmds.about(batch=True)
     if batch:
         render.batch_environment()
-    dll = _delegate()
     render._prepare_scene()
     camera = cmds.listCameras(perspective=True)[0]  # A render needs one, a bake does not use it.
     prefix = '%s.imageFilePrefix' % GLOBALS
     written = []
-    dll.HdCyclesSetBakeUVs(points.ctypes.data, uvs.ctypes.data, faces.ctypes.data, len(faces))
-    dll.HdCyclesSetFinalAovs(' '.join(AOVS.get(key, key) for key in passes).encode())
-    try:
+    with delegate.bake_uvs(points, uvs, faces), \
+            delegate.final_aovs([AOVS.get(key, key) for key in passes]) as write:
         with final_frame.final_settings(camera, batch=batch, extra=settings):
             old_prefix = cmds.getAttr(prefix)
             # ogsRender writes an image: not over one of the user's.
@@ -239,12 +225,9 @@ def bake(mesh=None, passes=('combined',), path=None, size=(1024, 1024), samples=
                                                      noRenderView=True)
                     if image and os.path.exists(image):
                         os.remove(image)
-                    written += _write(dll, files, passes, tile, bits, signed_normals)
+                    written += _write(write, files, passes, tile, bits, signed_normals)
             finally:
                 cmds.setAttr(prefix, old_prefix or '', type='string')
-    finally:
-        dll.HdCyclesSetFinalAovs(None)
-        dll.HdCyclesSetBakeUVs(None, None, None, 0)
     return written
 
 
