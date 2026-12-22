@@ -16,7 +16,7 @@ import maya.cmds as cmds
 import maya.mel as mel
 
 from . import GLOBALS, RENDERER, attr_name, apply_setting, ensure_globals, restart_viewports, \
-    set_setting
+    set_setting, setting_scope
 
 WINDOW = 'maCyclesRenderSettings'
 MENU = 'maCyclesMenu'
@@ -429,17 +429,12 @@ def sync_device(*_):
 
 def sync_scene(*_):
     """Settings that follow the Maya scene."""
+    setting_scope.repair()  # First: ensure_globals makes the settings from the user's defaults.
     if not ensure_globals():
         return
     z_up = cmds.upAxis(query=True, axis=True) == 'z'
     if bool(cmds.getAttr('%s.%s' % (GLOBALS, attr_name('cycles:world:z_up')))) != z_up:
         set_setting('cycles:world:z_up', z_up)
-    # Only final renders change these (render.final_settings), and mayaHydra keeps every change
-    # as the user's default for new scenes (optionVars): an interrupted render left viewports
-    # on the final-frame path (no depth for Maya's grid, tiles).
-    for key, value in (('houdini:viewport', True), ('renderMode', '')):
-        if _exists(key) and (_value(key) or type(value)()) != value:
-            set_setting(key, value)
 
 
 # Window

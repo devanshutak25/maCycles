@@ -22,7 +22,7 @@ from contextlib import contextmanager
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import GLOBALS, OVERRIDE, attr_name, get_setting, set_setting
+from . import GLOBALS, OVERRIDE, attr_name, setting_scope
 
 ENABLE = 'maCyclesMotionBlur'
 POSITION = 'maCyclesMotionPosition'
@@ -141,33 +141,27 @@ def blur(camera, width, height, flags=None):
     deformation = int(bool(_get(DEFORMATION)))
     frame = cmds.currentTime(query=True)
     values = dict(zip(keys, (True, open_, close, motion_steps(samples), False)))
-    undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
-    cmds.undoInfo(stateWithoutFlush=False)
-    old = {key: get_setting(key) for key in values}
-    # The draws below only sync mayaHydra: no render to wait for.
-    dll.HdCyclesSetRenderCallback(_CALLBACK(0))
-    dll.HdCyclesMotionBegin()
-    try:
-        draws = 0
-        for time in sample_times(open_, close, samples):
-            cmds.currentTime(frame + time)
-            for _ in range(MAX_DRAWS):
-                draw()
-                draws += 1
-                if dll.HdCyclesMotionCapture(time, deformation) <= 0:
-                    break
-        moving = dll.HdCyclesMotionEnd(1)
-        for key, value in values.items():
-            set_setting(key, value)
-        _log('Cycles: motion blur %g..%g frames, %d moving prims (%d draws)'
-             % (open_, close, moving, draws))
-        yield
-    finally:
-        dll.HdCyclesMotionEnd(0)
-        for key, value in old.items():
-            set_setting(key, value)
-        cmds.currentTime(frame)
-        cmds.undoInfo(stateWithoutFlush=undo)
+    with setting_scope.temporary():
+        # The draws below only sync mayaHydra: no render to wait for.
+        dll.HdCyclesSetRenderCallback(_CALLBACK(0))
+        dll.HdCyclesMotionBegin()
+        try:
+            draws = 0
+            for time in sample_times(open_, close, samples):
+                cmds.currentTime(frame + time)
+                for _ in range(MAX_DRAWS):
+                    draw()
+                    draws += 1
+                    if dll.HdCyclesMotionCapture(time, deformation) <= 0:
+                        break
+            moving = dll.HdCyclesMotionEnd(1)
+            with setting_scope.temporary(values):
+                _log('Cycles: motion blur %g..%g frames, %d moving prims (%d draws)'
+                     % (open_, close, moving, draws))
+                yield
+        finally:
+            dll.HdCyclesMotionEnd(0)
+            cmds.currentTime(frame)
 
 
 def controls():

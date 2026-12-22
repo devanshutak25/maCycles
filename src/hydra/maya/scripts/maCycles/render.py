@@ -31,7 +31,7 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, OVERRIDE, ensure_globals, get_setting, motion, overrides, set_setting
+from . import GLOBALS, OVERRIDE, ensure_globals, motion, overrides, setting_scope
 
 NAME = 'cycles'
 SAMPLES = 'maCyclesFinalSamples'
@@ -98,19 +98,10 @@ def final_settings(camera, batch=False, extra=None):
     if batch and cmds.attributeQuery(attr_name(RENDER_MODE), node=GLOBALS, exists=True):
         values[RENDER_MODE] = 'batch'
     values.update(extra or {})
-    undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
-    cmds.undoInfo(stateWithoutFlush=False)
-    old = {key: get_setting(key) for key in values}
-    try:
-        for key, value in values.items():
-            set_setting(key, value)
+    with setting_scope.temporary(values):
         # The frame of the animated seed: batch mode has no timeChanged events.
         settings.sync_frame()
         yield
-    finally:
-        for key, value in old.items():
-            set_setting(key, value)
-        cmds.undoInfo(stateWithoutFlush=undo)
 
 
 # The delegate
