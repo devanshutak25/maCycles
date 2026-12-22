@@ -22,7 +22,8 @@ import json
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import cycles_panels, defer
+from . import cycles_panels
+from .watcher import Watcher
 
 LIGHT = 'light'
 OBJECT = 'object'
@@ -397,14 +398,7 @@ def scene_nodes():
 
 # Sync with the delegate
 
-def _remove(callback):
-    try:
-        om.MMessage.removeCallback(callback)
-    except RuntimeError:
-        pass
-
-
-class _Sync(object):
+class _Sync(Watcher):
     """Entries by node, kept current by attribute callbacks; DAG changes rescan the scene.
 
     shortcut: any rename, reparent, new or deleted DAG node rescans every node (about 0.1 s per
@@ -412,67 +406,43 @@ class _Sync(object):
     """
 
     def __init__(self):
-        self.callbacks = []
-        self.node_callbacks = {}
+        super(_Sync, self).__init__()
         self.entries = {}  # handle hash -> (paths, settings)
-        self.dirty = set()
-        self.rescan = False
         self.pushed = None
         self.text = '{}'
-        self.changed = True
-        self.scheduled = False
         self.retrying = False
 
-    def start(self):
-        if self.callbacks:
-            return
-        for message in (om.MSceneMessage.kAfterOpen, om.MSceneMessage.kAfterNew,
-                        om.MSceneMessage.kAfterImport, om.MSceneMessage.kAfterCreateReference,
-                        om.MSceneMessage.kAfterLoadReference,
-                        om.MSceneMessage.kAfterUnloadReference,
-                        om.MSceneMessage.kAfterRemoveReference):
-            self.callbacks.append(om.MSceneMessage.addCallback(message, self.on_rescan))
-        self.callbacks.append(om.MDGMessage.addNodeAddedCallback(self.on_rescan, 'dagNode'))
-        self.callbacks.append(om.MDGMessage.addNodeRemovedCallback(self.on_rescan, 'dagNode'))
-        self.callbacks.append(om.MDagMessage.addAllDagChangesCallback(self.on_rescan))
-        self.callbacks.append(om.MNodeMessage.addNameChangedCallback(om.MObject.kNullObj,
-                                                                     self.on_rename))
-        self.on_rescan()
+    def add_callbacks(self):
+        return [om.MDGMessage.addNodeAddedCallback(self.on_scene, 'dagNode'),
+                om.MDGMessage.addNodeRemovedCallback(self.on_scene, 'dagNode'),
+                om.MDagMessage.addAllDagChangesCallback(self.on_scene),
+                om.MNodeMessage.addNameChangedCallback(om.MObject.kNullObj, self.on_rename)]
+
+    def trigger(self, node):
+        return om.MNodeMessage.addAttributeChangedCallback(node.object(), self.on_attribute, node)
+
+    def run(self):
+        self.push()
 
     def stop(self):
-        for callback in self.callbacks + [c for _, c in self.node_callbacks.values()]:
-            _remove(callback)
-        self.callbacks = []
-        self.node_callbacks = {}
+        super(_Sync, self).stop()
         self.entries = {}
-        self.dirty.clear()
         self.text = '{}'
-        self.changed = True
-
-    def schedule(self):
-        if not self.scheduled:
-            self.scheduled = True
-            defer(self.push)
-
-    def on_rescan(self, *_):
-        self.rescan = True
-        self.changed = True
-        self.schedule()
 
     def on_rename(self, node, *_):
         if node.hasFn(om.MFn.kDagNode):
-            self.on_rescan()
+            self.on_scene()
 
     def on_attribute(self, message, plug, other, handle):
         if not message & (om.MNodeMessage.kAttributeSet | om.MNodeMessage.kConnectionMade |
                           om.MNodeMessage.kConnectionBroken):
             return
         if plug.partialName(useLongNames=True) in WATCHED and handle.isValid():
-            self.dirty.add(handle.hashCode())
-            self.changed = True
+            self.mark(handle)
             self.schedule()
 
-    def _update(self, key, obj):
+    def _update(self, obj):
+        key = om.MObjectHandle(obj).hashCode()
         settings = settings_of(obj)
         if settings:
             paths = [prim_path(p) for p in om.MDagPath.getAllPathsTo(obj)]
@@ -482,33 +452,16 @@ class _Sync(object):
 
     def flush(self):
         """Bring the entries up to date, the JSON of all entries."""
-        if not self.changed:
+        if not self.rescan and not self.dirty:
             return self.text
-        self.changed = False
+        changed = self.take_dirty()
         if self.rescan:
             self.rescan = False
-            self.dirty.clear()
             self.entries = {}
-            seen = set()
-            for obj in scene_nodes():
-                handle = om.MObjectHandle(obj)
-                key = handle.hashCode()
-                seen.add(key)
-                old = self.node_callbacks.get(key)
-                if old is None or not old[0].isValid() or old[0].object() != obj:
-                    if old is not None:
-                        _remove(old[1])
-                    self.node_callbacks[key] =(handle, om.MNodeMessage.addAttributeChangedCallback(
-                        obj, self.on_attribute, handle))
-                self._update(key, obj)
-            for key in list(self.node_callbacks):
-                if key not in seen:
-                    _remove(self.node_callbacks.pop(key)[1])
-        for key in self.dirty:
-            handle = self.node_callbacks.get(key, (None,))[0]
-            if handle is not None and handle.isValid():
-                self._update(key, handle.object())
-        self.dirty.clear()
+            changed = scene_nodes()
+            self.watch_only((obj,) for obj in changed)
+        for obj in changed:
+            self._update(obj)
         overrides = {}
         for paths, settings in self.entries.values():
             for path in paths:
@@ -518,7 +471,6 @@ class _Sync(object):
 
     def push(self, refresh=True):
         """Send the overrides to the render delegate when they changed (and it is loaded)."""
-        self.scheduled = False
         if not self.callbacks:
             return
         text = self.flush()
