@@ -24,7 +24,7 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
 from . import (GLOBALS, apply_setting, attr_name, defer, delegate, ensure_globals, get_setting,
-               set_setting)
+               set_setting, setting_scope)
 
 WINDOW = 'maCyclesBake'
 # Render settings of the delegate. Only bakes set the first five.
@@ -213,10 +213,8 @@ def bake(mesh=None, passes=('combined',), path=None, size=(1024, 1024), samples=
     with delegate.bake_uvs(points, uvs, faces), \
             delegate.final_aovs([AOVS.get(key, key) for key in passes]) as write:
         with final_frame.final_settings(camera, batch=batch, extra=settings):
-            old_prefix = cmds.getAttr(prefix)
             # ogsRender writes an image: not over one of the user's.
-            cmds.setAttr(prefix, 'maCyclesBake', type='string')
-            try:
+            with setting_scope.temporary(plugs={prefix: 'maCyclesBake'}):
                 for tile in tiles:
                     if tile != tiles[0]:
                         set_setting(UDIM, tile)
@@ -226,8 +224,6 @@ def bake(mesh=None, passes=('combined',), path=None, size=(1024, 1024), samples=
                     if image and os.path.exists(image):
                         os.remove(image)
                     written += _write(write, files, passes, tile, bits, signed_normals)
-            finally:
-                cmds.setAttr(prefix, old_prefix or '', type='string')
     return written
 
 
@@ -403,8 +399,5 @@ def show(*_):
 
 
 def reset(*_):
-    """A new scene: its meshes are others, and it renders the camera (scenes saved with a bake
-    object of the former bake preview)."""
+    """A new scene: its meshes are others."""
     _state.update(mesh='', sources=[], cage='', uv_set='')
-    if available() and get_setting(OBJECT):
-        set_setting(OBJECT, '')

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import GLOBALS, delegate
+from . import GLOBALS, delegate, setting_scope
 
 PASSES_ATTR = 'maCyclesAovs'
 FILES_ATTR = 'maCyclesAovFiles'
@@ -120,33 +120,17 @@ def image_path(camera, frame, per_pass):
     folder, prefix, frame padding) with the .exr extension. One file per pass keeps <RenderPass>
     for the delegate to replace (added to the prefix if it has none), a multi-layer EXR replaces
     it like Maya does for the beauty."""
-    plugs = {'imageFilePrefix': 'string', 'imfPluginKey': 'string', 'imageFormat': None}
-    old = {name: cmds.getAttr('%s.%s' % (GLOBALS, name)) for name in plugs}
-    prefix = old['imageFilePrefix'] or ''
+    prefix = cmds.getAttr('%s.imageFilePrefix' % GLOBALS) or ''
     if per_pass and TOKEN not in prefix:
         prefix = (prefix or '<Scene>') + '_' + TOKEN
     padding = cmds.getAttr('%s.extensionPadding' % GLOBALS)
     # shortcut: fractional frames get the integer frame number; use Maya's frame formatting if
     # sub-frame renders need AOVs.
     number = '%0*d' % (padding, int(round(frame)))
-    undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
-    cmds.undoInfo(stateWithoutFlush=False)
-    try:
-        values = {'imageFilePrefix': prefix, 'imfPluginKey': 'exr', 'imageFormat': 51}
-        for name, value in values.items():
-            if plugs[name]:
-                cmds.setAttr('%s.%s' % (GLOBALS, name), value, type=plugs[name])
-            else:
-                cmds.setAttr('%s.%s' % (GLOBALS, name), value)
+    values = {'imageFilePrefix': prefix, 'imfPluginKey': 'exr', 'imageFormat': 51}
+    with setting_scope.temporary(plugs={'%s.%s' % (GLOBALS, k): v for k, v in values.items()}):
         path = cmds.renderSettings(genericFrameImageName=number, fullPath=True,
                                    leaveUnmatchedTokens=True, camera=camera)[0]
-    finally:
-        for name, value in old.items():
-            if plugs[name]:
-                cmds.setAttr('%s.%s' % (GLOBALS, name), value or '', type=plugs[name])
-            else:
-                cmds.setAttr('%s.%s' % (GLOBALS, name), value)
-        cmds.undoInfo(stateWithoutFlush=undo)
     return path if per_pass else path.replace(TOKEN, '')
 
 
