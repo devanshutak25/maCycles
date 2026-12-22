@@ -20,13 +20,13 @@ import maya.cmds as cmds
 from . import GLOBALS, OVERRIDE, apply_setting, attr_name, cycles_panels, defer, ensure_globals, \
     overrides
 from .panels import restart_untextured, started
+from .watcher import Watcher, remove
 
 APERTURE = 'cycles:camera:aperture_size'
 FOCUS = 'cycles:camera:focal_distance'
 
 _jobs = []
 _panel_callbacks = {}
-_camera_callbacks = {}
 _state = {'last': None}
 
 
@@ -46,9 +46,22 @@ def dof(camera_path):
     return (0.0, focus)
 
 
+class _Cameras(Watcher):
+    """The cameras of the model panels, and the update after changes to them and the panels."""
+
+    def trigger(self, camera):
+        return om.MNodeMessage.addAttributeChangedCallback(camera.object(), self.schedule)
+
+    def run(self):
+        if _jobs:  # Not after shutdown: it would register callbacks again.
+            update()
+
+
+_cameras = _Cameras()
+
+
 def schedule(*_):
-    # Every change queues an update, which does nothing when nothing changed.
-    defer(update)
+    _cameras.schedule()
 
 
 def update():
@@ -84,10 +97,7 @@ def _watch_camera(path):
     # The camera attributes are on the shape, M3dView gives the transform.
     path = om.MDagPath(path)
     path.extendToShape()
-    node = path.node()
-    key = om.MObjectHandle(node).hashCode()
-    if key not in _camera_callbacks:
-        _camera_callbacks[key] = om.MNodeMessage.addAttributeChangedCallback(node, schedule)
+    _cameras.watch(path.node())
 
 
 def _watch_panels(*_):
@@ -95,7 +105,7 @@ def _watch_panels(*_):
     for panel in list(_panel_callbacks):
         if panel not in panels:
             for callback in _panel_callbacks.pop(panel):
-                _remove(callback)
+                remove(callback)
     for panel in panels - set(_panel_callbacks):
         try:
             _panel_callbacks[panel] = [
@@ -120,20 +130,11 @@ def _override_changed(panel, old, new, *_):
 
 def _camera_changed(*_):
     # Watch the new camera of the panel too.
-    defer(_watch_panels)
-
-
-def _remove(callback):
-    try:
-        om.MMessage.removeCallback(callback)
-    except RuntimeError:
-        pass
+    defer(lambda: _jobs and _watch_panels())
 
 
 def _scene_changed(*_):
-    for callback in _camera_callbacks.values():
-        _remove(callback)
-    _camera_callbacks.clear()
+    _cameras.stop()
     _state['last'] = None
     _watch_panels()
 
@@ -154,8 +155,8 @@ def shutdown():
         if cmds.scriptJob(exists=job):
             cmds.scriptJob(kill=job, force=True)
     del _jobs[:]
-    for callback in sum(_panel_callbacks.values(), []) + list(_camera_callbacks.values()):
-        _remove(callback)
+    for callback in sum(_panel_callbacks.values(), []):
+        remove(callback)
     _panel_callbacks.clear()
-    _camera_callbacks.clear()
+    _cameras.stop()
     _state['last'] = None
