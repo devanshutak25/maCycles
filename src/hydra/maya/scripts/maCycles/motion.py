@@ -15,14 +15,13 @@ frame, starting or ending at it, like Blender's Position. Cost: one scene evalua
 mayaHydra sync, no Cycles render) per Motion Sample, plus a resync of the moving prims.
 """
 
-import ctypes
 import math
 from contextlib import contextmanager
 
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import GLOBALS, OVERRIDE, attr_name, get_setting, set_setting
+from . import GLOBALS, OVERRIDE, attr_name, delegate, get_setting, set_setting
 
 ENABLE = 'maCyclesMotionBlur'
 POSITION = 'maCyclesMotionPosition'
@@ -92,16 +91,6 @@ def motion_steps(samples):
     return max(1, int(math.ceil(math.log2(max(samples - 1, 1)))))
 
 
-def _delegate():
-    from .render import _delegate as delegate
-    dll = delegate()
-    if dll is None or not hasattr(dll, 'HdCyclesMotionBegin'):
-        return None
-    dll.HdCyclesMotionCapture.argtypes = [ctypes.c_float, ctypes.c_int]
-    dll.HdCyclesMotionEnd.argtypes = [ctypes.c_int]
-    return dll
-
-
 def _log(text):
     from .render import _log as log
     if cmds.about(batch=True):
@@ -120,50 +109,47 @@ def blur(camera, width, height, flags=None):
     def draw():
         cmds.ogsRender(camera=camera, width=width, height=height, currentFrame=True, **flags)
 
-    dll = None
+    recording = None
     if close > open_:
         cmds.ogsRender(edit=True, activeRenderOverride=OVERRIDE)
-        dll = _delegate()
-        if dll is None:  # mayaHydra creates the render delegate at its first draw.
+        # mayaHydra creates the renderer at its first draw, and only scenes that exist when the
+        # recording begins are recorded. The DLL can be loaded without one (AOVs, a new scene).
+        if delegate.progress()[0] < 0:
             draw()
-            dll = _delegate()
+        recording = delegate.motion()
     keys = ('cycles:integrator:motion_blur', 'shutter:open', 'shutter:close',
             'cycles:motion_steps', 'disableMotionBlur')
-    if dll is None or not all(cmds.attributeQuery(attr_name(k), node=GLOBALS, exists=True)
-                              for k in keys):
+    if recording is None or not all(cmds.attributeQuery(attr_name(k), node=GLOBALS, exists=True)
+                                    for k in keys):
         if close > open_:
             om.MGlobal.displayWarning('Cycles: this hdCycles.dll has no motion blur for Maya, '
                                       'update maCycles')
         yield
         return
-    from .render import _CALLBACK
     samples = _get(SAMPLES)
-    deformation = int(bool(_get(DEFORMATION)))
+    deformation = bool(_get(DEFORMATION))
     frame = cmds.currentTime(query=True)
     values = dict(zip(keys, (True, open_, close, motion_steps(samples), False)))
     undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
     cmds.undoInfo(stateWithoutFlush=False)
     old = {key: get_setting(key) for key in values}
-    # The draws below only sync mayaHydra: no render to wait for.
-    dll.HdCyclesSetRenderCallback(_CALLBACK(0))
-    dll.HdCyclesMotionBegin()
     try:
-        draws = 0
-        for time in sample_times(open_, close, samples):
-            cmds.currentTime(frame + time)
-            for _ in range(MAX_DRAWS):
-                draw()
-                draws += 1
-                if dll.HdCyclesMotionCapture(time, deformation) <= 0:
-                    break
-        moving = dll.HdCyclesMotionEnd(1)
-        for key, value in values.items():
-            set_setting(key, value)
-        _log('Cycles: motion blur %g..%g frames, %d moving prims (%d draws)'
-             % (open_, close, moving, draws))
-        yield
+        with recording as motion:
+            draws = 0
+            for time in sample_times(open_, close, samples):
+                cmds.currentTime(frame + time)
+                for _ in range(MAX_DRAWS):
+                    draw()
+                    draws += 1
+                    if motion.capture(time, deformation) <= 0:
+                        break
+            moving = motion.use()
+            for key, value in values.items():
+                set_setting(key, value)
+            _log('Cycles: motion blur %g..%g frames, %d moving prims (%d draws)'
+                 % (open_, close, moving, draws))
+            yield
     finally:
-        dll.HdCyclesMotionEnd(0)
         for key, value in old.items():
             set_setting(key, value)
         cmds.currentTime(frame)
