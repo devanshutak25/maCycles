@@ -22,7 +22,8 @@ from xml.sax.saxutils import quoteattr
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import defer, nodes, script
+from . import nodes, script
+from .watcher import Watcher
 
 DOC_ATTR = 'renderDocument'
 SYNC_VAR = 'maCyclesMaterialSync'
@@ -1778,86 +1779,41 @@ def surface_shaders():
     return shaders
 
 
-class _Sync(object):
-    def __init__(self):
-        self.callbacks = []
-        self.shader_callbacks = {}
-        self.dirty = set()
-        self.rescan = False
+class _Sync(Watcher):
+    def add_callbacks(self):
+        return [om.MDGMessage.addConnectionCallback(self.on_connection)]
 
-    def start(self):
-        if self.callbacks:
-            return
-        for message in (om.MSceneMessage.kAfterOpen, om.MSceneMessage.kAfterNew,
-                        om.MSceneMessage.kAfterImport, om.MSceneMessage.kAfterCreateReference,
-                        om.MSceneMessage.kAfterLoadReference):
-            self.callbacks.append(om.MSceneMessage.addCallback(message, self.on_scene))
-        self.callbacks.append(om.MDGMessage.addConnectionCallback(self.on_connection))
-        self.on_scene()
-
-    def stop(self):
-        for callback in self.callbacks + [c for _, c in self.shader_callbacks.values()]:
-            try:
-                om.MMessage.removeCallback(callback)
-            except RuntimeError:
-                pass
-        self.callbacks = []
-        self.shader_callbacks = {}
-        self.dirty.clear()
-
-    def schedule(self):
-        # Every change queues a flush, which does nothing when nothing is dirty.
-        defer(self.flush)
-
-    def on_scene(self, *_):
-        self.rescan = True
-        self.schedule()
+    def trigger(self, node, shader):
+        # Dirty propagation brings the changes of the whole upstream network here.
+        return om.MNodeMessage.addNodeDirtyPlugCallback(node.object(), self.on_dirty, shader)
 
     def on_connection(self, src, dst, made, *_):
         # Shaders assigned or replaced; connections into tracked shaders dirty them.
         if dst.node().apiType() == om.MFn.kShadingEngine:
-            self.rescan = True
-            self.schedule()
+            self.on_scene()
 
     def on_dirty(self, node, plug, shader):
         if plug.partialName(useLongNames=True) == DOC_ATTR or not shader.isValid():
             return
-        self.dirty.add(om.MFnDependencyNode(shader.object()).name())
+        self.mark(shader)
         self.schedule()
 
-    def flush(self):
+    def run(self):
         if not self.callbacks:
             return
         if self.rescan:
             self.rescan = False
             # The shaders, and the volume and displacement shaders of their shading groups (in
-            # the documents of Cycles shaders): (node, shader) -> node.
-            handles = {}
+            # the documents of Cycles shaders): (node, shader).
+            items = []
             for shader in surface_shaders():
                 shader_obj = _mobject(shader)
-                for node in [shader] + terminal_nodes(shader):
-                    obj = _mobject(node)
-                    handles[(om.MObjectHandle(obj).hashCode(),
-                             om.MObjectHandle(shader_obj).hashCode())] = (obj, shader_obj)
-            for key in list(self.shader_callbacks):
-                handle, callback = self.shader_callbacks[key]
-                if key not in handles or not handle.isValid():
-                    try:
-                        om.MMessage.removeCallback(callback)
-                    except RuntimeError:
-                        pass
-                    del self.shader_callbacks[key]
-            for key, (obj, shader_obj) in handles.items():
-                if key not in self.shader_callbacks:
-                    # Dirty propagation brings the changes of the whole upstream network here.
-                    callback = om.MNodeMessage.addNodeDirtyPlugCallback(
-                        obj, self.on_dirty, om.MObjectHandle(shader_obj))
-                    self.shader_callbacks[key] = (om.MObjectHandle(obj), callback)
-                    self.dirty.add(om.MFnDependencyNode(shader_obj).name())
-        dirty, self.dirty = self.dirty, set()
-        for shader in dirty:
-            if not cmds.objExists(shader):
-                continue
+                items += [(_mobject(node), shader_obj)
+                          for node in [shader] + terminal_nodes(shader)]
+            for _, shader in self.watch_only(items):
+                self.mark(shader)
+        for obj in self.take_dirty():
+            shader = om.MFnDependencyNode(obj).name()
             try:
                 write(shader, document(shader))
             except Exception as e:  # Keep the other shaders going.

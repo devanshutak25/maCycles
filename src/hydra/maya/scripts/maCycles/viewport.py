@@ -16,19 +16,18 @@ mayaHydra's scene), as the cycles:camera render settings.
 import maya.api.OpenMaya as om
 import maya.api.OpenMayaUI as omui
 import maya.cmds as cmds
-from PySide6.QtCore import QTimer
 
 from . import GLOBALS, OVERRIDE, apply_setting, attr_name, cycles_panels, defer, ensure_globals, \
-    overrides, restart_viewports
+    overrides
+from .panels import restart_untextured, started
+from .watcher import Watcher, remove
 
 APERTURE = 'cycles:camera:aperture_size'
 FOCUS = 'cycles:camera:focal_distance'
 
 _jobs = []
 _panel_callbacks = {}
-_camera_callbacks = {}
 _state = {'last': None}
-_restarting = set()
 
 
 def dof(camera_path):
@@ -47,9 +46,22 @@ def dof(camera_path):
     return (0.0, focus)
 
 
+class _Cameras(Watcher):
+    """The cameras of the model panels, and the update after changes to them and the panels."""
+
+    def trigger(self, camera):
+        return om.MNodeMessage.addAttributeChangedCallback(camera.object(), self.schedule)
+
+    def run(self):
+        if _jobs:  # Not after shutdown: it would register callbacks again.
+            update()
+
+
+_cameras = _Cameras()
+
+
 def schedule(*_):
-    # Every change queues an update, which does nothing when nothing changed.
-    defer(update)
+    _cameras.schedule()
 
 
 def update():
@@ -58,13 +70,7 @@ def update():
         return
     # The light and object settings, once the panel's render delegate is loaded.
     overrides.push()
-    untextured = [p for p in panels if not cmds.modelEditor(p, query=True, displayTextures=True)]
-    if untextured:
-        # mayaHydra keeps the render items without UVs when textures are turned on while it
-        # renders, next to the new ones, and Cycles renders both: start again with textures.
-        for panel in untextured:
-            cmds.modelEditor(panel, edit=True, displayTextures=True)
-        restart_viewports(untextured)
+    if restart_untextured():
         return
 
     focus = cmds.getPanel(withFocus=True)
@@ -91,10 +97,7 @@ def _watch_camera(path):
     # The camera attributes are on the shape, M3dView gives the transform.
     path = om.MDagPath(path)
     path.extendToShape()
-    node = path.node()
-    key = om.MObjectHandle(node).hashCode()
-    if key not in _camera_callbacks:
-        _camera_callbacks[key] = om.MNodeMessage.addAttributeChangedCallback(node, schedule)
+    _cameras.watch(path.node())
 
 
 def _watch_panels(*_):
@@ -102,7 +105,7 @@ def _watch_panels(*_):
     for panel in list(_panel_callbacks):
         if panel not in panels:
             for callback in _panel_callbacks.pop(panel):
-                _remove(callback)
+                remove(callback)
     for panel in panels - set(_panel_callbacks):
         try:
             _panel_callbacks[panel] = [
@@ -121,38 +124,17 @@ def _watch_panels(*_):
 
 def _override_changed(panel, old, new, *_):
     schedule()
-    if new == OVERRIDE and panel not in _restarting:
-        # Maya loads file textures in the background and only then gives their meshes UVs, which
-        # mayaHydra misses outside of topology changes: start once more when they are loaded.
-        # shortcut: a fixed delay, find a texture loading event if 3 s is not enough.
-        QTimer.singleShot(3000, lambda: _refresh_uvs(panel))
-
-
-def _refresh_uvs(panel):
-    if panel not in cycles_panels() or not cmds.ls(type=('file', 'aiImage')):
-        return
-    _restarting.add(panel)
-    restart_viewports([panel])
-    # After the restart, which is deferred too.
-    defer(lambda: defer(lambda: _restarting.discard(panel)))
+    if new == OVERRIDE:
+        started(panel)
 
 
 def _camera_changed(*_):
     # Watch the new camera of the panel too.
-    defer(_watch_panels)
-
-
-def _remove(callback):
-    try:
-        om.MMessage.removeCallback(callback)
-    except RuntimeError:
-        pass
+    defer(lambda: _jobs and _watch_panels())
 
 
 def _scene_changed(*_):
-    for callback in _camera_callbacks.values():
-        _remove(callback)
-    _camera_callbacks.clear()
+    _cameras.stop()
     _state['last'] = None
     _watch_panels()
 
@@ -173,8 +155,8 @@ def shutdown():
         if cmds.scriptJob(exists=job):
             cmds.scriptJob(kill=job, force=True)
     del _jobs[:]
-    for callback in sum(_panel_callbacks.values(), []) + list(_camera_callbacks.values()):
-        _remove(callback)
+    for callback in sum(_panel_callbacks.values(), []):
+        remove(callback)
     _panel_callbacks.clear()
-    _camera_callbacks.clear()
+    _cameras.stop()
     _state['last'] = None
