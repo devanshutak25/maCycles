@@ -14,7 +14,7 @@ import math
 
 import maya.cmds as cmds
 
-from . import ensure_globals, get_setting, overrides, set_setting
+from . import ensure_globals, get_setting, overrides, set_setting, setting_scope
 
 WINDOW = 'maCyclesLightMixer'
 ENABLE = 'cycles:viewport_light_mix'
@@ -54,12 +54,8 @@ def light_groups():
 
 def _set(key, value):
     """Not in the undo queue: a drag would fill it, and undo does not reach the delegate."""
-    undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
-    cmds.undoInfo(stateWithoutFlush=False)
-    try:
+    with setting_scope.temporary():
         set_setting(key, value)
-    finally:
-        cmds.undoInfo(stateWithoutFlush=undo)
     cmds.refresh()
 
 

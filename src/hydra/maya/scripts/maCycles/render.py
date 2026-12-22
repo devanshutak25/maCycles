@@ -9,15 +9,8 @@ materials, lights, world and render settings), offscreen with ogsRender and maya
 render override, which also works in batch mode without a display. Maya's renderer "cycles" (Render
 Settings "Render Using", the Render buttons, `Render -r cycles`) calls the procedures below.
 
-ogsRender draws once, while Cycles renders in its own thread: hdCycles.dll exports two functions
-for hosts like this one (delegate.py). HdCyclesSetRenderCallback makes a draw render to
-completion, calling back with the progress (which can cancel), and HdCyclesRenderProgress tells
-whether the frame is done or needs another draw (a resync after the first sync of a scene).
-In the GUI a draw returns every second or so (a slice), so ogsRender shows the image while Cycles
-renders; HdCyclesStopRender stops Cycles when the render is cancelled (Esc). Batch renders write
-the color AOV themselves (HdCyclesRenderPixels), since mayabatch's OpenGL context composites
-nothing. Final renders use the final sample count and denoising of the Cycles render settings, and
-the depth of field of the render camera.
+final_frame.py renders the frames. Batch renders write the color AOV themselves
+(delegate.pixels), since mayabatch's OpenGL context composites nothing.
 """
 
 import ctypes
@@ -31,146 +24,13 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import (GLOBALS, OVERRIDE, delegate, ensure_globals, get_setting, motion, overrides,
-               set_setting)
+from . import GLOBALS, delegate, final_frame, motion
+# Some of these are only here as this module's interface for scripts.
 from .delegate import progress, stop
+from .final_frame import DENOISE, SAMPLES, Cancelled, ensure_final_globals, final_settings, \
+    render_frame
 
 NAME = 'cycles'
-SAMPLES = 'maCyclesFinalSamples'
-DENOISE = 'maCyclesFinalDenoise'
-VIEWPORT = 'houdini:viewport'
-# Background session for batch renders (a delegate setting of new sessions only).
-RENDER_MODE = 'renderMode'
-# Draws of one frame before giving up (render_frame).
-MAX_DRAWS = 6
-# Progressive GUI renders: the first image after this many seconds, then slices of a tenth of the
-# time rendered so far (an ogsRender costs about 0.1 s), at most MAX_SLICE.
-MIN_SLICE = 0.5
-MAX_SLICE = 5.0
-
-
-class Cancelled(Exception):
-    pass
-
-
-# Final render settings
-
-def ensure_final_globals():
-    """The final sample count and denoising, attributes of defaultRenderGlobals (saved with the
-    scene, like mayaHydra's render settings)."""
-    if not cmds.attributeQuery(SAMPLES, node=GLOBALS, exists=True):
-        cmds.addAttr(GLOBALS, longName=SAMPLES, niceName='Final Samples', attributeType='long',
-                     minValue=1, softMaxValue=4096, defaultValue=256)
-    if not cmds.attributeQuery(DENOISE, node=GLOBALS, exists=True):
-        cmds.addAttr(GLOBALS, longName=DENOISE, niceName='Final Denoise', attributeType='bool',
-                     defaultValue=True)
-
-
-def _camera_dof(camera):
-    from .viewport import dof
-    selection = om.MSelectionList()
-    selection.add(camera)
-    path = selection.getDagPath(0)
-    path.extendToShape()
-    return dof(path)
-
-
-@contextmanager
-def final_settings(camera, batch=False, extra=None):
-    """Final samples, denoising and the render camera's depth of field for the delegate, and its
-    final-frame path (houdini:viewport off: tiles, denoising at the end, final adaptive sampling
-    and denoiser settings), the viewport settings again afterwards. Not in the undo queue.
-    batch: a background session (renderMode batch), which only applies to a new delegate.
-    extra: more settings, or other values for these (bake.py)."""
-    if not ensure_globals():
-        raise RuntimeError('Cycles: mayaHydra is not loaded')
-    ensure_final_globals()
-    aperture, focus = _camera_dof(camera)
-    values = {
-        'cycles:samples': cmds.getAttr('%s.%s' % (GLOBALS, SAMPLES)),
-        'cycles:integrator:use_denoise': bool(cmds.getAttr('%s.%s' % (GLOBALS, DENOISE))),
-        'cycles:camera:aperture_size': aperture,
-        'cycles:camera:focal_distance': focus,
-    }
-    from . import attr_name, settings
-    if cmds.attributeQuery(attr_name(VIEWPORT), node=GLOBALS, exists=True):
-        values[VIEWPORT] = False
-    if batch and cmds.attributeQuery(attr_name(RENDER_MODE), node=GLOBALS, exists=True):
-        values[RENDER_MODE] = 'batch'
-    values.update(extra or {})
-    undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
-    cmds.undoInfo(stateWithoutFlush=False)
-    old = {key: get_setting(key) for key in values}
-    try:
-        for key, value in values.items():
-            set_setting(key, value)
-        # The frame of the animated seed: batch mode has no timeChanged events.
-        settings.sync_frame()
-        yield
-    finally:
-        for key, value in old.items():
-            set_setting(key, value)
-        cmds.undoInfo(stateWithoutFlush=undo)
-
-
-def render_frame(camera, width, height, report, progressive=None, **flags):
-    """Render the current frame with ogsRender until Cycles is done, return the image path.
-
-    report(sample, samples, fraction) is called about every 0.1 s while Cycles renders and
-    returns True to cancel: Cycles stops and Cancelled is raised. flags go to ogsRender (layer,
-    noRenderView).
-
-    progressive(path): draws also return while Cycles renders (slices); ogsRender writes and shows
-    the image so far, then this is called and the next draw waits again.
-
-    mayaHydra applies some changes one draw late (a new camera, a new frame): a draw that
-    rendered is followed by another one, until a draw finds the render done and unchanged. The
-    first draw does not wait, so that the late changes come before the render that waits.
-    """
-    state = {'cancelled': False, 'rendered': False, 'sliced': False, 'until': 0.0}
-    start = time.time()
-
-    def callback(sample, samples, fraction):
-        state['rendered'] = True
-        try:
-            if report(sample, samples, fraction):
-                state['cancelled'] = True
-        except Exception as e:  # Exceptions cannot cross the delegate.
-            om.MGlobal.displayWarning('Cycles: %s' % e)
-            state['cancelled'] = True
-        if state['cancelled']:
-            return 1
-        if progressive and time.time() > state['until']:
-            state['sliced'] = True  # Stop waiting, Cycles renders on.
-            return 1
-        return 0
-
-    cmds.ogsRender(edit=True, activeRenderOverride=OVERRIDE)
-    path = None
-    with delegate.rendering(callback) as rendering:
-        draw = 0
-        while draw < MAX_DRAWS:
-            # mayaHydra loads hdCycles.dll at its first draw: set the callback before each one.
-            armed = rendering.arm(wait=draw > 0)
-            if armed:
-                # Light and object settings, before the draw that renders.
-                overrides.push(refresh=False)
-            state['rendered'] = state['sliced'] = False
-            state['until'] = time.time() + min(MAX_SLICE,
-                                               max(MIN_SLICE, 0.1 * (time.time() - start)))
-            path = cmds.ogsRender(camera=camera, width=width, height=height, currentFrame=True,
-                                  **flags)
-            if state['cancelled']:
-                stop()
-                raise Cancelled()
-            if state['sliced']:
-                progressive(path)
-                continue  # The same render goes on: not another draw.
-            if draw and armed and not state['rendered'] and progress()[0] == 1:
-                return path
-            draw += 1
-        om.MGlobal.displayWarning('Cycles: the render of %s did not finish' % camera)
-        return path
 
 
 # Cameras, frames and output
@@ -242,29 +102,23 @@ def batch_render(option=None):
         raise RuntimeError('Cycles: no renderable camera')
     width, height = resolution()
     flags = {'layer': layer} if layer else {}
-    from . import aovs
-    with aovs.final_aovs() as write_aovs:
-        for frame in frames():
-            cmds.currentTime(frame)
-            for camera in cameras:
-                start = time.time()
-                last = [start]
 
-                def report(sample, samples, fraction):
-                    if time.time() - last[0] > 5.0:
-                        last[0] = time.time()
-                        _log('Cycles: frame %g %s: sample %d/%d' % (frame, camera, sample,
-                                                                    samples))
-                    return False
+    def render_image(frame, camera):
+        start = time.time()
+        last = [start]
 
-                with final_settings(camera, batch=True), \
-                        motion.blur(camera, width, height, flags):
-                    path = render_frame(camera, width, height, report, **flags)
-                    write_image(path)
-                _log('Cycles: frame %g %s: %s (%.1f s)' % (frame, camera, path,
-                                                          time.time() - start))
-                for aov_path in write_aovs(camera, frame):
-                    _log('Cycles: frame %g %s: AOVs %s' % (frame, camera, aov_path))
+        def report(sample, samples, fraction):
+            if time.time() - last[0] > 5.0:
+                last[0] = time.time()
+                _log('Cycles: frame %g %s: sample %d/%d' % (frame, camera, sample, samples))
+            return False
+
+        path = final_frame.render(camera, width, height, report, write=write_image, batch=True,
+                                  **flags)
+        _log('Cycles: frame %g %s: %s (%.1f s)' % (frame, camera, path, time.time() - start))
+
+    # The time stays at the last frame: going back would evaluate the scene once more per layer.
+    final_frame.render_frames(frames(), cameras, render_image, _log, restore_time=False)
 
 
 def _log(text):
@@ -425,8 +279,7 @@ def _gui_render(camera, width, height, status):
                 hook(path)
 
         try:
-            with final_settings(camera), motion.blur(camera, width, height):
-                path = render_frame(camera, width, height, report, progressive)
+            path = final_frame.render(camera, width, height, report, progressive)
         except Cancelled:
             _caption(caption[0] + '  (stopped)')
             raise
@@ -467,23 +320,16 @@ def render_sequence(*_):
     _prepare_scene()
     cameras = renderable_cameras() or [current_camera()]
     width, height = resolution()
-    current = cmds.currentTime(query=True)
     mel.eval('RenderViewWindow')
-    from . import aovs
+
+    def render_image(frame, camera):
+        path = _keep(_gui_render(camera, width, height, 'Cycles frame %g' % frame))
+        om.MGlobal.displayInfo('Cycles: frame %g %s: %s' % (frame, camera, path))
+
     try:
-        with aovs.final_aovs() as write_aovs:
-            for frame in frames():
-                cmds.currentTime(frame)
-                for camera in cameras:
-                    path = _keep(_gui_render(camera, width, height, 'Cycles frame %g' % frame))
-                    om.MGlobal.displayInfo('Cycles: frame %g %s: %s' % (frame, camera, path))
-                    for aov_path in write_aovs(camera, frame):
-                        om.MGlobal.displayInfo('Cycles: frame %g %s: AOVs %s'
-                                               % (frame, camera, aov_path))
+        final_frame.render_frames(frames(), cameras, render_image, om.MGlobal.displayInfo)
     except Cancelled:
         om.MGlobal.displayWarning('Cycles: render cancelled')
-    finally:
-        cmds.currentTime(current)
 
 
 def _keep(path):

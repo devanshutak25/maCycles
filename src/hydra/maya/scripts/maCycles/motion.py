@@ -21,7 +21,7 @@ from contextlib import contextmanager
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import GLOBALS, OVERRIDE, attr_name, delegate, get_setting, set_setting
+from . import GLOBALS, OVERRIDE, attr_name, delegate, setting_scope
 
 ENABLE = 'maCyclesMotionBlur'
 POSITION = 'maCyclesMotionPosition'
@@ -130,30 +130,24 @@ def blur(camera, width, height, flags=None):
     deformation = bool(_get(DEFORMATION))
     frame = cmds.currentTime(query=True)
     values = dict(zip(keys, (True, open_, close, motion_steps(samples), False)))
-    undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
-    cmds.undoInfo(stateWithoutFlush=False)
-    old = {key: get_setting(key) for key in values}
-    try:
-        with recording as motion:
-            draws = 0
-            for time in sample_times(open_, close, samples):
-                cmds.currentTime(frame + time)
-                for _ in range(MAX_DRAWS):
-                    draw()
-                    draws += 1
-                    if motion.capture(time, deformation) <= 0:
-                        break
-            moving = motion.use()
-            for key, value in values.items():
-                set_setting(key, value)
-            _log('Cycles: motion blur %g..%g frames, %d moving prims (%d draws)'
-                 % (open_, close, moving, draws))
-            yield
-    finally:
-        for key, value in old.items():
-            set_setting(key, value)
-        cmds.currentTime(frame)
-        cmds.undoInfo(stateWithoutFlush=undo)
+    with setting_scope.temporary():
+        try:
+            with recording as motion:
+                draws = 0
+                for time in sample_times(open_, close, samples):
+                    cmds.currentTime(frame + time)
+                    for _ in range(MAX_DRAWS):
+                        draw()
+                        draws += 1
+                        if motion.capture(time, deformation) <= 0:
+                            break
+                moving = motion.use()
+                with setting_scope.temporary(values):
+                    _log('Cycles: motion blur %g..%g frames, %d moving prims (%d draws)'
+                         % (open_, close, moving, draws))
+                    yield
+        finally:
+            cmds.currentTime(frame)
 
 
 def controls():
