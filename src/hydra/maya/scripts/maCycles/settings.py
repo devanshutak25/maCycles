@@ -672,7 +672,7 @@ def startup():
 
 
 def shutdown():
-    for job in _jobs:
+    for job in filter(None, _jobs):  # scriptJob returns None in batch mode.
         if cmds.scriptJob(exists=job):
             cmds.scriptJob(kill=job, force=True)
     del _jobs[:]
