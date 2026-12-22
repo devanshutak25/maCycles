@@ -8,6 +8,7 @@
 #include "hydra/camera.h"
 #include "hydra/final_aovs.h"
 #include "hydra/geometry.h"
+#include "hydra/maya_scene_index.h"
 #include "hydra/output_driver.h"
 #include "hydra/render_buffer.h"
 #include "hydra/render_delegate.h"

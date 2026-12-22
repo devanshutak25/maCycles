@@ -5,7 +5,7 @@
 
 #include "hydra/util.h"
 #include "hydra/material.h"
-#include "hydra/resync_scene_index.h"
+#include "hydra/maya_scene_index.h"
 #include "hydra/si_observer.h"
 #include "kernel/types.h"
 #include "scene/attribute.h"

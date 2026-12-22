@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/bake.h"
+#include "hydra/maya_scene_index.h"
 #include "scene/attribute.h"
 #include "scene/bake.h"
 #include "scene/geometry.h"
@@ -46,20 +47,6 @@ std::string UsdPrimPath(const std::string &path)
     result.erase(at, result.find('/', at + 1) - at);
   }
   return result;
-}
-
-bool IsMayaPrimOf(const std::string &primPath, const std::string &dagPath)
-{
-  /* "/<delegate>/rprims<DAG path>/<render item>" */
-  static const std::string kind = "/rprims";
-  const size_t at = primPath.find('/', 1);
-  if (dagPath.empty() || at == std::string::npos || primPath.compare(at, kind.size(), kind) != 0) {
-    return false;
-  }
-  const size_t begin = at + kind.size();
-  const size_t end = begin + dagPath.size();
-  return primPath.compare(begin, dagPath.size(), dagPath) == 0 &&
-         (primPath.size() == end || primPath[end] == '/');
 }
 
 bool IsBakeTarget(const BakeSettings &bake, const std::string &primPath)
