@@ -7,6 +7,7 @@
 #include "hydra/implicit_mesh.h"
 #ifdef WITH_HYDRA_MAYA
 #  include "hydra/maya_index_guard.h"
+#  include "hydra/maya_scene_index.h"
 #endif
 #include "hydra/mesh_light.h"
 #include "hydra/motion_capture_scene_index.h"
@@ -243,8 +244,14 @@ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
       [](const std::string & /*renderInstanceId*/,
          const HdSceneIndexBaseRefPtr &inputScene,
          const HdContainerDataSourceHandle & /*inputArgs*/) -> HdSceneIndexBaseRefPtr {
-        return HD_CYCLES_NS::HdCyclesRetypeSceneIndex::New(
-            HD_CYCLES_NS::HdCyclesResyncSceneIndex::New(inputScene));
+        HdSceneIndexBaseRefPtr sceneIndex = HD_CYCLES_NS::HdCyclesResyncSceneIndex::New(
+            inputScene);
+#ifdef WITH_HYDRA_MAYA
+        /* After the resync scene index, whose light filters and fields do not see the prim
+         * overrides, before the rename: it looks for materials and lights. */
+        sceneIndex = HD_CYCLES_NS::HdCyclesMayaSceneIndex::New(sceneIndex);
+#endif
+        return HD_CYCLES_NS::HdCyclesRetypeSceneIndex::New(sceneIndex);
       },
       nullptr,
       1000,

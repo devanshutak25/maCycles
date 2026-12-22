@@ -89,9 +89,6 @@ std::string UsdPrimPath(const std::string &path);
 /* Whether a mesh prim is (part of) the bake target, or a prototype or render item of it. */
 bool IsBakeTarget(const BakeSettings &bake, const std::string &primPath);
 
-/* Whether a prim is a mayaHydra prim at or below a Maya DAG path. */
-bool IsMayaPrimOf(const std::string &primPath, const std::string &dagPath);
-
 /* The UVs the host gave for the bake target (HdCyclesSetBakeUVs) into a triangle mesh with these
  * Hydra points, for the bake: as its UV map when it has none, else as an attribute that bakes
  * prefer, unless they are the mesh's UV map. Without host UVs only removes them. */
