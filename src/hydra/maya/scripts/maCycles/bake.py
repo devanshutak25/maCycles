@@ -8,8 +8,8 @@
     maCycles.bake.bake('ball', passes=('albedo', 'normal'), path='D:/tex/ball_<Pass>.png',
                        size=(2048, 2048), samples=64)
 
-in Maya, mayapy and batch scripts. A bake is a final render (render.py) of the UV space of the mesh
-instead of the camera's view, offscreen: the passes are final AOVs of the delegate (aovs.py),
+in Maya, mayapy and batch scripts. A bake is a final render (final_frame.py) of the UV space of the
+mesh instead of the camera's view, offscreen: the passes are final AOVs of the delegate (aovs.py),
 which converts them (normal space, margin) and writes a texture file each.
 
 The meshes go to the delegate by their DAG paths, which cover every render item of a shape (one per
@@ -174,7 +174,7 @@ def bake(mesh=None, passes=('combined',), path=None, size=(1024, 1024), samples=
     8, 16 or 32 per channel (OpenEXR: 16 or 32-bit floats, other formats: up to 16); colors are
     sRGB encoded but in OpenEXR. report(sample, samples, fraction) returns True to cancel
     (render.Cancelled)."""
-    from . import render
+    from . import final_frame, render
     passes = list(dict.fromkeys([passes] if isinstance(passes, str) else passes))
     if not passes:
         raise RuntimeError('Cycles Bake: no passes')
@@ -226,7 +226,7 @@ def bake(mesh=None, passes=('combined',), path=None, size=(1024, 1024), samples=
     dll.HdCyclesSetBakeUVs(points.ctypes.data, uvs.ctypes.data, faces.ctypes.data, len(faces))
     dll.HdCyclesSetFinalAovs(' '.join(AOVS.get(key, key) for key in passes).encode())
     try:
-        with render.final_settings(camera, batch=batch, extra=settings):
+        with final_frame.final_settings(camera, batch=batch, extra=settings):
             old_prefix = cmds.getAttr(prefix)
             # ogsRender writes an image: not over one of the user's.
             cmds.setAttr(prefix, 'maCyclesBake', type='string')
@@ -234,8 +234,9 @@ def bake(mesh=None, passes=('combined',), path=None, size=(1024, 1024), samples=
                 for tile in tiles:
                     if tile != tiles[0]:
                         set_setting(UDIM, tile)
-                    image = render.render_frame(camera, width, height,
-                                                report or (lambda *_: False), noRenderView=True)
+                    image = final_frame.render_frame(camera, width, height,
+                                                     report or (lambda *_: False),
+                                                     noRenderView=True)
                     if image and os.path.exists(image):
                         os.remove(image)
                     written += _write(dll, files, passes, tile, bits, signed_normals)
