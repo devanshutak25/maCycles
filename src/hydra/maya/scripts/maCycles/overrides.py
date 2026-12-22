@@ -22,7 +22,8 @@ import json
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import cycles_panels, defer
+from . import defer
+from .panels import retry
 
 LIGHT = 'light'
 OBJECT = 'object'
@@ -421,7 +422,6 @@ class _Sync(object):
         self.text = '{}'
         self.changed = True
         self.scheduled = False
-        self.retrying = False
 
     def start(self):
         if self.callbacks:
@@ -527,10 +527,8 @@ class _Sync(object):
         dll = delegate()
         if not dll:
             # mayaHydra loads the delegate at the first draw of a Cycles viewport: try again.
-            if text != '{}' and not self.retrying and not cmds.about(batch=True) and                     cycles_panels():
-                from PySide6.QtCore import QTimer
-                self.retrying = True
-                QTimer.singleShot(1000, self.retry)
+            if text != '{}':
+                retry(self.push)
             return
         if dll.HdCyclesSetPrimOverrides(text.encode('utf-8')) < 0:
             om.MGlobal.displayWarning('Cycles: the light and object settings were not applied')
@@ -538,10 +536,6 @@ class _Sync(object):
         self.pushed = text
         if refresh and not cmds.about(batch=True):
             cmds.refresh()
-
-    def retry(self):
-        self.retrying = False
-        self.push()
 
 
 _sync = _Sync()
