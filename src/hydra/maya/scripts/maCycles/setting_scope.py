@@ -7,8 +7,8 @@
 temporary() puts the old values back at its end. A Maya that dies inside it cannot, and the values
 can outlive it in two places, each with a record of the old ones written beside them: the scene
 (saved meanwhile, or by Maya's crash recovery) in its fileInfo, and the user's defaults for new
-scenes, which mayaHydra makes of every setting change, in an optionVar (optionVars reach
-userPrefs.mel at a normal exit or with savePrefs only). repair() reads the records.
+scenes, which mayaHydra makes of every setting change, in an optionVar (both reach userPrefs.mel
+only when Maya's interface saves its preferences or exits normally). repair() reads the records.
 """
 
 import ctypes
@@ -145,6 +145,9 @@ def repair():
         if _started(scope['process'][0]) == scope['process'][1]:
             alive.insert(0, scope)
         else:
+            if not cmds.file(query=True, sceneName=True) and ensure_globals():
+                # A new scene: mayaHydra made its settings from the defaults when it was loaded.
+                _restore({k: v for k, v in scope['values'].items() if not _is_plug(k)}, _set)
             _restore(scope['defaults'], _set_default)
     scene = _read((cmds.fileInfo(RECORD, query=True) or [''])[0])
     if not ensure_globals():  # The records stay for later.
