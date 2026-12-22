@@ -71,24 +71,7 @@ def defer(function):
     QTimer.singleShot(0, function)
 
 
-def cycles_panels():
-    """Model panels rendering with Cycles."""
-    return [p for p in cmds.getPanel(type='modelPanel') or []
-            if cmds.modelEditor(p, query=True, rendererOverrideName=True) == OVERRIDE]
-
-
-def restart_viewports(panels=None):
-    """Switch Cycles viewports off and on: a new render delegate, for the device setting."""
-    panels = cycles_panels() if panels is None else panels
-    for panel in panels:
-        cmds.modelEditor(panel, edit=True, rendererOverrideName='')
-
-    def restart():
-        for panel in panels:
-            if cmds.modelPanel(panel, exists=True):
-                cmds.modelEditor(panel, edit=True, rendererOverrideName=OVERRIDE)
-    # Once mayaHydra has released the render delegate.
-    defer(restart)
+from .panels import cycles_panels, restart_viewports  # They need the names above.
 
 
 def startup():
