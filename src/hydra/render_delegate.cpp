@@ -589,6 +589,10 @@ bool CopyChangedSockets(HdCyclesSession *renderParam,
   for (const SocketType *socket : changed) {
     node->set_value(*socket, from, *socket);
   }
+  if (node == lock.scene->integrator) {
+    /* Motion blur also changes the camera and the objects, volume ray marching the volumes. */
+    lock.scene->integrator->tag_update(lock.scene, Integrator::UPDATE_NONE);
+  }
   return true;
 }
 
