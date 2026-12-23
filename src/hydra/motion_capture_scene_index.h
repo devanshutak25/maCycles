@@ -70,8 +70,8 @@ class HdCyclesMotionCaptureSceneIndex final : public HdSingleInputFilteringScene
     HdDataSourceLocatorSet locators;
   };
   std::unordered_map<SdfPath, Overlay, SdfPath::Hash> _overlays;
-  /* Capture: prims dirtied since Begin (only they can move), the held back notices, the times
-   * in capture order. */
+  /* Capture: prims dirtied or added since Begin (only they can move), the held back notices, the
+   * times in capture order. */
   std::unordered_set<SdfPath, SdfPath::Hash> _dirtied;
   HdSceneIndexObserver::DirtiedPrimEntries _held;
   std::vector<float> _times;

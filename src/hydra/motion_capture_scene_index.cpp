@@ -367,6 +367,14 @@ int HdCyclesMotionCaptureSceneIndex::End(const bool use)
 void HdCyclesMotionCaptureSceneIndex::_PrimsAdded(
     const HdSceneIndexBase & /*sender*/, const HdSceneIndexObserver::AddedPrimEntries &entries)
 {
+  if (_mode == Mode::Capture) {
+    /* mayaHydra 0.8 adds the camera of the frame again when it moves, instead of dirtying it. */
+    const std::unique_lock lock(_mutex);
+    for (const HdSceneIndexObserver::AddedPrimEntry &entry : entries) {
+      _dirtied.insert(entry.primPath);
+      ++_newDirtied;
+    }
+  }
   _SendPrimsAdded(entries);
 }
 
