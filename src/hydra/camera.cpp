@@ -33,6 +33,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <mutex>
+#include <tuple>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -591,10 +592,16 @@ void HdCyclesCamera::Sync(HdSceneDelegate *sceneDelegate,
   if (auto ds = cameraSchema.GetShutterClose()) {
     shutterClose = float(ds->GetTypedValue(0.0f));
   }
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
+  /* A camera without a shutter (mayaHydra's) has the one of the render settings. */
+  if (!(shutterClose > shutterOpen)) {
+    if (const auto shutter = session->GetShutterSetting()) {
+      std::tie(shutterOpen, shutterClose) = *shutter;
+    }
+  }
   _shutterOpen = shutterOpen;
   _shutterClose = shutterClose;
 
-  auto *const session = static_cast<HdCyclesSession *>(renderParam);
   const std::vector<float> motionTimes = session->GetMotionTimes();
   session->SetCameraShutter(shutterOpen, shutterClose);
   if (session->GetMotionTimes() != motionTimes) {
