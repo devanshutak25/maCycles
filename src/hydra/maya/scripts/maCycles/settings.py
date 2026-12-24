@@ -12,11 +12,14 @@ CYCLES_DEVICE when a viewport starts rendering.
 import os
 from functools import partial
 
+import maya.OpenMaya
+import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, RENDERER, attr_name, apply_setting, delegate, ensure_globals, \
-    restart_viewports, set_setting, setting_scope
+from . import GLOBALS, RENDERER, attr_name, apply_setting, changed_settings, delegate, \
+    ensure_globals, keep_unmodified, restart_viewports, set_setting, setting_scope
+from .watcher import Watcher
 
 WINDOW = 'maCyclesRenderSettings'
 MENU = 'maCyclesMenu'
@@ -422,7 +425,8 @@ def sync_device(*_):
     if cmds.about(batch=True) or not ensure_globals() or not _exists('cycles:device'):
         return
     if _value('cycles:device') != device():
-        set_setting('cycles:device', device())
+        with keep_unmodified():
+            set_setting('cycles:device', device())
 
 
 # Scene
@@ -434,7 +438,8 @@ def sync_scene(*_):
         return
     z_up = cmds.upAxis(query=True, axis=True) == 'z'
     if bool(cmds.getAttr('%s.%s' % (GLOBALS, attr_name('cycles:world:z_up')))) != z_up:
-        set_setting('cycles:world:z_up', z_up)
+        with keep_unmodified():
+            set_setting('cycles:world:z_up', z_up)
 
 
 # Window
@@ -482,8 +487,9 @@ def _set_item(key, items, label):
 
 
 def _changed(key, *_):
-    apply_setting(key)
-    _after_change(key)
+    if attr_name(key) in changed_settings:  # Else _sync was faster.
+        apply_setting(key)
+        _after_change(key)
 
 
 def _after_change(key):
@@ -529,6 +535,55 @@ def _build(entries):
             _enabled_controls.append((control, entry['when']))
 
 
+class _Sync(Watcher):
+    """Render settings changed by others than this window (undo, setAttr): mayaHydra does not follow
+    its attributes."""
+
+    def trigger(self, node):
+        return om.MNodeMessage.addAttributeChangedCallback(node.object(), self.on_attribute)
+
+    def on_attribute(self, message, plug, *_):
+        # mayaHydra reads the settings of an opened scene itself.
+        if message & om.MNodeMessage.kAttributeSet and \
+                not maya.OpenMaya.MFileIO.isReadingFile():
+            name = (plug.parent() if plug.isChild else plug).partialName(useLongNames=True)
+            if name.startswith(RENDERER + '__'):
+                changed_settings.add(name)
+                self.schedule()
+
+    def run(self):
+        if not self.callbacks:
+            return
+        if self.rescan:
+            self.rescan = False
+            selection = om.MSelectionList()
+            selection.add(GLOBALS)
+            self.watch_only([(selection.getDependNode(0),)])
+        for key in apply_changed():
+            _after_change(key)
+
+
+_sync = _Sync()
+
+
+def apply_changed():
+    """Send the changed and the animated settings to the render delegate, the changed keys."""
+    names = set(changed_settings)
+    changed_settings.clear()
+    driven = cmds.listConnections(GLOBALS, source=True, destination=False, connections=True,
+                                  plugs=True) or []
+    for plug in driven[::2]:
+        name = plug.split('.', 1)[1]
+        if name.startswith(RENDERER + '__'):
+            # The channels of colors are animated one by one.
+            names.update(cmds.attributeQuery(name, node=GLOBALS, listParent=True) or [name])
+    keys = [name.split('__', 1)[1].replace('_mtohns_', ':') for name in sorted(names)]
+    keys = [key for key in keys if _exists(key)]
+    for key in keys:
+        apply_setting(key)
+    return keys
+
+
 def sync_frame(*_):
     """The current frame for the animated seed, not in the undo queue."""
     key = 'houdini:frame'
@@ -536,7 +591,6 @@ def sync_frame(*_):
         return
     frame = cmds.currentTime(query=True)
     if _value(key) != frame:
-        import maya.api.OpenMaya as om
         selection = om.MSelectionList()
         selection.add(_plug(key))
         selection.getPlug(0).setFloat(frame)
@@ -674,9 +728,16 @@ def startup():
         from . import bake
         _jobs.append(cmds.scriptJob(event=(event, bake.reset)))
     _jobs.append(cmds.scriptJob(event=('timeChanged', sync_frame)))
+    # User defaults from versions that let mayaHydra keep them.
+    for name in cmds.optionVar(list=True) or []:
+        if name.startswith(RENDERER + '__'):
+            cmds.optionVar(remove=name)
+    _sync.start()
+    _sync.run()  # Batch mode has no event loop.
 
 
 def shutdown():
+    _sync.stop()
     for job in filter(None, _jobs):  # scriptJob returns None in batch mode.
         if cmds.scriptJob(exists=job):
             cmds.scriptJob(kill=job, force=True)

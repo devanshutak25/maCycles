@@ -10,6 +10,8 @@ shading networks to Cycles as MaterialX documents and the depth of field of the 
 and registers the "cycles" renderer for final renders (render.py).
 """
 
+from contextlib import contextmanager
+
 import maya.cmds as cmds
 import maya.mel as mel
 import maya.utils
@@ -17,6 +19,8 @@ import maya.utils
 RENDERER = 'HdCyclesPlugin'
 OVERRIDE = 'mayaHydraRenderOverride_' + RENDERER
 GLOBALS = 'defaultRenderGlobals'
+# Render setting attributes that changed since they were sent to the delegate (settings.py).
+changed_settings = set()
 
 
 def attr_name(key):
@@ -24,12 +28,24 @@ def attr_name(key):
     return RENDERER + '__' + key.replace(':', '_mtohns_')
 
 
+@contextmanager
+def keep_unmodified():
+    """For changes of the plug-in's own: a scene without unsaved changes stays one."""
+    modified = cmds.file(query=True, modified=True)
+    try:
+        yield
+    finally:
+        if not modified:
+            cmds.file(modified=False)
+
+
 def ensure_globals():
     """Create the render setting attributes on defaultRenderGlobals. False without mayaHydra."""
     if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
         return False
     if not cmds.attributeQuery(attr_name('cycles:samples'), node=GLOBALS, exists=True):
-        mel.eval('mayaHydra -createRenderGlobals -r "%s"' % RENDERER)
+        with keep_unmodified():
+            mel.eval('mayaHydra -createRenderGlobals -r "%s"' % RENDERER)
     return True
 
 
@@ -40,6 +56,9 @@ def get_setting(key):
 def apply_setting(key):
     """Send the attribute of a setting to the render delegate."""
     mel.eval('mayaHydra -r "%s" -updateRenderGlobals "%s"' % (RENDERER, attr_name(key)))
+    changed_settings.discard(attr_name(key))
+    # mayaHydra also keeps the value as the user's default, for the first scene of later sessions.
+    cmds.optionVar(remove=attr_name(key))
 
 
 def set_setting(key, value):
@@ -76,7 +95,11 @@ from .panels import cycles_panels, restart_viewports  # They need the names abov
 
 def startup():
     if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
-        cmds.loadPlugin('mayaHydra', quiet=True)
+        try:
+            cmds.loadPlugin('mayaHydra', quiet=True)
+        except RuntimeError as e:
+            # The plug-in stays loaded: scenes with Cycles nodes need its node types.
+            cmds.warning('Cycles: mayaHydra could not be loaded, Cycles cannot render: %s' % e)
     from . import materials, nodes, overrides, render, settings, viewport
     settings.startup()
     nodes.startup()

@@ -115,6 +115,9 @@ LEGACY = ('lambert', 'blinn', 'phong', 'phongE', 'anisotropic')
 SURFACES = {'standardSurface', 'aiStandardSurface', 'openPBRSurface', 'surfaceShader', 'aiFlat',
             'aiMixShader', 'aiLayerShader', 'layeredShader', 'aiStandardHair'} | set(LEGACY)
 
+# Nodes whose values change with the time: documents hold the values of the current frame.
+ANIMATION = ('time', 'animCurve', 'expression', 'animBlendNodeBase')
+
 # Maya's luminance (luminance node, alphaIsLuminance, outAlpha of procedural textures).
 MAYA_LUMINANCE = (0.3, 0.59, 0.11)
 
@@ -229,6 +232,7 @@ class Document(object):
         self.shader = shader
         self.graph = []
         self.shaders = []
+        self.elements = {}  # shader Ref -> (category, inputs)
         self.definitions = {}
         self.names = set()
         self.cache = {}
@@ -253,6 +257,8 @@ class Document(object):
     def node(self, category, type, inputs, base, shader=False):
         ref = Ref(self.unique(base), type)
         (self.shaders if shader else self.graph).append((category, ref, inputs))
+        if shader:
+            self.elements[ref] = (category, inputs)
         return ref
 
     def xml(self):
@@ -263,6 +269,9 @@ class Document(object):
         displacement = self.displacement()
         if displacement is not None:
             terminals.append(('displacementshader', displacement))
+        # Without the shaders that only blends use.
+        used = [ref for _, ref in terminals]
+        self.shaders = [s for s in self.shaders if s[1] in used]
         material = self.unique('M_' + self.shader)
         graph_name = self.unique('NG_' + self.shader)
         shader_names = {ref.name for _, ref, _ in self.shaders}
@@ -422,7 +431,7 @@ class Document(object):
             if ref is not None and ref.type in ('color3', 'vector3', 'vector2', 'color4'):
                 children = cmds.attributeQuery(parent[0], node=node, listChildren=True)
                 return self.extract(ref, children.index(attr))
-        elif not translate and not cycles:
+        elif not translate and not cycles and not cmds.ls(node, type=ANIMATION):
             self.unsupported.add(node_type)
         return None
 
@@ -767,7 +776,12 @@ class Document(object):
             elif node_type == 'phong':
                 power = self.input(node, 'cosinePower', 'float')
                 # Beckmann roughness of a Phong exponent
-                roughness = power if isinstance(power, Ref) else math.sqrt(2.0 / (power + 2.0))
+                if isinstance(power, Ref):
+                    roughness = self.op('add', 'float', power, 2.0, node + '_power')
+                    roughness = self.op('divide', 'float', 2.0, roughness, node + '_alpha')
+                    roughness = self.unary('sqrt', 'float', roughness, node + '_roughness')
+                else:
+                    roughness = math.sqrt(2.0 / (power + 2.0))
             else:
                 roughness = self.input(node, 'roughness', 'float')
             values += [
@@ -815,9 +829,8 @@ class Document(object):
         """Two surface shaders blended by their inputs: UsdMtlx drops the connections between
         shaders, so MaterialX's mix of surface shaders does not reach Cycles. Shaders of other
         kinds: the one with the larger weight (mask weights: the top one)."""
-        elements = {ref.name: (category, inputs) for category, ref, inputs in self.shaders}
-        bg_category, bg_inputs = elements[bg.name]
-        fg_category, fg_inputs = elements[fg.name]
+        bg_category, bg_inputs = self.elements[bg]
+        fg_category, fg_inputs = self.elements[fg]
         defaults = SHADER_DEFAULTS.get(fg_category)
         if bg_category != fg_category or defaults is None:
             # shortcut: pick a shader, until Cycles closures of each shader can be mixed.
@@ -842,9 +855,6 @@ class Document(object):
             else:
                 value = self.mix(bv, fv, weight, type, '%s_%s' % (base, name))
             inputs.append((name, type, value))
-        # The blended shaders are only used here.
-        self.shaders = [s for s in self.shaders if s[1].name not in (bg.name, fg.name)]
-        self.names.difference_update((bg.name, fg.name))
         return self.node(fg_category, 'surfaceshader', inputs, base, shader=True)
 
     def mix_shader(self, node):
@@ -1052,14 +1062,29 @@ def _image(doc, node, attr, path, space, uv, gain=None, offset=None):
     return _gain_offset(doc, ref, gain, offset, 'color3', node)
 
 
+def _frame_path(node, pattern):
+    """File of the current frame of an image sequence: "<f>" is the frame number, with the zeros
+    of the file name set on the node."""
+    frame = cmds.getAttr(node + '.frameExtension') + cmds.getAttr(node + '.frameOffset')
+    head, tail = pattern.split('<f>', 1)
+    name = re.escape(pattern).replace('<f>', r'(\d+)').replace('<UDIM>', r'\d+')
+    match = re.fullmatch(name, cmds.getAttr(node + '.fileTextureName') or '')
+    digits = [len(match.group(1)) if match else 4, 1, 2, 3, 4, 5, 6]
+    paths = [head + str(frame).zfill(n) + tail for n in digits]
+    return next((p for p in paths if os.path.isfile(p.replace('<UDIM>', '1001'))), paths[0])
+
+
 def _file(doc, node, attr):
     if attr not in TEXTURE_OUTPUTS:
         return None
     # shortcut: Cycles reads "<UDIM>" tiles (Mari); ZBrush and Mudbox tiles (u<U>_v<V>) and
     # explicit tiles need the delegate to read them.
     tiled = cmds.getAttr(node + '.uvTilingMode')
-    path = cmds.getAttr(node + ('.computedFileTextureNamePattern' if tiled else
+    sequence = cmds.getAttr(node + '.useFrameExtension')
+    path = cmds.getAttr(node + ('.computedFileTextureNamePattern' if tiled or sequence else
                                 '.fileTextureName'))
+    if sequence and path and '<f>' in path:
+        path = _frame_path(node, path)
     if attr != 'outColor' and cmds.getAttr(node + '.alphaIsLuminance'):
         color = doc.output(node, 'outColor')
         return _alpha_out(doc, node, attr, doc.luminance(color)) if color is not None else None
@@ -1736,6 +1761,15 @@ def write(shader, text, force=False):
         plug.setString(text)
 
 
+def update(shader, force=False):
+    """Write the document of a shader. One that fails does not stop the others, or a render."""
+    try:
+        write(shader, document(shader), force)
+    except Exception as e:
+        om.MGlobal.displayWarning('Cycles: no MaterialX document for the shader %s: %s: %s' % (
+            shader, type(e).__name__, e))
+
+
 def shading_group_source(shader, attr):
     """(node, attribute) connected to an attribute of the first shading group of a shader."""
     engines = cmds.listConnections(shader, type='shadingEngine', source=False,
@@ -1813,11 +1847,7 @@ class _Sync(Watcher):
             for _, shader in self.watch_only(items):
                 self.mark(shader)
         for obj in self.take_dirty():
-            shader = om.MFnDependencyNode(obj).name()
-            try:
-                write(shader, document(shader))
-            except Exception as e:  # Keep the other shaders going.
-                om.MGlobal.displayWarning('Cycles: no MaterialX document for %s: %s' % (shader, e))
+            update(om.MFnDependencyNode(obj).name())
 
 
 _sync = _Sync()
@@ -1839,7 +1869,17 @@ def set_enabled(value):
 def sync_all():
     """Write the documents of every surface shader again."""
     for shader in surface_shaders():
-        write(shader, document(shader))
+        update(shader)
+
+
+def sync_frame():
+    """Write the documents of the shaders that the new time changed. Not only the ones marked by
+    their callback: it does not come in batch mode before the event loop runs."""
+    marked = {om.MFnDependencyNode(obj).name() for obj in _sync.take_dirty()}
+    for shader in surface_shaders():
+        if shader in marked or cmds.ls(cmds.listHistory([shader] + terminal_nodes(shader)),
+                                       type=ANIMATION):
+            update(shader)
 
 
 def refresh(node):
@@ -1849,7 +1889,7 @@ def refresh(node):
         return
     for shader in surface_shaders():
         if node in (cmds.listHistory([shader] + terminal_nodes(shader)) or []):
-            write(shader, document(shader), force=True)
+            update(shader, force=True)
     _sync.on_scene()  # It may be a surface shader only now.
 
 

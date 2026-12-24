@@ -370,6 +370,7 @@ class _Sync(Watcher):
     def __init__(self):
         super(_Sync, self).__init__()
         self.entries = {}  # handle hash -> (paths, settings)
+        self.driven = {}  # handle hash -> handle, of nodes with animation or other connections
         self.pushed = None
         self.text = '{}'
 
@@ -388,6 +389,7 @@ class _Sync(Watcher):
     def stop(self):
         super(_Sync, self).stop()
         self.entries = {}
+        self.driven = {}
         self.text = '{}'
 
     def on_rename(self, node, *_):
@@ -402,8 +404,19 @@ class _Sync(Watcher):
             self.mark(handle)
             self.schedule()
 
+    def mark_driven(self):
+        """Read the connected settings again: animation sends no attribute changed messages."""
+        for handle in self.driven.values():
+            self.mark(handle)
+
     def _update(self, obj):
-        key = om.MObjectHandle(obj).hashCode()
+        handle = om.MObjectHandle(obj)
+        key = handle.hashCode()
+        if any(plug.isDestination and plug.partialName(useLongNames=True) in WATCHED
+               for plug in om.MFnDependencyNode(obj).getConnections()):
+            self.driven[key] = handle
+        else:
+            self.driven.pop(key, None)
         settings = settings_of(obj)
         if settings:
             paths = [prim_path(p) for p in om.MDagPath.getAllPathsTo(obj)]
@@ -419,6 +432,7 @@ class _Sync(Watcher):
         if self.rescan:
             self.rescan = False
             self.entries = {}
+            self.driven = {}
             changed = scene_nodes()
             self.watch_only((obj,) for obj in changed)
         for obj in changed:
@@ -457,6 +471,11 @@ _sync = _Sync()
 def push(refresh=True):
     """Send changed settings now (before a final render, when a Cycles viewport starts)."""
     _sync.push(refresh)
+
+
+def sync_frame():
+    """The time changed: the next push reads the animated settings again."""
+    _sync.mark_driven()
 
 
 def overrides():
