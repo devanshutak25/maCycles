@@ -824,6 +824,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         _renderParam->UpdateCheckpoint(renderDelegate->GetCheckpointSettings());
       }
       session->reset(session->params, buffer_params);
+      /* Again after the cancel, which waits for a last write of the old render: that must not mark
+       * the new one converged. The new one cannot write before the scene is unlocked. */
+      _renderParam->ResetConverged();
       if (_renderParam->IsViewport()) {
         _renderParam->syncResetBuffer = buffer_params;
       }
