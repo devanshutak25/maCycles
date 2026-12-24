@@ -53,7 +53,7 @@ def light_groups():
 
 
 def _set(key, value):
-    """Not in the undo queue: a drag would fill it, and undo does not reach the delegate."""
+    """Not in the undo queue: a drag would fill it."""
     with setting_scope.temporary():
         set_setting(key, value)
     cmds.refresh()

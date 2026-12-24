@@ -172,6 +172,7 @@ def _sync_frame():
     if materials.enabled():
         materials.sync_frame()
     overrides.sync_frame()
+    settings.apply_changed()
 
 
 def render_frames(frames, cameras, render_image, log, restore_time=True):

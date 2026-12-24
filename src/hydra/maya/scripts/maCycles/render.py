@@ -73,6 +73,7 @@ def _prepare_scene():
         materials.sync_all()
     overrides.sync_frame()
     settings.sync_scene()
+    settings.apply_changed()
 
 
 # Batch: Render -r cycles, Maya's Batch Render, mayapy

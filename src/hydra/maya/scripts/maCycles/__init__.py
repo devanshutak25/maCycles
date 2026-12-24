@@ -17,6 +17,8 @@ import maya.utils
 RENDERER = 'HdCyclesPlugin'
 OVERRIDE = 'mayaHydraRenderOverride_' + RENDERER
 GLOBALS = 'defaultRenderGlobals'
+# Render setting attributes that changed since they were sent to the delegate (settings.py).
+changed_settings = set()
 
 
 def attr_name(key):
@@ -40,6 +42,7 @@ def get_setting(key):
 def apply_setting(key):
     """Send the attribute of a setting to the render delegate."""
     mel.eval('mayaHydra -r "%s" -updateRenderGlobals "%s"' % (RENDERER, attr_name(key)))
+    changed_settings.discard(attr_name(key))
 
 
 def set_setting(key, value):
