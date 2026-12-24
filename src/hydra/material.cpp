@@ -2848,14 +2848,13 @@ static VtValue DisplacementTerminalMethod(const HdMaterialNetworkSchema &network
 
 #ifdef WITH_HYDRA_MAYA
 /* mayaHydra only passes on the surface terminal of a MaterialX document. The Maya plug-in links
- * the displacement to an input of the surface shader instead, whose node definition
- * "cycles_displaced__<definition>" (shader2maya.py) is the surface's own plus that input: make it
- * the displacement terminal again. */
-static HdMaterialNetworkSchema MayaDisplacementTerminal(const HdMaterialNetworkSchema &network,
-                                                        const SdfPath &id)
+ * the displacement and the volume to inputs of the surface shader instead, whose node definition
+ * "cycles_terminals__<definition>" (shader2maya.py) is the surface's own plus these inputs: make
+ * them terminals again. */
+static HdMaterialNetworkSchema MayaMaterialTerminals(const HdMaterialNetworkSchema &network,
+                                                     const SdfPath &id)
 {
-  static const std::string prefix = "cycles_displaced__";
-  static const TfToken input("cycles_displacement");
+  static const std::string prefix = "cycles_terminals__";
   const HdTokenDataSourceHandle path =
       network.GetTerminals().Get(HdMaterialTerminalTokens->surface).GetUpstreamNodePath();
   if (!path) {
@@ -2869,10 +2868,15 @@ static HdMaterialNetworkSchema MayaDisplacementTerminal(const HdMaterialNetworkS
   }
   HdDataSourceMaterialNetworkInterface networkInterface(id, network.GetContainer(), nullptr);
   networkInterface.SetNodeType(surface, TfToken(type.substr(prefix.size())));
-  const auto connections = networkInterface.GetNodeInputConnection(surface, input);
-  if (!connections.empty()) {
-    networkInterface.DeleteNodeInputConnection(surface, input);
-    networkInterface.SetTerminalConnection(HdMaterialTerminalTokens->displacement, connections[0]);
+  for (const TfToken &terminal :
+       {HdMaterialTerminalTokens->displacement, HdMaterialTerminalTokens->volume})
+  {
+    const TfToken input("cycles_" + terminal.GetString());
+    const auto connections = networkInterface.GetNodeInputConnection(surface, input);
+    if (!connections.empty()) {
+      networkInterface.DeleteNodeInputConnection(surface, input);
+      networkInterface.SetTerminalConnection(terminal, connections[0]);
+    }
   }
   return HdMaterialNetworkSchema(networkInterface.Finish());
 }
@@ -3927,7 +3931,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
         network = matSchema.GetMaterialNetwork();
       }
 #ifdef WITH_HYDRA_MAYA
-      network = MayaDisplacementTerminal(network, id);
+      network = MayaMaterialTerminals(network, id);
 #endif
       return SceneLinearColors(network, id);
     };

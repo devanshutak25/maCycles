@@ -129,7 +129,9 @@ Materials:
   It has every Cycles node with Blender's names and settings (Principled BSDF, Noise Texture, Color
   Ramp, Mix Shader, ...). Connect them like any Maya node, also to and from Maya nodes. Assign a
   Cycles surface shader to objects like any Maya material. A shading group's Cycles volume and
-  displacement shaders are used too.
+  displacement shaders are used too: the volume needs a Cycles surface shader in the group, like
+  Transparent BSDF. For a volume alone, connect the volume shader as the surface shader.
+  Glint BSDF needs a texture on its Color, or the mesh has no UVs and it looks like a mirror.
 
 - Script node (OSL): create Cycles > Script, choose an .osl or .oso file in Shader File and press Load
   Shader: the shader's inputs appear under Extra Attributes. Press it again after editing the file.
