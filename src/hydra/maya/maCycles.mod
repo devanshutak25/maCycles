@@ -1,4 +1,4 @@
-+ PLATFORM:win64 maCycles 0.1.0 .
++ PLATFORM:win64 maCycles 1.0.0 .
 PXR_PLUGINPATH_NAME+:=hydra
 PATH+:=.
 PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx
