@@ -22,8 +22,8 @@ from contextlib import contextmanager
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
-from . import GLOBALS, OVERRIDE, aovs, attr_name, delegate, ensure_globals, motion, overrides, \
-    setting_scope, settings
+from . import GLOBALS, OVERRIDE, aovs, attr_name, delegate, ensure_globals, materials, motion, \
+    overrides, setting_scope, settings
 
 SAMPLES = 'maCyclesFinalSamples'
 DENOISE = 'maCyclesFinalDenoise'
@@ -167,6 +167,13 @@ def render(camera, width, height, report, progressive=None, write=None, batch=Fa
 
 # Frames of an animation
 
+def _sync_frame():
+    """What the viewport's callbacks do after a time change: no event loop runs between frames."""
+    if materials.enabled():
+        materials.sync_frame()
+    overrides.sync_frame()
+
+
 def render_frames(frames, cameras, render_image, log, restore_time=True):
     """render_image(frame, camera), a render() of the caller, for each camera at each frame, and
     the AOV files of these images. log(text) reports the files."""
@@ -175,6 +182,7 @@ def render_frames(frames, cameras, render_image, log, restore_time=True):
         with aovs.final_aovs() as write_aovs:
             for frame in frames:
                 cmds.currentTime(frame)
+                _sync_frame()
                 for camera in cameras:
                     render_image(frame, camera)
                     for path in write_aovs(camera, frame):

@@ -115,6 +115,9 @@ LEGACY = ('lambert', 'blinn', 'phong', 'phongE', 'anisotropic')
 SURFACES = {'standardSurface', 'aiStandardSurface', 'openPBRSurface', 'surfaceShader', 'aiFlat',
             'aiMixShader', 'aiLayerShader', 'layeredShader', 'aiStandardHair'} | set(LEGACY)
 
+# Nodes whose values change with the time: documents hold the values of the current frame.
+ANIMATION = ('time', 'animCurve', 'expression', 'animBlendNodeBase')
+
 # Maya's luminance (luminance node, alphaIsLuminance, outAlpha of procedural textures).
 MAYA_LUMINANCE = (0.3, 0.59, 0.11)
 
@@ -428,7 +431,7 @@ class Document(object):
             if ref is not None and ref.type in ('color3', 'vector3', 'vector2', 'color4'):
                 children = cmds.attributeQuery(parent[0], node=node, listChildren=True)
                 return self.extract(ref, children.index(attr))
-        elif not translate and not cycles:
+        elif not translate and not cycles and not cmds.ls(node, type=ANIMATION):
             self.unsupported.add(node_type)
         return None
 
@@ -1847,6 +1850,16 @@ def sync_all():
     """Write the documents of every surface shader again."""
     for shader in surface_shaders():
         update(shader)
+
+
+def sync_frame():
+    """Write the documents of the shaders that the new time changed. Not only the ones marked by
+    their callback: it does not come in batch mode before the event loop runs."""
+    marked = {om.MFnDependencyNode(obj).name() for obj in _sync.take_dirty()}
+    for shader in surface_shaders():
+        if shader in marked or cmds.ls(cmds.listHistory([shader] + terminal_nodes(shader)),
+                                       type=ANIMATION):
+            update(shader)
 
 
 def refresh(node):
