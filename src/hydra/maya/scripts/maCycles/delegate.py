@@ -13,6 +13,7 @@ the caller to go on without.
 """
 
 import ctypes
+import mmap
 import os
 from contextlib import contextmanager
 from functools import lru_cache
@@ -20,6 +21,8 @@ from types import SimpleNamespace
 
 import maya.api.OpenMaya as om
 
+_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), 'hydra', 'hdCycles.dll')
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float)
 _INT = ctypes.POINTER(ctypes.c_int)
 # Of the exports: (result, arguments).
@@ -50,8 +53,7 @@ def _dll(load=False):
         dll = ctypes.CDLL('hdCycles.dll', handle=handle)
     elif load:
         try:
-            dll = ctypes.CDLL(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-                os.path.abspath(__file__)))), 'hydra', 'hdCycles.dll'))
+            dll = ctypes.CDLL(_PATH)
         except OSError:
             return None
     else:
@@ -75,6 +77,18 @@ def loaded():
     """Whether mayaHydra (or this module) has loaded hdCycles.dll. It may have no renderer yet:
     progress() tells."""
     return _dll() is not None
+
+
+@lru_cache(maxsize=None)
+def has_dlss():
+    """Whether hdCycles.dll was built with the DLSS denoiser (the release is not): by the name of
+    its class, without loading the DLL. The delegate itself checks the GPU and driver."""
+    try:
+        with open(_PATH, 'rb') as file, \
+                mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return data.find(b'DLSSDenoiser') >= 0
+    except OSError:
+        return False
 
 
 def stop():
