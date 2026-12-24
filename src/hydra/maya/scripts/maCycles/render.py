@@ -253,6 +253,11 @@ def _progress_bar(status):
         cmds.progressBar(bar, edit=True, endProgress=True)
 
 
+def _show_render_view():
+    # Not RenderViewWindow: MtoA opens its own window with it while Arnold is the current renderer.
+    mel.eval('tearOffRestorePanel `localizedPanelLabel "Render View"` "renderWindowPanel" true')
+
+
 def _caption(text):
     if cmds.renderWindowEditor(RENDER_VIEW, exists=True):
         cmds.renderWindowEditor(RENDER_VIEW, edit=True, pcaption=text)
@@ -298,7 +303,7 @@ def render_view(width=None, height=None, camera=None):
     if not width or not height:
         width, height = resolution()
     _prepare_scene()
-    mel.eval('RenderViewWindow')
+    _show_render_view()
     start = time.time()
     try:
         # Cycles views share mayaHydra's render delegate: they render again afterwards.
@@ -316,7 +321,7 @@ def render_sequence(*_):
     _prepare_scene()
     cameras = renderable_cameras() or [current_camera()]
     width, height = resolution()
-    mel.eval('RenderViewWindow')
+    _show_render_view()
 
     def render_image(frame, camera):
         path = _keep(_gui_render(camera, width, height, 'Cycles frame %g' % frame))
