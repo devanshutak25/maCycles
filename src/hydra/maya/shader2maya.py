@@ -17,8 +17,11 @@ Houdini HDAs of hcycles (houdini/src/shader2hda.py), and writes:
 UsdMtlx only makes a shader of the node connected to the material: closures linked into other
 closures must be node graph nodes, of a data type like BSDF. Closure nodes therefore get one node
 definition per use, with a suffix the render delegate ignores: cycles_<node> (surfaceshader, the
-material's surface), cycles_<node>__volume (volumeshader) and cycles_<node>__BSDF (linked into
-another closure). Displacement nodes get cycles_<node>__displacement (displacementshader).
+material's surface) and cycles_<node>__BSDF (linked into another closure).
+
+mayaHydra only reads the surface of a material. Surfaces with a displacement or volume therefore
+use cycles_terminals__<definition>, the surface's definition plus inputs for these two, which the
+render delegate makes terminals again.
 
 Usage: mayapy shader2maya.py <shader_nodes.json> <blender_node_layouts.json> <out dir>
 """
@@ -221,6 +224,15 @@ def maya_node(cycles_node, layouts, problems, used_ids):
     }, mtlx_inputs
 
 
+def with_terminals(definition):
+    """Definition of a surface with inputs for the other terminals (see the module description)."""
+    name = quoteattr("cycles_terminals__" + definition)
+    return ["  <nodedef name=%s node=%s inherit=%s>" % (name, name, quoteattr(definition)),
+            '    <input name="cycles_displacement" type="vector3" />',
+            '    <input name="cycles_volume" type="BSDF" />',
+            "  </nodedef>"]
+
+
 def nodedefs(node, mtlx_inputs):
     """MaterialX node definitions of a Maya node (see the module description)."""
     category = "cycles_" + node["name"]
@@ -230,21 +242,20 @@ def nodedefs(node, mtlx_inputs):
     variants = [("", [(o["port"], o["mtlx"]) for o in outputs])]
     if node["kind"] in ("surface", "volume"):
         socket = outputs[0]["port"]
-        variants = [("", [(socket, "surfaceshader")]), ("__volume", [(socket, "volumeshader")]),
-                    ("__BSDF", [(socket, "BSDF")])]
-    elif node["kind"] == "displacement":
-        variants.append(("__displacement", [(outputs[0]["port"], "displacementshader")]))
+        variants = [("", [(socket, "surfaceshader")]), ("__BSDF", [(socket, "BSDF")])]
     lines = []
     for suffix, outs in variants:
         lines.append("  <nodedef name=%s node=%s>" % (quoteattr(category + suffix),
                                                        quoteattr(category)))
         lines += inputs
-        if suffix == "__displacement":
+        if node["kind"] == "displacement":
             # The material's displacement method (bump, true, both), read by the delegate:
             # UsdMtlx drops shaders with inputs their definition does not declare.
             lines.append('    <input name="displacement_method" type="string" />')
         lines += ["    <output name=%s type=%s />" % (quoteattr(n), quoteattr(t)) for n, t in outs]
         lines.append("  </nodedef>")
+    if node["kind"] in ("surface", "volume"):
+        lines += with_terminals(category)
     return lines
 
 
@@ -267,6 +278,8 @@ def main(json_path, layouts_path, out_dir):
         node, mtlx_inputs = maya_node(cycles_node, layouts, problems, used_ids)
         nodes.append(node)
         mtlx += nodedefs(node, mtlx_inputs)
+    for definition in ("ND_standard_surface_surfaceshader", "ND_open_pbr_surface_surfaceshader"):
+        mtlx += with_terminals(definition)
     mtlx.append("</materialx>")
 
     os.makedirs(out_dir, exist_ok=True)

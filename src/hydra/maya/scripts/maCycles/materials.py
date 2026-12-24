@@ -155,9 +155,6 @@ def _fmt(type, value):
     return str(value)
 
 
-# Cycles nodes: MaterialX type of the node element for its use as material terminal.
-CYCLES_TERMINALS = {'surface': 'surfaceshader', 'volume': 'volumeshader',
-                    'displacement': 'displacementshader'}
 # RAMP_TABLE_SIZE in Cycles, the size Blender bakes color ramps and curves to.
 RAMP_TABLE_SIZE = 256
 
@@ -207,13 +204,19 @@ class Document(object):
         surface = self.surface(self.shader)
         if surface is None:
             return ''
-        terminals = [('surfaceshader', surface)] + self.cycles_terminals()
-        displacement = self.displacement()
-        if displacement is not None:
-            terminals.append(('displacementshader', displacement))
         # Without the shaders that only blends use.
-        used = [ref for _, ref in terminals]
-        self.shaders = [s for s in self.shaders if s[1] in used]
+        self.shaders = [s for s in self.shaders if s[1] is surface]
+        terminals = [('cycles_displacement', 'vector3', self.displacement()),
+                     ('cycles_volume', 'BSDF', self.volume())]
+        terminals = [t for t in terminals if t[2] is not None]
+        if terminals:
+            # mayaHydra drops all terminals but the surface: inputs of the surface instead, on its
+            # definition with these inputs (shader2maya.py). The render delegate makes them
+            # terminals again.
+            category, inputs = self.elements[surface]
+            definition = category if category.startswith('cycles_') else \
+                'ND_%s_surfaceshader' % category
+            self.shaders = [('cycles_terminals__' + definition, surface, inputs + terminals)]
         material = self.unique('M_' + self.shader)
         graph_name = self.unique('NG_' + self.shader)
         shader_names = {ref.name for _, ref, _ in self.shaders}
@@ -267,9 +270,8 @@ class Document(object):
         lines = ['<?xml version="1.0"?>', '<materialx version="1.38">'] + definitions + graph + \
             body + [
             '<surfacematerial name=%s type="material">' % quoteattr(material)]
-        lines += ['  <input name=%s type=%s nodename=%s />' % (
-            quoteattr(type), quoteattr(type), quoteattr(ref.name)) for type, ref in terminals]
-        lines += ['</surfacematerial>', '</materialx>']
+        lines += ['  <input name="surfaceshader" type="surfaceshader" nodename=%s />' %
+                  quoteattr(surface.name), '</surfacematerial>', '</materialx>']
         return '\n'.join(lines) + '\n'
 
     # Maya values and connections
@@ -373,25 +375,24 @@ class Document(object):
         """Ref of an output attribute of a Cycles node, None for other attributes."""
         for output in data['outputs']:
             if output['attr'] == attr:
-                element = self.cycles(node, data, None)
+                element = self.cycles(node, data, False)
                 return Ref(element.name, output['mtlx'], output['port']) if element else None
         return None
 
     def cycles(self, node, data, terminal):
-        """MaterialX element of a Cycles node: in the node graph, or the shader of a material
-        terminal (surface, volume, displacement), whose node definitions have other output types
-        (shader2maya.py)."""
+        """MaterialX element of a Cycles node: in the node graph, or the shader of the
+        material (terminal), whose node definition has another output type (shader2maya.py)."""
         key = (node, '#cycles', terminal)
         if key in self.cache:
             return self.cache[key]
         if terminal and data['name'] == 'script':
             # UsdImaging only takes terminals with a registered node definition: an Add Shader.
             closure = self.cycles_output(node, data, 'outColor')
-            self.cache[key] = self.node('cycles_add_closure', CYCLES_TERMINALS[terminal],
+            self.cache[key] = self.node('cycles_add_closure', 'surfaceshader',
                                         [('closure1', 'BSDF', closure)], 'SR_' + node, shader=True)
             return self.cache[key]
         if terminal:
-            type = CYCLES_TERMINALS[terminal]
+            type = 'surfaceshader'
         elif len(data['outputs']) == 1:
             type = data['outputs'][0]['mtlx']
         else:
@@ -481,15 +482,15 @@ class Document(object):
             table += values
         return table
 
-    def cycles_terminals(self):
-        """Volume shader of the shading group of a Cycles surface shader."""
+    def volume(self):
+        """Volume shader of the shading group of a Cycles surface shader, None for none."""
         if not nodes.describe(self.shader):
-            return []
+            return None
         src = shading_group_source(self.shader, 'volumeShader')
         data = nodes.describe(src[0]) if src else None
         if data and data['kind'] in ('surface', 'volume'):
-            return [('volumeshader', self.cycles(src[0], data, 'volume'))]
-        return []
+            return self.cycles_output(src[0], data, 'outColor')
+        return None
 
     # Conversions
 
@@ -657,7 +658,7 @@ class Document(object):
         elif node_type == 'aiStandardHair':
             ref = self.hair(node)
         elif is_cycles_shader(node):
-            ref = self.cycles(node, nodes.describe(node), 'surface')
+            ref = self.cycles(node, nodes.describe(node), True)
         else:
             ref = None
         self.cache[key] = ref
@@ -851,18 +852,20 @@ class Document(object):
             return None
         node, attr = src
         ref = self._displacement(node, attr)
+        if ref is None:
+            return None
         method = _displacement_method(node)
-        if ref is not None and method:
-            for category, shader_ref, inputs in self.shaders:
-                if shader_ref is ref:
+        if method:
+            for category, element, inputs in self.graph:
+                if element is ref:
                     inputs.append(('displacement_method', 'string', method))
-        return ref
+        return Ref(ref.name, 'vector3', 'displacement')
 
     def _displacement(self, node, attr):
         node_type = cmds.nodeType(node)
         data = nodes.find(node_type)
         if data:
-            return self.cycles(node, data, 'displacement') if data['kind'] == 'displacement' \
+            return self.cycles(node, data, False) if data['kind'] == 'displacement' \
                 else None
         scale = 1.0
         space = 'object'
@@ -886,15 +889,14 @@ class Document(object):
             height = self.cast(height, 'float') if height is not None else None
         if height is None:
             return None
-        # Native Cycles nodes: UsdMtlx/HdMtlx give MaterialX's displacement node the type of a
-        # surface shader in the delegate's document.
+        # Native Cycles nodes: MaterialX's displacement can not connect to a surface input.
         if height.type == 'float':
-            return self.node('cycles_displacement', 'displacementshader', [
+            return self.node('cycles_displacement', 'vector3', [
                 ('height', 'float', height), ('midlevel', 'float', 0.0), ('scale', 'float', scale),
-                ('space', 'string', 'object')], 'SR_' + node, shader=True)
-        return self.node('cycles_vector_displacement', 'displacementshader', [
+                ('space', 'string', 'object')], node)
+        return self.node('cycles_vector_displacement', 'vector3', [
             ('vector', 'color3', self.cast(height, 'color3')), ('midlevel', 'float', 0.0),
-            ('scale', 'float', scale), ('space', 'string', space)], 'SR_' + node, shader=True)
+            ('scale', 'float', scale), ('space', 'string', space)], node)
 
 
 # Texture and utility nodes: (document, node, output attribute) -> Ref or None. Utility nodes
@@ -1711,7 +1713,7 @@ def _displacement_method(node):
 
 def terminal_nodes(shader):
     """Displacement node of the shading group of a shader and the volume shader of Cycles
-    surface shaders, which its document includes (Document.displacement, cycles_terminals)."""
+    surface shaders, which its document includes (Document.displacement, volume)."""
     attrs = ['displacementShader']
     if nodes.describe(shader):
         attrs.append('volumeShader')

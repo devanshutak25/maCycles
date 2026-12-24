@@ -23,6 +23,8 @@ The first public release, for Maya 2026 (MayaUSD 0.34.5) and Maya 2027 (MayaUSD 
 - The installer works with Windows user names that have letters such as umlauts.
 - NVIDIA DLSS is not in the release. The render settings show it only in builds that have it.
 - The package has the complete licence texts, including Blosc, LZ4 and the credits for adapted code.
+- Displacement shaders displace the mesh. They had no effect in Maya.
+- Cycles volume shaders of a shading group render, and no longer change the color of its surface shader.
 - TODO(v1) colors follow Maya's rendering space.
 - TODO(v1) animated materials and light settings, and image sequences on file nodes, in final renders.
 - TODO(v1) errors in one material or on the GPU: reported, no stopped or black renders.

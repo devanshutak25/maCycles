@@ -121,12 +121,13 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   and openPBRSurface with all their inputs, lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat,
   layeredShader, aiMixShader, aiLayerShader, aiStandardHair (on curves) and displacement shaders, with file, aiImage,
   place2dTexture, ramp, layeredTexture, checker, bump2d (bump and normal maps), aiNormalMap and the common utility nodes
-  (the artist README lists them). Other nodes use their attribute values.
+  (the artist README lists them). Other nodes use their attribute values. A displacement texture needs a texture on the
+  surface shader too: mayaHydra gives untextured meshes no UVs.
 - **Cycles shader nodes**: every Cycles shader node as a Maya node (`cyclesPrincipledBsdf`, `cyclesNoiseTexture`,
   `cyclesRgbRamp`, `cyclesMixClosure`, ...), with Blender's inputs, labels, menus, panels and defaults, in a
   **Cycles** section of the Hypershade and Node Editor create lists. They connect to each other and to Maya nodes
   both ways; color ramps and curves are Maya ramps. A shading group's Cycles volume and displacement shaders are
-  rendered with its Cycles surface shader. The nodes are generated at build time from the Cycles node registry
+  rendered with its Cycles surface shader (a volume shader alone goes on the surface shader). The nodes are generated at build time from the Cycles node registry
   (`maya/shader2maya.py`, like the Houdini shader nodes) with a MaterialX node definition per node
   (`mtlx/cycles_nodes.mtlx`, found through `PXR_MTLX_PLUGIN_SEARCH_PATHS`); the render delegate creates the Cycles
   node of each. Maya's own viewport shows them with a simple diffuse
