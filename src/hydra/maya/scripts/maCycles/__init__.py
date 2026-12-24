@@ -30,11 +30,15 @@ def attr_name(key):
 
 @contextmanager
 def keep_unmodified():
-    """For changes of the plug-in's own: a scene without unsaved changes stays one."""
+    """For changes of the plug-in's own: a scene without unsaved changes stays one, and undo does
+    not reach them."""
     modified = cmds.file(query=True, modified=True)
+    undo = cmds.undoInfo(query=True, stateWithoutFlush=True)
+    cmds.undoInfo(stateWithoutFlush=False)
     try:
         yield
     finally:
+        cmds.undoInfo(stateWithoutFlush=undo)
         if not modified:
             cmds.file(modified=False)
 
