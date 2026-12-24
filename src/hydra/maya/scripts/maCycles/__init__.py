@@ -77,7 +77,8 @@ from .panels import cycles_panels, restart_viewports  # They need the names abov
 def startup():
     if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
         cmds.loadPlugin('mayaHydra', quiet=True)
-    from . import materials, nodes, overrides, render, settings, viewport
+    from . import color, materials, nodes, overrides, render, settings, viewport
+    color.startup()
     settings.startup()
     nodes.startup()
     materials.startup()
@@ -87,10 +88,11 @@ def startup():
 
 
 def shutdown():
-    from . import materials, nodes, overrides, render, settings, viewport
+    from . import color, materials, nodes, overrides, render, settings, viewport
     render.deregister()
     viewport.shutdown()
     overrides.shutdown()
     materials.shutdown()
     nodes.shutdown()
     settings.shutdown()
+    color.shutdown()
