@@ -5,6 +5,55 @@ Blender's [Cycles](https://www.cycles-renderer.org) path tracer as a **Hydra ren
 and **Maya 2027**, through mayaHydra, with NVIDIA GPU rendering (OptiX / CUDA), denoising, Cycles shader nodes laid out like Blender,
 and Blender-style render settings.
 
+Free and open source, [Apache License 2.0](LICENSE). Not affiliated with or endorsed by the Blender Foundation, Autodesk
+or NVIDIA.
+
+## Download and install
+
+1. Download the zip for your Maya version from [Releases](https://github.com/devanshutak25/maCycles/releases):
+   `maCycles-1.0.0-maya2026-win64.zip` or `maCycles-1.0.0-maya2027-win64.zip`.
+2. Close Maya, unzip the whole file and double-click `install.bat`. No administrator rights are needed. It checks Maya,
+   MayaUSD and the graphics card and asks for an install folder. The scripts are not signed: if Windows shows "Windows
+   protected your PC", click **More info > Run anyway**.
+3. Start Maya with the new **Maya 2026 (Cycles)** or **Maya 2027 (Cycles)** shortcut. Maya 2026 needs it: the normal
+   icon starts Maya with another USD version, without Cycles.
+4. In a viewport choose **Renderer > (Technology Preview) Hydra Cycles**, or **Cycles > Render Viewport with Cycles**.
+   The first GPU render can take minutes to start.
+
+To upgrade, run the new `install.bat` and choose the same folder. To uninstall, run `uninstall.bat` in the install
+folder (default `%LOCALAPPDATA%\maCycles` or `%LOCALAPPDATA%\maCycles-2027`). The `README.txt` in the zip is the manual.
+
+**Requirements**
+
+- Windows 10 or 11, 64-bit.
+- Maya 2026 with MayaUSD 0.34.5, or Maya 2027 with MayaUSD 0.38.0
+  ([MayaUSD releases](https://github.com/Autodesk/maya-usd/releases)). The installer warns about other versions, which
+  are untested.
+- For GPU rendering: NVIDIA RTX 20 series or newer, **driver 580 or newer**. Everything else renders on the CPU.
+
+**Final renders:** set **Render Settings > Render Using** to **Cycles** and use Maya's Render View, **Cycles > Render
+Sequence**, or the command line (`-usdVersion 0.25.5` for Maya 2026 only):
+
+```
+Render -usdVersion 0.25.5 -r cycles -s 1 -e 10 -rd D:\renders scene.mb
+```
+
+**Known limitations** (all of them are in the [artist README](src/hydra/maya/package/README.txt), section 5)
+
+- Tested on one PC with an NVIDIA RTX 4090. Other cards, PCs without an NVIDIA card and CUDA are untested. No AMD or
+  Intel GPU rendering.
+- TODO(v1) Colors do not follow Maya's rendering space (ACEScg by default) consistently.
+- TODO(v1) Animated materials and animated Cycles light and object settings stay at the first frame in sequences.
+- TODO(v1) File textures with "Use Image Sequence" show one fixed image.
+- Render Setup layers are untested.
+- Not translated: aiColorCorrect, aiUserDataColor, aiTriplanar, aiRampRgb, aiNoise, Maya's procedural noises, projection
+  and bump3d.
+- OpenVDB volumes only through USD, not from aiVolume, Bifrost or Maya fluids.
+- The release does not include NVIDIA DLSS.
+
+**Support:** report problems and ask questions in [Issues](https://github.com/devanshutak25/maCycles/issues); section 6
+of the artist README says what to add. Changes are in [CHANGELOG.md](CHANGELOG.md).
+
 ## Maya 2026 and 2027
 
 > **Status: viewport and final renders.** Cycles renders in the Maya viewport through **mayaHydra** (Hydra for
@@ -29,6 +78,10 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=<
 cmake --build build && cmake --install build
 ```
 
+For Maya 2027 use its `USD` folder and devkit, `Maya2027` as `MAYA_LOCATION` and `<install>/usd-0.25.11`: one build per
+Maya version. NVIDIA DLSS is off unless you build with your own SDK (`-DWITH_CYCLES_DLSS=ON`, see `BUILDING.md`). The
+version number is in `src/hydra/maya/maCycles.mod`.
+
 Optional libraries, whose precompiled versions do not work in Maya:
 
 - **OpenVDB**: Maya loads another `openvdb.dll`, so the DLL needs another name: a copy of it, with an import library
@@ -42,14 +95,14 @@ Optional libraries, whose precompiled versions do not work in Maya:
 **Use:** put a module file in `Documents\maya\modules`:
 
 ```
-+ MAYAVERSION:2026 PLATFORM:win64 maCycles 0.1.0 <install>/usd-%MULTI_USD_VERSION%
++ MAYAVERSION:2026 PLATFORM:win64 maCycles 1.0.0 <install>/usd-%MULTI_USD_VERSION%
 PXR_PLUGINPATH_NAME+:=hydra
 PATH+:=.
 PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx
 MAYA_RENDER_DESC_PATH+:=renderDesc
 ```
 
-(Maya 2027: `+ MAYAVERSION:2027 PLATFORM:win64 maCycles 0.1.0 <install>/usd-0.25.11`, and one more line
+(Maya 2027: `+ MAYAVERSION:2027 PLATFORM:win64 maCycles 1.0.0 <install>/usd-0.25.11`, and one more line
 `MAYA_HYDRA_USE_CAMERA_PRIM=0`: the camera prims of mayaHydra 0.8 miss the film fit.) For Maya 2026,
 start Maya with `maya.exe -usdVersion 0.25.5` (Maya 2026 starts with USD 0.24.11 by default; then the module finds
 no folder and stays off), load the `mayaUsdPlugin`, `mayaHydra` and `maCycles` plug-ins, and choose
@@ -66,8 +119,9 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
 - **Materials**: Maya shading networks go to Cycles as MaterialX documents (a hidden, unsaved `renderDocument`
   attribute that mayaHydra reads), instead of mayaHydra's UsdPreviewSurface: standardSurface, aiStandardSurface
   and openPBRSurface with all their inputs, lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat,
-  aiMixShader, with file, aiImage, place2dTexture, bump2d (bump and normal maps), aiNormalMap, checker,
-  blendColors, reverse, multiplyDivide and luminance nodes. Other nodes use their attribute values.
+  layeredShader, aiMixShader, aiLayerShader, aiStandardHair (on curves) and displacement shaders, with file, aiImage,
+  place2dTexture, ramp, layeredTexture, checker, bump2d (bump and normal maps), aiNormalMap and the common utility nodes
+  (the artist README lists them). Other nodes use their attribute values.
 - **Cycles shader nodes**: every Cycles shader node as a Maya node (`cyclesPrincipledBsdf`, `cyclesNoiseTexture`,
   `cyclesRgbRamp`, `cyclesMixClosure`, ...), with Blender's inputs, labels, menus, panels and defaults, in a
   **Cycles** section of the Hypershade and Node Editor create lists. They connect to each other and to Maya nodes
@@ -75,7 +129,8 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   rendered with its Cycles surface shader. The nodes are generated at build time from the Cycles node registry
   (`maya/shader2maya.py`, like the Houdini shader nodes) with a MaterialX node definition per node
   (`mtlx/cycles_nodes.mtlx`, found through `PXR_MTLX_PLUGIN_SEARCH_PATHS`); the render delegate creates the Cycles
-  node of each. They do not show in Maya's own viewport renderer or software renders.
+  node of each. Maya's own viewport shows them with a simple diffuse
+  color; software renders do not show them.
 - **Script node** (`cyclesScript`, builds with OSL): an OSL shader file, like Blender's Script node. **Load Shader**
   gives the node an attribute per shader parameter (under Extra Attributes), also after edits of the file; from
   Python `maCycles.script.load(node)`. Needs **Open Shading Language** in the render settings and the CPU or OptiX.
@@ -105,10 +160,10 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   viewport render a few seconds after it starts in scenes with file textures (Maya adds the UVs once it has loaded
   them, which mayaHydra misses).
 
-**Package for artists:** `src/hydra/maya/package` has a per-user installer (`install.bat` / `install.ps1`, Windows
-PowerShell 5.1, no admin rights: checks Maya 2026, the exact MayaUSD version and the GPU, copies the install, writes
-the module file and a "Maya 2026 (Cycles)" shortcut, `uninstall.bat` restores) and the artist `README.txt`. Zip them
-next to the `usd-0.25.5` install folder.
+**Package for artists:** `src/hydra/maya/package` has a per-user installer for both Maya versions (`install.bat` /
+`install.ps1`, Windows PowerShell 5.1, no admin rights: checks Maya, MayaUSD and the GPU, copies the install, writes the
+module file and the shortcuts; `uninstall.bat` restores) and the artist `README.txt`, a template for both versions. Zip
+them next to the `usd-0.25.5` or `usd-0.25.11` install folder: one Maya version per zip.
 
 Maya-specific changes: CMake support for USD packages like MayaUSD's devkit (versioned and suffixed library names,
 its Python), no bundled DLLs whose names clash with Maya's or Arnold's (`sycl8.dll`, `vulkan-1.dll`), a fix for a
@@ -119,14 +174,13 @@ Cycles nodes in MaterialX documents (also mixed with MaterialX nodes).
 
 ## Base: Cycles for hcycles
 
-This is the Cycles fork used by [hcycles](https://projects.blender.org/cjhosken/hcycles) (branch `houdini-22`),
-the Cycles renderer for SideFX Houdini. It carries two patch series on top of Blender's Cycles `main`:
+maCycles is built on the Cycles fork of [hCycles](https://github.com/devanshutak25/hcycles), the Cycles renderer for
+SideFX Houdini, which started from Christopher Hosken's [hdCycles](https://projects.blender.org/cjhosken/hdCycles). It carries two patch series on top of Blender's Cycles `main`:
 
 - `hc/core`: Cycles core and kernel changes.
 - `hc/hydra`: Hydra render delegate changes, on top of `hc/core`.
 
-The Houdini plugin (package, shader nodes, render settings, documentation) lives in hcycles, which builds this
-repository as its `cycles` submodule. Start there to build or use the renderer.
+For Houdini, use hCycles instead of this repository.
 
 Cycles Renderer
 ===============
