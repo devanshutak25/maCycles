@@ -3154,10 +3154,13 @@ void HdCyclesDelegate::UpdateWorld(const ResolvedSettings &settings)
     else {
       EnvironmentTextureNode *envNode = graph->create_node<EnvironmentTextureNode>();
       envNode->set_filename(ustring(texture));
+      /* By the file, like dome lights: image nodes start with scene linear. */
+      envNode->set_colorspace(u_colorspace_auto);
       textureNode = envNode;
     }
     graph->connect(coordNode->output("Object"), textureNode->input("Vector"));
     graph->connect(textureNode->output("Color"), bgNode->input("Color"));
+    HdCyclesMaterial::ResolveTextures(graph.get());
   }
 
   _renderParam->SetWorldGraph(std::move(graph));
