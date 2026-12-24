@@ -93,7 +93,11 @@ from .panels import cycles_panels, restart_viewports  # They need the names abov
 
 def startup():
     if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
-        cmds.loadPlugin('mayaHydra', quiet=True)
+        try:
+            cmds.loadPlugin('mayaHydra', quiet=True)
+        except RuntimeError as e:
+            # The plug-in stays loaded: scenes with Cycles nodes need its node types.
+            cmds.warning('Cycles: mayaHydra could not be loaded, Cycles cannot render: %s' % e)
     from . import materials, nodes, overrides, render, settings, viewport
     settings.startup()
     nodes.startup()
