@@ -22,7 +22,9 @@
 
 #  include <openvdb/tools/GridTransformer.h>
 
+#  include <algorithm>
 #  include <cmath>
+#  include <fstream>
 #endif
 
 #include <pxr/imaging/hd/sceneDelegate.h>
@@ -64,6 +66,45 @@ struct ResampleGridOp {
   }
 };
 
+/* Whether a VDB file ends before its last grid does. OpenVDB does not check its reads: past the
+ * end of the file it takes the size of a name from uninitialized memory, up to 4 GB. */
+class VDBFileCheck : private openvdb::io::Archive {
+ public:
+  bool IsTruncated(const std::string &filePath)
+  {
+    std::ifstream file(filePath, std::ios_base::in | std::ios_base::binary);
+    if (!file) {
+      return false; /* OpenVDB reports it. */
+    }
+    file.exceptions(std::ios_base::eofbit | std::ios_base::failbit | std::ios_base::badbit);
+    try {
+      file.seekg(0, std::ios_base::end);
+      const int64_t size = file.tellg();
+      file.seekg(0);
+
+      /* Like openvdb::io::File::open(). */
+      readHeader(file);
+      setFormatVersion(file);
+      setLibraryVersion(file);
+      openvdb::MetaMap().readMeta(file);
+      if (!inputHasGridOffsets()) {
+        return false;
+      }
+      int64_t end = 0;
+      for (int i = readGridCount(file); i > 0; --i) {
+        openvdb::io::GridDescriptor descriptor;
+        descriptor.read(file);
+        descriptor.seekToEnd(file);
+        end = std::max(end, descriptor.getEndPos());
+      }
+      return size < end;
+    }
+    catch (const std::ios_base::failure &) {
+      return true;
+    }
+  }
+};
+
 }  // namespace
 
 class HdCyclesVolumeLoader : public VDBImageLoader {
@@ -75,25 +116,36 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
                        const float clipping,
                        const int precision,
                        const float resolution)
-      : VDBImageLoader(gridName, clipping)
+      : VDBImageLoader(gridName, clipping),
+        _filePath(filePath),
+        _houdiniField(houdiniField),
+        _fieldIndex(fieldIndex),
+        _resolution(resolution)
   {
 #  ifdef WITH_NANOVDB
     this->precision = precision;
 #  else
     (void)precision;
 #  endif
-    Load(filePath, gridName, houdiniField, fieldIndex);
-    /* Blender's level: a power of two, 0.6 halves the resolution like 0.5 (BKE volume.cc
-     * BKE_volume_simplify_level, 16 for 0). */
-    const int level = resolution > 0.0f ? int(std::ceil(-std::log2(resolution))) : 16;
-    if (grid && level > 0) {
-      /* Grids of other types (masks, points) are left as they are; load_metadata rejects them. */
-      const openvdb::GridBase::ConstPtr known = openvdb_convert_to_known_type(grid);
-      ResampleGridOp op{1.0f / float(1 << std::min(level, 16)), nullptr};
-      if (known && openvdb_grid_type_operation(known, op)) {
-        grid = op.result;
-      }
+    LoadGrid();
+    _found = grid != nullptr;
+  }
+
+  /* Loads the grid again if it was freed. True if it did. */
+  bool ReloadGrid()
+  {
+    /* Not one that was never found: the error is already in the log. */
+    if (grid || !_found) {
+      return false;
     }
+    LoadGrid();
+    return grid != nullptr;
+  }
+
+  /* Unlike cleanup(), keeps a NanoVDB grid that is not on the device yet. */
+  void FreeGrid()
+  {
+    grid.reset();
   }
 
   /* The same grid (Houdini's cached volumes) with another clipping or precision is another
@@ -109,6 +161,22 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
   }
 
  private:
+  void LoadGrid()
+  {
+    Load(_filePath, grid_name, _houdiniField, _fieldIndex);
+    /* Blender's level: a power of two, 0.6 halves the resolution like 0.5 (BKE volume.cc
+     * BKE_volume_simplify_level, 16 for 0). */
+    const int level = _resolution > 0.0f ? int(std::ceil(-std::log2(_resolution))) : 16;
+    if (grid && level > 0) {
+      /* Grids of other types (masks, points) are left as they are; load_metadata rejects them. */
+      const openvdb::GridBase::ConstPtr known = openvdb_convert_to_known_type(grid);
+      ResampleGridOp op{1.0f / float(1 << std::min(level, 16)), nullptr};
+      if (known && openvdb_grid_type_operation(known, op)) {
+        grid = op.result;
+      }
+    }
+  }
+
   void Load(const std::string &filePath,
             const std::string &gridName,
             const bool houdiniField,
@@ -135,6 +203,11 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
 #  endif
     try {
       openvdb::initialize();
+      if (VDBFileCheck().IsTruncated(filePath)) {
+        LOG_ERROR << "Error loading OpenVDB file '" << filePath << "', grid '" << gridName
+                  << "': the file is truncated";
+        return;
+      }
       openvdb::io::File file(filePath);
 #  ifdef OPENVDB_USE_DELAYED_LOADING
       file.setCopyMaxBytes(0);
@@ -160,6 +233,12 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
                 << "': Unknown non-standard exception";
     }
   }
+
+  const std::string _filePath;
+  const bool _houdiniField;
+  const int _fieldIndex;
+  const float _resolution;
+  bool _found = false;
 };
 #endif
 
@@ -256,6 +335,28 @@ ImageHandle HdCyclesField::GetImageHandle(Scene *scene,
   (void)precision;
   (void)resolution;
   return ImageHandle();
+#endif
+}
+
+bool HdCyclesField::ReloadGrid(const ImageHandle &handle)
+{
+#ifdef WITH_OPENVDB
+  HdCyclesVolumeLoader *const loader = dynamic_cast<HdCyclesVolumeLoader *>(handle.vdb_loader());
+  return loader && loader->ReloadGrid();
+#else
+  (void)handle;
+  return false;
+#endif
+}
+
+void HdCyclesField::FreeGrid(const ImageHandle &handle)
+{
+#ifdef WITH_OPENVDB
+  if (auto *const loader = dynamic_cast<HdCyclesVolumeLoader *>(handle.vdb_loader())) {
+    loader->FreeGrid();
+  }
+#else
+  (void)handle;
 #endif
 }
 

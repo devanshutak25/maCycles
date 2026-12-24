@@ -107,6 +107,7 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
       num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
       display_rgba_half_(device, "display buffer half", MEM_READ_WRITE),
+      pass_pixels_(device, "pass pixels", MEM_READ_WRITE, MEM_FLAG_OPTIONAL),
       max_num_paths_(0),
       min_num_active_main_paths_(0),
       max_active_main_path_index_(0)
@@ -1286,6 +1287,23 @@ void PathTraceWorkGPU::denoise_volume_guiding_buffers()
   }
 }
 
+void PathTraceWorkGPU::light_cache_fold()
+{
+  const int work_size = effective_buffer_params_.width * effective_buffer_params_.height;
+  if (work_size == 0) {
+    return;
+  }
+
+  const DeviceKernelArguments args(&buffers_->buffer.device_pointer,
+                                   &effective_buffer_params_.full_x,
+                                   &effective_buffer_params_.full_y,
+                                   &effective_buffer_params_.width,
+                                   &effective_buffer_params_.height,
+                                   &effective_buffer_params_.offset,
+                                   &effective_buffer_params_.stride);
+  queue_->enqueue(DEVICE_KERNEL_LIGHT_CACHE_FOLD, work_size, args);
+}
+
 bool PathTraceWorkGPU::copy_render_buffers_from_device()
 {
   /* May not exist if cancelled before rendering started. */
@@ -1307,6 +1325,65 @@ bool PathTraceWorkGPU::copy_render_buffers_from_device()
     buffer.copy_from_device(y, buffer.data_width, min(chunk_rows, num_rows - y));
   }
   return !device_->have_error();
+}
+
+bool PathTraceWorkGPU::alloc_render_tile_pixels_on_device()
+{
+  if (!buffers_->buffer.device_pointer) {
+    return false;
+  }
+  /* Allocated for the whole buffer, so that a lower start resolution does not allocate again.
+   * Its host memory is page-locked (CUDA), copies to it are about twice as fast. */
+  const size_t num_floats = size_t(buffers_->params.width) * buffers_->params.height * 4;
+  if (pass_pixels_.size() < max(num_floats, size_t(1))) {
+    pass_pixels_.alloc(max(num_floats, size_t(1)));
+  }
+  if (!pass_pixels_.device_pointer) {
+    /* Not through the queue, which needs the allocation to succeed. */
+    pass_pixels_.zero_to_device();
+  }
+  return pass_pixels_.device_pointer != 0;
+}
+
+float *PathTraceWorkGPU::get_render_tile_pixels_on_device(
+    const PassAccessor::PassAccessInfo &pass_access_info,
+    const float exposure,
+    const int num_samples,
+    const int num_components,
+    const bool use_effective_params)
+{
+  /* The device writes only the channels of the pass: the host accessor pads the rest. */
+  const PassInfo pass_info = Pass::get_info(pass_access_info.type,
+                                            pass_access_info.mode,
+                                            pass_access_info.include_albedo,
+                                            pass_access_info.is_lightgroup);
+  if (pass_info.num_components != num_components ||
+      is_volume_guiding_pass(pass_access_info.type) || !alloc_render_tile_pixels_on_device())
+  {
+    return nullptr;
+  }
+
+  /* Like PathTraceWork::get_render_tile_pixels() of the only work. */
+  const BufferParams &buffer_params = !use_effective_params ? buffers_->params :
+                                      pass_access_info.mode == PassMode::DENOISED ?
+                                                              effective_denoised_buffer_params_ :
+                                                              effective_buffer_params_;
+  const size_t num_floats = size_t(buffer_params.window_width) * buffer_params.window_height *
+                            num_components;
+
+  PassAccessor::Destination destination;
+  destination.d_pixels = pass_pixels_.device_pointer;
+  destination.num_components = num_components;
+
+  const PassAccessorGPU pass_accessor(queue_.get(), pass_access_info, exposure, num_samples);
+  if (!pass_accessor.get_render_tile_pixels(buffers_.get(), buffer_params, destination)) {
+    return nullptr;
+  }
+  /* Only the pixels written, not the whole allocation. The accessor synchronized the queue. */
+  if (num_floats) {
+    pass_pixels_.copy_from_device(0, num_floats, 1);
+  }
+  return device_->have_error() ? nullptr : pass_pixels_.data();
 }
 
 bool PathTraceWorkGPU::copy_render_buffers_to_device()

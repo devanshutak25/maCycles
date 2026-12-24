@@ -315,6 +315,12 @@ std::map<std::string, VtValue> ParseShaderStringArguments(const std::string &tex
   return arguments;
 }
 
+static bool UseLensShader(const HdContainerDataSourceHandle &primDs)
+{
+  return VtValue::Cast<bool>(GetCameraAttribute(primDs, "karma", "camera:use_lensshader"))
+      .GetWithDefault(false);
+}
+
 /* Karma lens parameters of a camera with Use Lens Shader on (Camera LOP Karma tab): the
  * kma_physicallens or kma_roomlens node of the bound Lens Material, else the arguments of the
  * lens shader string of the Lens Shader VOP (kma_physicallens, kma_roomlens or kma_uvlens). The
@@ -325,9 +331,7 @@ bool ReadKarmaLens(HdSceneDelegate *sceneDelegate,
                    bool &lensMaterial,
                    std::string &lensType)
 {
-  if (!VtValue::Cast<bool>(GetCameraAttribute(primDs, "karma", "camera:use_lensshader"))
-           .GetWithDefault(false))
-  {
+  if (!UseLensShader(primDs)) {
     return false;
   }
 
@@ -562,6 +566,11 @@ HdCyclesCamera::HdCyclesCamera(const SdfPath &sprimId) : HdCamera(sprimId)
 
 HdCyclesCamera::~HdCyclesCamera() = default;
 
+bool HdCyclesCamera::UseLensShaderChanged(const HdSceneIndexBaseRefPtr &sceneIndex) const
+{
+  return sceneIndex && UseLensShader(sceneIndex->GetPrim(GetId()).dataSource) != _useLensShader;
+}
+
 HdDirtyBits HdCyclesCamera::GetInitialDirtyBitsMask() const
 {
   return DirtyBits::AllDirty;
@@ -581,6 +590,12 @@ void HdCyclesCamera::Sync(HdSceneDelegate *sceneDelegate,
 
   HdCameraSchema cameraSchema = HdCameraSchema::GetFromParent(primDs);
   HdContainerDataSourceHandle cameraDs = cameraSchema.GetContainer();
+
+  /* The render pass syncs the camera again for a switched Use Lens Shader (no notice). */
+  if (UseLensShader(primDs) != _useLensShader) {
+    _useLensShader = !_useLensShader;
+    *dirtyBits |= DirtyBits::DirtyParams;
+  }
 
   /* Read the shutter window from the camera prim so animated transforms can
    * be sampled across it for motion blur. */
@@ -795,9 +810,8 @@ void HdCyclesCamera::Sync(HdSceneDelegate *sceneDelegate,
     }
 
     /* Karma's Physical Lens and Room Lens as the shipped OSL cameras, unless the camera has a
-     * Cycles custom lens or panorama. shortcut: edits of the lens material do not re-sync the camera (nothing
-     * dirties it), a husk render or a camera edit picks them up; add a dependency on the bound
-     * material if live lens edits are needed. */
+     * Cycles custom lens or panorama. HdCyclesResyncSceneIndex dirties the camera for edits of
+     * the lens material. */
     settings.karmaLens = false;
     std::map<std::string, VtValue> lens, script;
     bool lensMaterial = false;

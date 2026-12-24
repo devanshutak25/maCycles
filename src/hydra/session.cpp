@@ -64,7 +64,7 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
     {HdAovTokens->color, PASS_COMBINED},
     {HdAovTokens->depth, PASS_DEPTH},
     {HdAovTokens->normal, PASS_NORMAL},
-    // Written by every shader from object attributes (HdCyclesMaterial::AddIdAOVs)
+    // Written by every shader from object attributes (HdCyclesMaterial::FinishGraph)
     {HdAovTokens->primId, PASS_AOV_VALUE},
     {HdAovTokens->instanceId, PASS_AOV_VALUE},
     // Source names of Karma's render vars (Karma Render Settings LOP)
@@ -92,192 +92,8 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
     {TfToken("material_index"), PASS_MATERIAL_ID},
 };
 
-// Light path expressions of Karma's AOVs that a Cycles pass holds exactly. Every other expression
-// is a PASS_LPE pass, written by the LPE engine (scene/film_lpe.cpp, kernel/film/lpe.h).
-const std::unordered_map<string, PassType> kLpeToPass = {
-    {"C.*[LO]", PASS_COMBINED},
-    // Seen directly: lights, geometry lights and the dome (visible lights pass), and the other
-    // emissive objects (emission pass, without the lights then)
-    {"CL", PASS_VISIBLE_LIGHTS},
-    {"C<L>", PASS_VISIBLE_LIGHTS},
-    {"CO", PASS_EMISSION},
-    {"C<O>", PASS_EMISSION},
-};
-
-// A light path expression without spaces, but in quoted tags, which keep them (tag "key light"):
-// one pass per distinct expression.
-string NormalizeLpe(const string &authored)
-{
-  string lpe;
-  bool quoted = false;
-  for (const char c : authored) {
-    quoted ^= c == '\'';
-    if (c != ' ' || quoted) {
-      lpe += c;
-    }
-  }
-  return lpe;
-}
-
-// Karma's shadow of an expression X, made of the passes of X and `unoccluded;X`
-const char *const kLpeShadowPrefix = "shadow;";
-
-// Splits Karma's `shadow;X` and `holdout;shadow;X` (`holdouts;` is Karma's alias) into the
-// prefix before `shadow;` and X. False for other expressions.
-bool SplitLpeShadow(const string &lpe, string &prefix, string &expr)
-{
-  const size_t at = lpe.find(kLpeShadowPrefix);
-  if (at == string::npos) {
-    return false;
-  }
-  prefix = lpe.substr(0, at);
-  expr = lpe.substr(at + strlen(kLpeShadowPrefix));
-  return prefix.empty() || prefix == "holdout;" || prefix == "holdouts;";
-}
-
-// Karma's `holdout;` (or `holdouts;`) among the prefixes
-bool IsHoldoutLpe(const string &lpe)
-{
-  for (size_t begin = 0, end; (end = lpe.find(';', begin)) != string::npos; begin = end + 1) {
-    const string prefix = lpe.substr(begin, end - begin);
-    if (prefix == "holdout" || prefix == "holdouts") {
-      return true;
-    }
-  }
-  return false;
-}
-
 // The coverage of holdouts, the alpha of Karma's `holdout;` render vars (film_lpe.cpp)
 const char *const kLpeHoldoutCoverage = "holdoutcoverage;C";
-
-// Karma's `!X` (after the prefixes), which the output driver writes as 1 - X
-bool IsNegatedLpe(const string &lpe)
-{
-  const size_t at = lpe.rfind(';');
-  return lpe.compare(at == string::npos ? 0 : at + 1, 1, "!") == 0;
-}
-
-PassType LpeToPassType(const string &lpe)
-{
-  const auto it = kLpeToPass.find(NormalizeLpe(lpe));
-  if (it != kLpeToPass.end()) {
-    return it->second;
-  }
-  return lpe.empty() ? PASS_NONE : PASS_LPE;
-}
-
-// Why the LPE engine writes nothing for each of the expressions (sorted, as Film compiles them),
-// or an empty string. One compile: the engine logs each dropped expression once (KNOWN_ISSUES #131).
-std::vector<string> LpeErrors(const std::vector<string> &lpes)
-{
-  vector<std::pair<ustring, int>> all;
-  for (const string &lpe : lpes) {
-    all.emplace_back(ustring(lpe), int(all.size()));
-  }
-  LpeTables tables;
-  vector<string> failed;
-  lpe_compile(all, tables, &failed);
-  std::vector<bool> written(lpes.size(), false);
-  for (const int2 &rule : tables.rule) {
-    written[rule.x] = true;
-  }
-
-  // Parse errors, prefixes, the rule and state limits come from the compile; an expression
-  // that compiled but is in no state's rules can never match.
-  std::vector<string> errors(lpes.size());
-  for (size_t i = 0; i < lpes.size(); i++) {
-    if (!written[i]) {
-      errors[i] = failed[i].empty() ? string("it can never match a light path") : failed[i];
-    }
-  }
-  return errors;
-}
-
-// Expressions OSL compiles, but not as they read (its lpeparse.cpp parseCat): `|` joins only the
-// two elements next to it, so `C[LO]|C.[LO]` is C([LO]|C).[LO] (black), and an expression that
-// starts with a group ends with it, so `(C<RD>L)|(C<RG>L)` is C<RD>L. Empty when neither.
-string LpeOslPitfall(const string &lpe)
-{
-  string expr = lpe.substr(lpe.rfind(';') == string::npos ? 0 : lpe.rfind(';') + 1);
-  if (!expr.empty() && expr[0] == '!') {
-    expr.erase(0, 1);
-  }
-  const string joins =
-      "'|' joins only the two events next to it, not the sequences around it; write a choice "
-      "of single events in a group, C(<RD>|<RG>)L, or a repetition, C.{0,1}[LO] for "
-      "C[LO]|C.[LO]";
-  struct Group {
-    int elements = 0;
-    int ors = 0;
-  };
-  vector<Group> groups(1);
-  // End of the leading group when the expression starts with one
-  size_t leading_end = string::npos;
-  for (size_t i = 0; i < expr.size(); i++) {
-    const char c = expr[i];
-    if (c == '(') {
-      groups.emplace_back();
-      continue;
-    }
-    if (c == ')') {
-      if (groups.size() < 2) {
-        return string();  // unbalanced: the parser reports it
-      }
-      const Group group = groups.back();
-      groups.pop_back();
-      if (group.ors && group.elements > group.ors + 1) {
-        return joins;
-      }
-      groups.back().elements++;
-      if (groups.size() == 1 && expr[0] == '(' && leading_end == string::npos) {
-        leading_end = i;
-      }
-      continue;
-    }
-    if (c == '|') {
-      groups.back().ors++;
-      continue;
-    }
-    if (leading_end != string::npos) {
-      return "only the leading group " + expr.substr(0, leading_end + 1) +
-             " is read, the rest is ignored";
-    }
-    if (c == '*' || c == '+' || c == '?' || c == '{') {
-      if (c == '{') {
-        i = std::min(expr.find('}', i), expr.size());
-      }
-      continue;  // modifiers of the element before
-    }
-    // An element: an event <...>, a list [...] (holding events), a quoted label or a symbol
-    if (c == '<' || c == '[' || c == '\'') {
-      const char close = c == '<' ? '>' : c == '[' ? ']' : '\'';
-      bool quoted = false;
-      int events = 0;
-      for (i++; i < expr.size(); i++) {
-        if (expr[i] == '\'') {
-          if (close == '\'') {
-            break;
-          }
-          quoted = !quoted;
-        }
-        else if (quoted) {
-        }
-        else if (close == ']' && expr[i] == '<') {
-          events++;
-        }
-        else if (close == ']' && expr[i] == '>') {
-          events--;
-        }
-        else if (expr[i] == close && (close != ']' || events == 0)) {
-          break;
-        }
-      }
-    }
-    groups.back().elements++;
-  }
-  const Group &top = groups[0];
-  return groups.size() == 1 && top.ors && top.elements > top.ors + 1 ? joins : string();
-}
 
 string GetAovSetting(const HdRenderPassAovBinding &aovBinding, const TfToken &key)
 {
@@ -292,14 +108,19 @@ string GetAovSetting(const HdRenderPassAovBinding &aovBinding, const TfToken &ke
 }
 
 // Light path expression of a render var: husk passes it in the AOV settings, others as an
-// "lpe:" AOV name.
-string GetLpe(const HdRenderPassAovBinding &aovBinding)
+// "lpe:" AOV or source name. An empty one is a mistake, not another kind of render var.
+std::optional<string> GetLpe(const HdRenderPassAovBinding &aovBinding)
 {
+  const string sourceName = GetAovSetting(aovBinding, TfToken("sourceName"));
   if (GetAovSetting(aovBinding, TfToken("sourceType")) == "lpe") {
-    return GetAovSetting(aovBinding, TfToken("sourceName"));
+    return sourceName;
   }
-  const string &name = aovBinding.aovName.GetString();
-  return TfStringStartsWith(name, "lpe:") ? name.substr(4) : string();
+  for (const string &name : {aovBinding.aovName.GetString(), sourceName}) {
+    if (TfStringStartsWith(name, "lpe:")) {
+      return name.substr(4);
+    }
+  }
+  return std::nullopt;
 }
 
 // Source name of a render var: husk names AOVs after the render var prim and passes the source
@@ -311,21 +132,31 @@ TfToken GetSourceName(const HdRenderPassAovBinding &aovBinding)
 }
 
 // Cryptomatte render vars have Blender's layer names, "CryptoObject00", "CryptoMaterial01", ...
-// with two ranks per layer.
-const std::pair<const char *, CryptomatteType> kCryptomatteTypes[] = {
-    {"CryptoObject", CRYPT_OBJECT},
-    {"CryptoMaterial", CRYPT_MATERIAL},
-    {"CryptoAsset", CRYPT_ASSET},
+// with two ranks per layer. The refracted Cryptomatte (seen through glass) has "Refract" after
+// the type: "CryptoObjectRefract00", ...
+struct CryptomatteLayer {
+  const char *prefix;
+  CryptomatteType type;
+  bool refract;
+};
+const CryptomatteLayer kCryptomatteTypes[] = {
+    {"CryptoObject", CRYPT_OBJECT, false},
+    {"CryptoMaterial", CRYPT_MATERIAL, false},
+    {"CryptoAsset", CRYPT_ASSET, false},
+    {"CryptoObjectRefract", CRYPT_OBJECT, true},
+    {"CryptoMaterialRefract", CRYPT_MATERIAL, true},
+    {"CryptoAssetRefract", CRYPT_ASSET, true},
 };
 
-bool ParseCryptomatte(const string &name, CryptomatteType &type, int &index)
+bool ParseCryptomatte(const string &name, CryptomatteType &type, int &index, bool &refract)
 {
-  for (const auto &[prefix, cryptomatteType] : kCryptomatteTypes) {
-    const size_t length = strlen(prefix);
-    if (name.size() == length + 2 && TfStringStartsWith(name, prefix) && isdigit(name[length]) &&
-        isdigit(name[length + 1]))
+  for (const CryptomatteLayer &layer : kCryptomatteTypes) {
+    const size_t length = strlen(layer.prefix);
+    if (name.size() == length + 2 && TfStringStartsWith(name, layer.prefix) &&
+        isdigit(name[length]) && isdigit(name[length + 1]))
     {
-      type = cryptomatteType;
+      type = layer.type;
+      refract = layer.refract;
       index = std::stoi(name.substr(length));
       return true;
     }
@@ -383,9 +214,8 @@ bool LightgroupOf(const string &sourceName,
 PassType AovToPassType(const HdRenderPassAovBinding &aovBinding,
                        const std::unordered_set<string> &sceneLightgroups)
 {
-  const string lpe = GetLpe(aovBinding);
-  if (!lpe.empty()) {
-    return LpeToPassType(lpe);
+  if (const std::optional<string> lpe = GetLpe(aovBinding)) {
+    return lpe_read(*lpe).type;
   }
 
   const TfToken sourceName = GetSourceName(aovBinding);
@@ -400,6 +230,11 @@ PassType AovToPassType(const HdRenderPassAovBinding &aovBinding,
     return type;
   }
 
+  /* One number, in any format: the shaders write only the value of the AOV. */
+  if (name == "ray:primid" || name == "ray:element") {
+    return PASS_AOV_VALUE;
+  }
+
   // Other Karma ray values are not supported, but for the geometry values every shader writes
   if (TfStringStartsWith(name, "ray:") && !HdCyclesMaterial::IsGeometryAOV(name)) {
     return PASS_NONE;
@@ -409,6 +244,24 @@ PassType AovToPassType(const HdRenderPassAovBinding &aovBinding,
   const HdFormat format = aovBinding.renderBuffer ? aovBinding.renderBuffer->GetFormat() :
                                                     HdFormatInvalid;
   return HdGetComponentCount(format) == 1 ? PASS_AOV_VALUE : PASS_AOV_COLOR;
+}
+
+// The primvar (or geometry value) that every shader writes to the AOV, empty for others
+string GetAovPrimvar(const HdRenderPassAovBinding &aovBinding)
+{
+  return HdCyclesSession::GetPrimvar(GetSourceName(aovBinding).GetString(),
+                                     TfToken(GetAovSetting(aovBinding, TfToken("sourceType"))));
+}
+
+// Shader AOV passes are matched to AOV Output nodes by name, primvar AOVs get their own
+string GetShaderAovPassName(const HdRenderPassAovBinding &aovBinding)
+{
+  if (!GetAovPrimvar(aovBinding).empty()) {
+    return HdCyclesMaterial::GetPrimvarPassName(aovBinding.aovName.GetString());
+  }
+  // Karma's object ID is the primId AOV every shader writes
+  const TfToken sourceName = GetSourceName(aovBinding);
+  return sourceName == "ray:objectid" ? HdAovTokens->primId.GetString() : sourceName.GetString();
 }
 
 // Whether a render var asks to be denoised: its driver:parameters:aov:cycles:denoise setting, or
@@ -431,6 +284,36 @@ bool AovWantsDenoise(const HdRenderPassAovBinding &aovBinding,
     }
   }
   return false;
+}
+
+// Karma's "Create Separate Denoised AOVs": the denoise image filter names the `<name>_denoise`
+// copy of a render var, and the render var itself stays noisy.
+bool AovHasDenoisedCopy(const HdRenderPassAovBinding &aovBinding,
+                        const std::vector<string> &denoiseAovs)
+{
+  const string names[] = {aovBinding.aovName.GetString(),
+                          GetAovSetting(aovBinding, TfToken("driver:parameters:aov:husk:name")),
+                          GetAovSetting(aovBinding, TfToken("driver:parameters:aov:name"))};
+  for (const string &name : names) {
+    if (!name.empty() && std::find(denoiseAovs.begin(), denoiseAovs.end(), name + "_denoise") !=
+                             denoiseAovs.end())
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+Pass *AddPass(Scene *const scene,
+              const PassType type,
+              const string &name,
+              const PassMode mode = PassMode::NOISY)
+{
+  Pass *pass = scene->create_node<Pass>();
+  pass->set_type(type);
+  pass->set_mode(mode);
+  pass->set_name(ustring(name));
+  return pass;
 }
 
 }  // namespace
@@ -461,9 +344,15 @@ TfToken HdCyclesSession::GetAovSourceName(const HdRenderPassAovBinding &aovBindi
 
 bool HdCyclesSession::IsHoldoutShadow(const HdRenderPassAovBinding &aovBinding)
 {
-  string prefix;
-  string expr;
-  return SplitLpeShadow(NormalizeLpe(GetLpe(aovBinding)), prefix, expr) && !prefix.empty();
+  /* Not `shadow;holdout;X`. */
+  const std::optional<string> lpe = GetLpe(aovBinding);
+  return lpe && string_startswith(lpe_read(*lpe).unoccluded, "holdout");
+}
+
+bool HdCyclesSession::IsMotionPass(const PassType type)
+{
+  return type == PASS_MOTION || type == PASS_DENOISING_BACKWARD_MOTION ||
+         type == PASS_DENOISING_SPECULAR_MOTION;
 }
 
 PassType HdCyclesSession::GetPassType(const TfToken &aovName)
@@ -473,13 +362,17 @@ PassType HdCyclesSession::GetPassType(const TfToken &aovName)
     return hydraAov->second;
   }
   if (TfStringStartsWith(aovName.GetString(), "lpe:")) {
-    return LpeToPassType(aovName.GetString().substr(4));
+    return lpe_read(aovName.GetString().substr(4)).type;
   }
   const NodeEnum *passTypes = Pass::get_type_enum();
   if (passTypes->exists(ustring(aovName.GetString()))) {
     const PassType type = PassType((*passTypes)[aovName.GetText()]);
-    // Shader AOV passes need a name of their own, and cryptomatte needs film settings
-    if (type != PASS_AOV_COLOR && type != PASS_AOV_VALUE && type != PASS_CRYPTOMATTE) {
+    // Shader AOV passes need a name of their own, LPE passes an expression, and cryptomatte needs
+    // film settings
+    if (type != PASS_AOV_COLOR && type != PASS_AOV_VALUE && type != PASS_LPE &&
+        type != PASS_CRYPTOMATTE && type != PASS_CRYPTOMATTE_REFRACT &&
+        type != PASS_CRYPTOMATTE_REFRACT_WEIGHT)
+    {
       return type;
     }
   }
@@ -543,8 +436,32 @@ SceneLock::~SceneLock()
   }
   /* Still locked: the session thread can clear the update tags as soon as the lock is released,
    * before the render pass checks them to reset the render. */
-  if (scene->need_reset()) {
-    session->sceneChanged = true;
+  if (!scene->need_reset()) {
+    return;
+  }
+  static const bool timeLock = TfGetenvBool("HD_CYCLES_TIMING_LOCK", false);
+  /* Viewport: restart the render now, not at the next redraw, so the session thread does not go
+   * on with the old samples. Not while it loads kernels with the scene unlocked: the render pass
+   * limits those resets. A reset that is still pending costs nothing more. */
+  static const bool resetAtSync = TfGetenvBool("HD_CYCLES_RESET_AT_SYNC", false);
+  if (resetAtSync && session->syncResetBuffer && !scene->loading_kernels) {
+    const double start = timeLock ? time_dt() : 0.0;
+    Session *const cyclesSession = session->session;
+    cyclesSession->reset(cyclesSession->params, *session->syncResetBuffer);
+    /* After the cancel: a last write of the old render must not mark the new one converged. The
+     * new render cannot write before the scene is unlocked. */
+    session->ResetConverged();
+    session->syncReset = true;
+    if (timeLock) {
+      printf("hdCycles timing: reset at the sync, waited %.3f ms for the render (thread %lu)\n",
+             (time_dt() - start) * 1000.0,
+             NativeThreadId());
+    }
+    return;
+  }
+  session->sceneChanged = true;
+  if (timeLock && session->sceneChangedTime == 0.0) {
+    session->sceneChangedTime = time_dt();
   }
 }
 
@@ -569,6 +486,20 @@ HdCyclesSession::~HdCyclesSession()
     const SceneLock lock(this);
     FlushDeletedNodes();
   }
+}
+
+/* The default world. Every color needs a new graph: compiling a black one removes its Background
+ * node, and a graph compiles only once. */
+static unique_ptr<ShaderGraph> ConstantWorldGraph(const float3 color)
+{
+  unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+
+  BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
+  bgNode->set_color(color);
+
+  graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
+
+  return graph;
 }
 
 void HdCyclesSession::CreateSession(const SessionParams &params, const SceneParams &scene_params)
@@ -610,17 +541,8 @@ void HdCyclesSession::CreateSession(const SessionParams &params, const ScenePara
   }
 
   // Create background with ambient light
-  {
-    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
-
-    BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
-    bgNode->set_color(one_float3());
-
-    graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
-
-    scene->default_background->set_graph(std::move(graph));
-    scene->default_background->tag_update(scene);
-  }
+  scene->default_background->set_graph(ConstantWorldGraph(one_float3()));
+  scene->default_background->tag_update(scene);
 
   /* Karma's defaults where Cycles' differ: volumes without a material scatter white (Cycles' 0.5
    * grey), and Volume Limit 0 (Blender's Volume Bounces too, Cycles' 7) while the Cycles setting
@@ -668,6 +590,9 @@ void HdCyclesSession::RecreateSession(const SessionParams &params, const ScenePa
   _studioObject = nullptr;
   _customWorld = false;
   _customWorldShader = nullptr;
+  /* The new session renders after the render pass resets it. */
+  syncResetBuffer.reset();
+  syncReset = false;
   {
     /* The new scene prints its warnings again. Its materials are all deleted (IsSessionUnused),
      * which removed their warnings already. */
@@ -676,8 +601,16 @@ void HdCyclesSession::RecreateSession(const SessionParams &params, const ScenePa
     _storedMaterialWarnings = 0;
     _printedMaterialWarnings.clear();
   }
-  delete session;
+  /* Houdini reads the render stats on its UI thread while the first sync runs this. */
+  _retiredSessions.emplace_back(session);
   CreateSession(params, scene_params);
+  session->set_pause(_paused);
+}
+
+void HdCyclesSession::SetPause(const bool pause)
+{
+  _paused = pause;
+  session->set_pause(pause);
 }
 
 void HdCyclesSession::DeleteNode(Object *node)
@@ -836,6 +769,13 @@ void HdCyclesSession::SortSceneNodes()
            << " s";
 }
 
+bool HdCyclesSession::CanCull(const bool cameraCull, const bool distanceCull) const
+{
+  return session->params.background && _culling.simplify &&
+         ((cameraCull && _culling.useCameraCull) ||
+          (distanceCull && _culling.useDistanceCull && _culling.distanceCullMargin != 0.0f));
+}
+
 void HdCyclesSession::CullObjects(Scene *scene)
 {
   if (_cullObjects.empty()) {
@@ -958,6 +898,14 @@ void HdCyclesSession::FlushDeletedNodes()
     for (const auto &[shader, path] : _deletedShaders) {
       shaders.insert(shader);
     }
+    set<const Geometry *> geometryLights;
+    if (meshLights > 0) {
+      for (const Object *object : scene->objects) {
+        if (object->get_is_geometry_light()) {
+          geometryLights.insert(object->get_geometry());
+        }
+      }
+    }
     for (Geometry *geom : scene->geometry) {
       const array<Node *> &used = geom->get_used_shaders();
       if (std::none_of(used.begin(), used.end(), [&](Node *node) {
@@ -970,25 +918,47 @@ void HdCyclesSession::FlushDeletedNodes()
                                geom->is_volume() ? scene->default_volume :
                                                    scene->default_surface;
       array<Node *> usedShaders = used;
+      /* Without its material a geometry light emits its own light. */
+      bool sync = geometryLights.count(geom) != 0;
       for (Node *&node : usedShaders) {
         const auto it = _deletedShaders.find(static_cast<Shader *>(node));
         if (it != _deletedShaders.end()) {
           node = fallback;
-          const std::lock_guard<thread_mutex> lock(_resyncMaterialIdsMutex);
-          _unboundGeometry[it->second].insert(geom->name.string());
+          /* The mesh keeps the displaced points until it reads them again. */
+          sync |= it->first->has_displacement &&
+                  it->first->get_displacement_method() != DISPLACE_BUMP;
+          /* Hydra may not sync the binding either when the material is back (an undo), which it
+           * can be already while the commit was deferred. */
+          if (SdfPath::IsValidPathString(it->second) &&
+              SdfPath::IsValidPathString(geom->name.string()))
+          {
+            materialUsers.Set(SdfPath(geom->name.string()),
+                              TfToken(),
+                              SdfPath(it->second),
+                              HdCyclesMaterialUsers::MATERIAL_MISSING);
+          }
         }
+      }
+      if (sync && SdfPath::IsValidPathString(geom->name.string())) {
+        RequestRebind(SdfPath(geom->name.string()));
       }
       fallback->tag_used(scene);
       geom->set_used_shaders(usedShaders);
       geom->tag_update(scene, false);
     }
-    scene->delete_nodes(shaders);
-    _deletedShaders.clear();
-    /* A material back at its path before this flush (an undo while the commit was deferred) found
-     * no geometry to bind again in its first sync. */
-    for (const Shader *shader : scene->shaders) {
-      RequestRebind(shader->name.string());
+    /* The world of a deleted light: UpdateScene() sets the next one. Before the counts are
+     * cleared: a later change would take the count below zero, which Cycles takes for a used
+     * shader. */
+    if (shaders.count(scene->background->get_shader())) {
+      scene->background->set_shader(scene->default_background);
     }
+    scene->delete_nodes(shaders);
+    /* Cycles keeps deleted shaders: release the images of their graphs. */
+    for (Shader *shader : shaders) {
+      shader->set_graph(make_unique<ShaderGraph>());
+      shader->tag_update(scene);
+    }
+    _deletedShaders.clear();
   }
 }
 
@@ -1152,8 +1122,12 @@ void HdCyclesSession::UpdateScene()
       const bool domeOverride = overrideLighting == 3;
       scene->background->set_transparent(_transparentBackground.value_or(!customWorld) ||
                                          viewportDome || baking);
-      scene->background->set_visibility(PATH_RAY_VISIBILITY_ALL);
-      scene->background->set_lightgroup(ustring());
+      /* The render settings of the background. Not for the world that replaces a dome light, and
+       * not for the viewport's lighting preview. */
+      const bool authored = domes.empty() && !viewportDome;
+      scene->background->set_visibility(authored ? _backgroundVisibility :
+                                                   PATH_RAY_VISIBILITY_ALL);
+      scene->background->set_lightgroup(authored ? _backgroundLightgroup : ustring());
 
       /* Set background color depending to non-zero value if there are no
        * lights in the scene, to match behavior of other renderers. Override Lighting: black but
@@ -1162,13 +1136,9 @@ void HdCyclesSession::UpdateScene()
                            (have_lights || _emissiveObjects || overrideLighting) ?
                                           zero_float3() :
                                           make_float3(0.5f);
-      /* A new graph: compiling a black one removes its background node, so later colors were
-       * lost (a black world after Override Lighting or removing the last light). */
-      unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
-      BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
-      bgNode->set_color(color);
-      graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
-      scene->default_background->set_graph(std::move(graph));
+      scene->default_background->set_graph(ConstantWorldGraph(color));
+      /* Recompile: the shader kept its color from before (white world light after removing a
+       * dome light while other lights stay). */
       scene->default_background->tag_update(scene);
     }
     else {
@@ -1261,9 +1231,10 @@ void HdCyclesSession::UpdateStudioLight(Scene *scene, const bool enable)
       Light *light = static_cast<Light *>(_studioObject->get_geometry());
       scene->delete_node(_studioObject);
       scene->delete_node(light);
-      scene->delete_node(_studioWorld);
       _studioObject = nullptr;
-      _studioWorld = nullptr;
+      /* Release its image, the shader is used again the next time. */
+      _studioWorld->set_graph(make_unique<ShaderGraph>());
+      _studioWorld->tag_update(scene);
     }
     return;
   }
@@ -1287,6 +1258,7 @@ void HdCyclesSession::UpdateStudioLight(Scene *scene, const bool enable)
   coords->set_use_transform(true);
   EnvironmentTextureNode *texture = graph->create_node<EnvironmentTextureNode>();
   texture->set_filename(ustring(_studioLight.file));
+  texture->set_colorspace(u_colorspace_auto);
   graph->connect(coords->output("Object"), texture->input("Vector"));
   /* strength + is_camera * strength * (opacity - 1) */
   LightPathNode *lightPath = graph->create_node<LightPathNode>();
@@ -1299,6 +1271,7 @@ void HdCyclesSession::UpdateStudioLight(Scene *scene, const bool enable)
   graph->connect(texture->output("Color"), background->input("Color"));
   graph->connect(strength->output("Value"), background->input("Strength"));
   graph->connect(background->output("Background"), graph->output()->input("Surface"));
+  HdCyclesMaterial::ResolveTextures(graph.get());
 
   if (!_studioWorld) {
     _studioWorld = scene->create_node<Shader>();
@@ -1344,12 +1317,17 @@ void HdCyclesSession::SetWorldMaterial(Light *light, const WorldMaterial &world)
   const auto it = _worldMaterials.find(light);
   if (it != _worldMaterials.end() && it->second.material == material &&
       (material.empty() ||
-       (it->second.rotation == world.rotation && it->second.exposure == world.exposure &&
-        it->second.saturation == world.saturation)))
+       (it->second.rotation == world.rotation && it->second.strength == world.strength &&
+        it->second.saturation == world.saturation &&
+        (it->second.visible == world.visible || GetWorldsOf(material).size() < 2))))
   {
+    it->second.visible = world.visible;
     return;
   }
   const std::string oldMaterial = it != _worldMaterials.end() ? it->second.material : "";
+  if (material != oldMaterial) {
+    RemoveWorldSource(light);
+  }
   _worldMaterials[light] = world;
   lightsChanged = true;
   /* Materials orient their sky and environment textures by the light they are the world of:
@@ -1366,9 +1344,19 @@ void HdCyclesSession::RemoveWorldMaterial(Light *light)
   }
   RequestMaterialResync(it->second.material);
   RemoveWorldSource(it->second.lightShader);
+  RemoveWorldSource(light);
   _domeUseMis.erase(light);
   _worldMaterials.erase(it);
   lightsChanged = true;
+}
+
+void HdCyclesSession::ResyncWorldMaterials()
+{
+  for (const auto &[light, world] : _worldMaterials) {
+    if (world.world) {
+      RequestMaterialResync(world.material);
+    }
+  }
 }
 
 void HdCyclesSession::ReleaseWorldShader(Shader *shader)
@@ -1420,15 +1408,20 @@ void HdCyclesSession::SetLightShader(Light *light, Shader *shader)
   light->tag_update(session->scene.get());
 }
 
-const HdCyclesSession::WorldMaterial *HdCyclesSession::GetWorldOf(
+std::vector<std::pair<Light *, HdCyclesSession::WorldMaterial>> HdCyclesSession::GetWorldsOf(
     const std::string &material) const
 {
+  std::vector<std::pair<Light *, WorldMaterial>> worlds;
   for (const auto &[light, world] : _worldMaterials) {
     if (world.world && world.material == material) {
-      return &world;
+      worlds.emplace_back(light, world);
     }
   }
-  return nullptr;
+  std::sort(worlds.begin(), worlds.end(), [](const auto &a, const auto &b) {
+    return a.second.visible != b.second.visible ? a.second.visible :
+                                                  a.first->name.string() < b.first->name.string();
+  });
+  return worlds;
 }
 
 bool HdCyclesSession::IsLightMaterial(const std::string &material) const
@@ -1439,36 +1432,6 @@ bool HdCyclesSession::IsLightMaterial(const std::string &material) const
     }
   }
   return false;
-}
-
-void HdCyclesSession::DeferSyncLightsOf(const std::string &material)
-{
-  for (const auto &[light, world] : _worldMaterials) {
-    if (!world.world && world.material == material) {
-      DeferSync(SdfPath(light->name.string()), world.sprimType);
-    }
-  }
-}
-
-void HdCyclesSession::SetIgnoredMaterial(Light *light,
-                                         const std::string &material,
-                                         const TfToken &sprimType)
-{
-  if (material.empty()) {
-    _ignoredMaterials.erase(light);
-  }
-  else {
-    _ignoredMaterials[light] = {material, sprimType};
-  }
-}
-
-void HdCyclesSession::DeferSyncLightsIgnoring(const std::string &material)
-{
-  for (const auto &[light, ignored] : _ignoredMaterials) {
-    if (ignored.first == material) {
-      DeferSync(SdfPath(light->name.string()), ignored.second);
-    }
-  }
 }
 
 Shader *HdCyclesSession::FindMaterialShader(const std::string &material) const
@@ -1486,14 +1449,9 @@ void HdCyclesSession::AdjustWorld(ShaderGraph *graph, const float strength, cons
   if (strength == 1.0f && saturation == 1.0f) {
     return;
   }
-  const vector<ShaderNode *> nodes(graph->nodes.begin(), graph->nodes.end());
-  for (ShaderNode *node : nodes) {
-    if (node->type != BackgroundNode::get_node_type()) {
-      continue;
-    }
-    BackgroundNode *background = static_cast<BackgroundNode *>(node);
+  const auto adjust = [&](auto *closure) {
     if (saturation != 1.0f) {
-      ShaderInput *color = background->input("Color");
+      ShaderInput *color = closure->input("Color");
       HSVNode *hsv = graph->create_node<HSVNode>();
       hsv->set_saturation(saturation);
       if (ShaderOutput *source = color->link) {
@@ -1501,11 +1459,11 @@ void HdCyclesSession::AdjustWorld(ShaderGraph *graph, const float strength, cons
         graph->connect(source, hsv->input("Color"));
       }
       else {
-        hsv->set_color(background->get_color());
+        hsv->set_color(closure->get_color());
       }
       graph->connect(hsv->output("Color"), color);
     }
-    ShaderInput *strengthIn = background->input("Strength");
+    ShaderInput *strengthIn = closure->input("Strength");
     if (ShaderOutput *source = strengthIn->link) {
       MathNode *multiply = graph->create_node<MathNode>();
       multiply->set_math_type(NODE_MATH_MULTIPLY);
@@ -1515,7 +1473,30 @@ void HdCyclesSession::AdjustWorld(ShaderGraph *graph, const float strength, cons
       graph->connect(multiply->output("Value"), strengthIn);
     }
     else {
-      background->set_strength(background->get_strength() * strength);
+      closure->set_strength(closure->get_strength() * strength);
+    }
+  };
+  /* The closures of the world surface: an Emission shader is a background too, but in the Volume
+   * output it is the light of the world volume, which stays. */
+  std::set<ShaderNode *> visited;
+  std::vector<ShaderNode *> pending;
+  const auto visit = [&](const ShaderInput *input) {
+    if (input->link && visited.insert(input->link->parent).second) {
+      pending.push_back(input->link->parent);
+    }
+  };
+  visit(graph->output()->input("Surface"));
+  while (!pending.empty()) {
+    ShaderNode *const node = pending.back();
+    pending.pop_back();
+    for (const ShaderInput *input : node->inputs) {
+      visit(input);
+    }
+    if (node->type == BackgroundNode::get_node_type()) {
+      adjust(static_cast<BackgroundNode *>(node));
+    }
+    else if (node->type == EmissionNode::get_node_type()) {
+      adjust(static_cast<EmissionNode *>(node));
     }
   }
 }
@@ -1523,8 +1504,10 @@ void HdCyclesSession::AdjustWorld(ShaderGraph *graph, const float strength, cons
 namespace {
 
 /* Clones the nodes of src, except its output node, into dst. Returns the outputs in dst that
- * fed src's Surface and Volume. */
-std::pair<ShaderOutput *, ShaderOutput *> CopyGraphNodes(ShaderGraph &src, ShaderGraph *dst)
+ * fed src's Surface and Volume, and in `displacement` the one that fed its Displacement. */
+std::pair<ShaderOutput *, ShaderOutput *> CopyGraphNodes(ShaderGraph &src,
+                                                         ShaderGraph *dst,
+                                                         ShaderOutput **displacement = nullptr)
 {
   ShaderNode *const srcOutput = src.output();
   std::unordered_map<const ShaderNode *, ShaderNode *> nodes;
@@ -1554,7 +1537,48 @@ std::pair<ShaderOutput *, ShaderOutput *> CopyGraphNodes(ShaderGraph &src, Shade
     return input && input->link ? nodes[input->link->parent]->output(input->link->name()) :
                                   nullptr;
   };
+  if (displacement) {
+    *displacement = mapped("Displacement");
+  }
   return {mapped("Surface"), mapped("Volume")};
+}
+
+/* Karma's stencil map over a copy of a shader's graph: the surface where the map at the UV map
+ * is above the threshold, else a Transparent BSDF (camera, shadow and all other rays pass). Like
+ * Karma: decal (nothing outside 0-1), closest texel (aliased edges), data values. */
+void BuildStencilGraph(ShaderGraph &src,
+                       ShaderGraph *dst,
+                       const std::string &map,
+                       const float threshold)
+{
+  ShaderOutput *displacement = nullptr;
+  const auto [surface, volume] = CopyGraphNodes(src, dst, &displacement);
+  ShaderNode *const output = dst->output();
+  if (volume) {
+    dst->connect(volume, output->input("Volume"));
+  }
+  if (displacement) {
+    dst->connect(displacement, output->input("Displacement"));
+  }
+  ImageTextureNode *image = dst->create_node<ImageTextureNode>();
+  image->set_filename(ustring(map));
+  image->set_colorspace(u_colorspace_data);
+  image->set_interpolation(INTERPOLATION_CLOSEST);
+  image->set_extension(EXTENSION_CLIP);
+  RGBToBWNode *value = dst->create_node<RGBToBWNode>();
+  dst->connect(image->output("Color"), value->input("Color"));
+  MathNode *above = dst->create_node<MathNode>();
+  above->set_math_type(NODE_MATH_GREATER_THAN);
+  above->set_value2(threshold);
+  dst->connect(value->output("Val"), above->input("Value1"));
+  MixClosureNode *mix = dst->create_node<MixClosureNode>();
+  dst->connect(above->output("Value"), mix->input("Fac"));
+  dst->connect(dst->create_node<TransparentBsdfNode>()->output("BSDF"), mix->input("Closure1"));
+  if (surface) {
+    dst->connect(surface, mix->input("Closure2"));
+  }
+  dst->connect(mix->output("Closure"), output->input("Surface"));
+  HdCyclesMaterial::ResolveTextures(dst);
 }
 
 void AddClosure(ShaderGraph *graph, ShaderOutput *&sum, ShaderOutput *closure)
@@ -1574,7 +1598,86 @@ void AddClosure(ShaderGraph *graph, ShaderOutput *&sum, ShaderOutput *closure)
 
 }  // namespace
 
-void HdCyclesSession::SetWorldSource(Shader *shader, ShaderGraph &graph)
+Shader *HdCyclesSession::StencilShader(Shader *shader,
+                                       const std::string &map,
+                                       const float threshold)
+{
+  if (const auto it = _stencilOriginals.find(shader); it != _stencilOriginals.end()) {
+    shader = it->second;
+  }
+  if (!shader || map.empty()) {
+    return shader;
+  }
+  /* shortcut: copies of a map no geometry uses anymore stay until their material is removed. */
+  Shader *&copy = _stencils[shader][{map, threshold}];
+  if (copy) {
+    return copy;
+  }
+  Scene *const scene = session->scene.get();
+  copy = scene->create_node<Shader>();
+  /* The material's name: Cryptomatte, and FindMaterialShader() finds the original first. */
+  copy->name = shader->name;
+  _stencilOriginals[copy] = shader;
+  /* A compiled graph was changed by the compilation: build the copy in the material's next sync
+   * (UpdateStencilShaders). */
+  if (shader->graph && (shader->graph->finalized || shader->graph->simplified)) {
+    if (shader == scene->default_surface && _ownCyclesSession) {
+      /* No material sync builds this one, except that of an override material. */
+      UpdateDefaultSurface();
+      const std::string materialOverride = GetMaterialOverride();
+      if (!materialOverride.empty() && materialOverride != "clay") {
+        RequestResync(true, false);
+      }
+      return copy;
+    }
+    RequestMaterialResync(shader->name.string());
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    graph->connect(graph->create_node<TransparentBsdfNode>()->output("BSDF"),
+                   graph->output()->input("Surface"));
+    copy->set_graph(std::move(graph));
+    copy->tag_update(scene);
+    return copy;
+  }
+  UpdateStencilShaders(shader);
+  return copy;
+}
+
+void HdCyclesSession::UpdateStencilShaders(Shader *shader)
+{
+  const auto it = _stencils.find(shader);
+  if (it == _stencils.end() || !shader->graph) {
+    return;
+  }
+  Scene *const scene = session->scene.get();
+  for (const auto &[key, copy] : it->second) {
+    /* The material settings (displacement method, emission sampling, ...), then the graph. */
+    for (const SocketType &socket : shader->type->inputs) {
+      copy->copy_value(socket, *shader, socket);
+    }
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    BuildStencilGraph(*shader->graph, graph.get(), key.first, key.second);
+    copy->set_graph(std::move(graph));
+    copy->tag_update(scene);
+  }
+}
+
+void HdCyclesSession::RemoveStencilShaders(Shader *shader, const bool keepNodes)
+{
+  const auto it = _stencils.find(shader);
+  if (it == _stencils.end()) {
+    return;
+  }
+  for (const auto &[key, copy] : it->second) {
+    _stencilOriginals.erase(copy);
+    if (!keepNodes) {
+      DeleteNode(copy);
+      copy->name = ustring();
+    }
+  }
+  _stencils.erase(it);
+}
+
+void HdCyclesSession::SetWorldSource(const Node *shader, ShaderGraph &graph)
 {
   auto copy = std::make_shared<ShaderGraph>();
   const auto [surface, volume] = CopyGraphNodes(graph, copy.get());
@@ -1639,7 +1742,7 @@ void HdCyclesSession::ExpandDomeTextures(ShaderGraph *graph, const WorldMaterial
   }
 }
 
-void HdCyclesSession::RemoveWorldSource(Shader *shader)
+void HdCyclesSession::RemoveWorldSource(const Node *shader)
 {
   if (_worldSources.erase(shader)) {
     lightsChanged = true;
@@ -1703,6 +1806,10 @@ Shader *HdCyclesSession::GetWorldShader(Light *light) const
   if (world == _worldMaterials.end()) {
     return light->get_shader();
   }
+  /* A hidden dome light is off. Its own shader is black and has no volume, unlike its material. */
+  if (light->get_strength() == zero_float3()) {
+    return world->second.lightShader;
+  }
   Shader *const material = world->second.material.empty() ?
                                nullptr :
                                FindMaterialShader(world->second.material);
@@ -1718,7 +1825,14 @@ Shader *HdCyclesSession::UpdateCombinedWorld(const std::vector<Light *> &domes)
   std::vector<ShaderGraph *> sources;
   for (Light *light : domes) {
     const Shader *const shader = GetWorldShader(light);
-    const auto source = _worldSources.find(shader);
+    /* Domes that share a world material have a source each (GetWorldsOf), but for the first. */
+    const auto world = _worldMaterials.find(light);
+    auto source = world != _worldMaterials.end() && shader != world->second.lightShader ?
+                      _worldSources.find(light) :
+                      _worldSources.end();
+    if (source == _worldSources.end()) {
+      source = _worldSources.find(shader);
+    }
     key.push_back(uint64_t(uintptr_t(shader)));
     key.push_back(source != _worldSources.end() ? source->second.version : 0);
     if (source != _worldSources.end()) {
@@ -1887,14 +2001,17 @@ void HdCyclesSession::UpdateDielectricDefault()
 }
 
 std::vector<int> HdCyclesSession::SetFilterLinks(const std::string &light,
+                                                 const TfToken &sprimType,
                                                  const std::vector<TfToken> &categories)
 {
   const bool linked = std::any_of(
       categories.begin(), categories.end(), [](const TfToken &c) { return !c.IsEmpty(); });
   const auto it = _filterLinks.find(light);
-  if (linked ? it == _filterLinks.end() || it->second != categories : it != _filterLinks.end()) {
+  if (linked ? it == _filterLinks.end() || it->second.second != categories :
+               it != _filterLinks.end())
+  {
     if (linked) {
-      _filterLinks[light] = categories;
+      _filterLinks[light] = {sprimType, categories};
     }
     else {
       _filterLinks.erase(it);
@@ -1903,8 +2020,8 @@ std::vector<int> HdCyclesSession::SetFilterLinks(const std::string &light,
     /* Free the bits of categories no light uses anymore, then give new categories the lowest
      * free bits: the bits of the other lights' categories stay, their shaders keep them. */
     std::set<TfToken> used;
-    for (const auto &[name, list] : _filterLinks) {
-      for (const TfToken &category : list) {
+    for (const auto &[name, links] : _filterLinks) {
+      for (const TfToken &category : links.second) {
         if (!category.IsEmpty()) {
           used.insert(category);
         }
@@ -1929,6 +2046,14 @@ std::vector<int> HdCyclesSession::SetFilterLinks(const std::string &light,
       const int bit = int(count_trailing_zeros(~taken));
       _filterLinkBits[category] = bit;
       taken |= 1u << bit;
+      /* Other lights with this category waited for a bit. */
+      for (const auto &[name, links] : _filterLinks) {
+        if (name != light &&
+            std::find(links.second.begin(), links.second.end(), category) != links.second.end())
+        {
+          DeferSync(SdfPath(name), links.first);
+        }
+      }
     }
   }
 
@@ -1946,7 +2071,7 @@ void HdCyclesSession::RemoveLinking(const std::string &name)
                         _instanceCategories.erase(name);
   _lightLinkingDirty |= erased != 0;
   if (_filterLinks.count(name)) {
-    SetFilterLinks(name, {});
+    SetFilterLinks(name, TfToken(), {});
   }
 }
 
@@ -1979,7 +2104,12 @@ void HdCyclesSession::UpdateLightLinking()
     }
   }
 
-  std::array<std::map<std::vector<TfToken>, uint>, 2> sets = {{{{{}, 0}}, {{{}, 0}}}};
+  /* Blocker set 0 must block every shadow-linked light: the dedicated light kernels stop looking
+   * for those lights at its objects (shadow_linking_pick_mesh_intersection). These are the
+   * objects in all shadow link categories. Objects in none, which block no linked light, get a
+   * set of their own. */
+  std::array<std::map<std::vector<TfToken>, uint>, 2> sets = {
+      {{{{}, 0}}, {{{linkCategories[1].begin(), linkCategories[1].end()}, 0}}}};
   /* The receiver and blocker set of an object in these categories. */
   const auto setsOf = [&](const VtArray<TfToken> &categories, const VtArray<TfToken> &more) {
     std::array<uint, 2> result;
@@ -1998,6 +2128,7 @@ void HdCyclesSession::UpdateLightLinking()
     }
     return result;
   };
+  const std::array<uint, 2> noSet = setsOf({}, {});
   /* The bits of Object::filter_link_bits of the light filter link categories of an object. */
   const auto filterBitsOf = [&](const VtArray<TfToken> &categories, const VtArray<TfToken> &more) {
     uint bits = 0;
@@ -2070,7 +2201,7 @@ void HdCyclesSession::UpdateLightLinking()
   };
 
   for (Object *object : scene->objects) {
-    std::array<uint, 3> objectSet = {0, 0, 0};
+    std::array<uint, 3> objectSet = {noSet[0], noSet[1], 0};
     std::pair<TfToken, TfToken> links;
     /* Lights, and mesh lights (cylinder lights, geometry lights) by their name. Geometry lights
      * are linked to other lights too. */
@@ -2122,10 +2253,27 @@ void HdCyclesSession::SetTransparentBackground(const std::optional<bool> transpa
   /* Locked: the light manager tag is read by the session thread, and the lock makes the next
    * CommitResources run UpdateScene, which applies it. */
   const SceneLock lock(this);
+  if (transparent == _transparentBackground) {
+    return;
+  }
   _transparentBackground = transparent;
 
-  // Re-evaluate the automatic transparency on the next scene update
+  // Re-evaluate the automatic transparency on the next scene update, also when the session thread
+  // clears the tag of the light manager before
+  lightsChanged = true;
   session->scene->light_manager->tag_update(session->scene.get(), LightManager::UPDATE_ALL);
+}
+
+void HdCyclesSession::SetBackground(const uint visibility, const ustring lightgroup)
+{
+  /* As above: UpdateScene() applies them with the world they belong to. */
+  const SceneLock lock(this);
+  if (visibility == _backgroundVisibility && lightgroup == _backgroundLightgroup) {
+    return;
+  }
+  _backgroundVisibility = visibility;
+  _backgroundLightgroup = lightgroup;
+  lightsChanged = true;
 }
 
 bool HdCyclesSession::AovDenoiseChanged() const
@@ -2142,8 +2290,14 @@ bool HdCyclesSession::AovDenoiseChanged() const
 bool HdCyclesSession::UseDlssFinal() const
 {
   const Integrator *const integrator = session->scene->integrator;
+  /* Also DLSS Super Resolution upscaling the image of another denoiser (a socket only with DLSS). */
+#ifdef WITH_DLSS
+  const bool superResolution = integrator->get_denoiser_super_resolution();
+#else
+  const bool superResolution = false;
+#endif
   if (_viewport || !integrator->get_use_denoise() ||
-      integrator->get_denoiser_type() != DENOISER_DLSS)
+      (integrator->get_denoiser_type() != DENOISER_DLSS && !superResolution))
   {
     return false;
   }
@@ -2165,6 +2319,10 @@ bool HdCyclesSession::UseTemporalDenoise() const
     return false;
   }
   const Integrator *const integrator = session->scene->integrator;
+  /* DLSS keeps its own history, see UseDlssFinal(). */
+  if (integrator->get_denoiser_type() == DENOISER_DLSS) {
+    return false;
+  }
   const char *reason = !integrator->get_use_denoise() ? nullptr :
                        integrator->get_denoiser_type() != DENOISER_OPTIX ?
                                                         "needs the OptiX denoiser" :
@@ -2243,8 +2401,12 @@ bool HdCyclesSession::ApplyLightMixScene(const Scene *scene)
       return false;
     }
   }
-  /* Groups that hold objects other than lights stay remixed: their emission has no strength. */
+  /* Groups that hold objects other than lights stay remixed: their emission has no strength. The
+   * default world too, which no light sync weights. */
   std::set<std::string> objectGroups;
+  if (scene->background->get_shader() == scene->default_background) {
+    objectGroups.insert(scene->background->get_lightgroup().string());
+  }
   for (const Object *object : scene->objects) {
     const Geometry *geom = object->get_geometry();
     if (!object->get_lightgroup().empty() && !(geom && geom->is_light())) {
@@ -2315,32 +2477,33 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
     const std::lock_guard<std::mutex> readLock(_aovBindingsReadMutex);
     _aovBindings = hydraAovBindings;
   }
-  _passNames.clear();
-  _lpeShadowUnoccluded.clear();
-  _lpeNegated.clear();
-  _lpeHoldoutCoverage.clear();
+  _aovSources.clear();
 
   // Cryptomatte: the kernel writes every rank of the enabled types, in this order, so create all
-  // those passes, also the ones no AOV reads.
-  int cryptomatteTypes = CRYPT_NONE;
-  int cryptomattePasses = 0;
+  // those passes, also the ones no AOV reads. The same for the refracted Cryptomatte.
+  int cryptomatteTypes[2] = {CRYPT_NONE, CRYPT_NONE};
+  int cryptomattePasses[2] = {0, 0};
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     CryptomatteType cryptomatteType;
     int index;
-    if (ParseCryptomatte(GetSourceName(aovBinding).GetString(), cryptomatteType, index)) {
-      cryptomatteTypes |= cryptomatteType;
-      cryptomattePasses = std::max(cryptomattePasses, index + 1);
+    bool refract;
+    if (ParseCryptomatte(GetSourceName(aovBinding).GetString(), cryptomatteType, index, refract)) {
+      cryptomatteTypes[refract] |= cryptomatteType;
+      cryptomattePasses[refract] = std::max(cryptomattePasses[refract], index + 1);
     }
   }
-  scene->film->set_cryptomatte_passes(CryptomatteType(cryptomatteTypes));
-  scene->film->set_cryptomatte_depth(cryptomattePasses);
-  for (const auto &[prefix, cryptomatteType] : kCryptomatteTypes) {
-    if (cryptomatteTypes & cryptomatteType) {
-      for (int index = 0; index < cryptomattePasses; index++) {
-        Pass *pass = scene->create_node<Pass>();
-        pass->set_type(PASS_CRYPTOMATTE);
-        pass->set_mode(PassMode::NOISY);
-        pass->set_name(ustring(string_printf("%s%02d", prefix, index)));
+  scene->film->set_cryptomatte_passes(CryptomatteType(cryptomatteTypes[0]));
+  scene->film->set_cryptomatte_depth(cryptomattePasses[0]);
+  scene->film->set_cryptomatte_refract_passes(CryptomatteType(cryptomatteTypes[1]));
+  scene->film->set_cryptomatte_refract_depth(cryptomattePasses[1]);
+  for (const CryptomatteLayer &layer : kCryptomatteTypes) {
+    /* HdCyclesOutputDriver::warn_cryptomatte_refract_full, for the old layers and levels. */
+    ClearMaterialWarnings(layer.prefix);
+    if (cryptomatteTypes[layer.refract] & layer.type) {
+      for (int index = 0; index < cryptomattePasses[layer.refract]; index++) {
+        AddPass(scene,
+                layer.refract ? PASS_CRYPTOMATTE_REFRACT : PASS_CRYPTOMATTE,
+                string_printf("%s%02d", layer.prefix, index));
       }
     }
   }
@@ -2364,6 +2527,8 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
 
   std::unordered_map<int, const Pass *> passOfType;
   std::unordered_map<int, const Pass *> denoisedPassOfType;
+  /* The noisy beauty of Karma's separate denoised AOVs. */
+  std::unordered_map<int, const Pass *> noisyPassOfType;
   /* Film gives each light group name one slot: AOVs of the same group read its first pass, a
    * noisy and a denoised one. */
   std::unordered_map<string, const Pass *> passOfLightgroup;
@@ -2392,27 +2557,52 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
       break;
     }
   }
+  /* The pass names the kernel and shaders write to: the Cryptomatte passes made above, and the
+   * AOV Output nodes. Passes are found by name, so the pass of another render var with one of
+   * these names gets a name of its own. A shader AOV has one pass, a color as soon as one of its
+   * render vars has more than one channel: the shaders write only one of two. */
+  std::unordered_set<string> fixedPassNames;
+  std::unordered_set<string> colorAovNames;
+  for (const Pass *pass : scene->passes) {
+    fixedPassNames.insert(pass->get_name().string());
+  }
+  for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
+    const PassType type = AovToPassType(aovBinding, sceneLightgroups);
+    if (type == PASS_AOV_COLOR || type == PASS_AOV_VALUE) {
+      fixedPassNames.insert(GetShaderAovPassName(aovBinding));
+    }
+    if (type == PASS_AOV_COLOR) {
+      colorAovNames.insert(GetShaderAovPassName(aovBinding));
+    }
+  }
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     const string sourceName = GetSourceName(aovBinding).GetString();
+    /* Without a pass until one is found: the AOV stays black. */
+    AovSource &source = _aovSources[aovBinding.aovName];
+    source.pass.clear();
     // Karma's checkpoint product names a dummy render var: no pass, no warning
     if (sourceName == "ignored_checkpoint") {
       continue;
     }
     CryptomatteType cryptomatteType;
     int index;
-    if (ParseCryptomatte(sourceName, cryptomatteType, index)) {
-      _passNames[aovBinding.aovName] = sourceName;
+    bool refract;
+    if (ParseCryptomatte(sourceName, cryptomatteType, index, refract)) {
+      source.pass = sourceName;
       continue;
     }
 
-    const PassType type = AovToPassType(aovBinding, sceneLightgroups);
+    PassType type = AovToPassType(aovBinding, sceneLightgroups);
+    if (type == PASS_AOV_VALUE && colorAovNames.count(GetShaderAovPassName(aovBinding))) {
+      type = PASS_AOV_COLOR;
+    }
     if (type == PASS_NONE) {
       TF_WARN("Unknown pass %s", aovBinding.aovName.GetText());
       continue;
     }
     shadowCatcherBound |= type == PASS_SHADOW_CATCHER;
     holdoutShadowBound |= IsHoldoutShadow(aovBinding);
-    lpeEmissionBound |= type == PASS_EMISSION && !GetLpe(aovBinding).empty();
+    lpeEmissionBound |= type == PASS_EMISSION && GetLpe(aovBinding);
     if (type == PASS_MOTION) {
       /* Cycles writes four floats per pixel, more than a smaller buffer holds. Karma's motion
        * vectors have three, which the output driver converts them to. */
@@ -2423,15 +2613,12 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
         TF_WARN("Motion pass %s needs a 4 channel format", aovBinding.aovName.GetText());
         continue;
       }
-      motionPassBound = true;
     }
-    /* The denoising motion vectors need the motion samples too. */
-    motionPassBound |= type == PASS_DENOISING_BACKWARD_MOTION ||
-                       type == PASS_DENOISING_SPECULAR_MOTION;
+    motionPassBound |= IsMotionPass(type);
 
     string lightgroup;
     LightgroupOf(sourceName, sceneLightgroups, lightgroup);
-    const string lpe = type == PASS_LPE ? NormalizeLpe(GetLpe(aovBinding)) : string();
+    const LpeReading lpe = type == PASS_LPE ? lpe_read(*GetLpe(aovBinding)) : LpeReading();
 
     /* Per render var denoising: Cycles denoises the beauty (always), and the light groups and
      * light passes (diffuse, glossy, transmission and volume, emission, environment, visible
@@ -2456,11 +2643,17 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
     }
     _syncedLightgroupWantsDenoise |= denoise && onRequest;
     const bool denoiseOnRequest = denoise && onRequest && lightgroupDenoise;
+    /* The beauty is always denoised, except the original of a `_denoise` copy. */
+    const bool noisyBeauty = useDenoise && !denoise && type == PASS_COMBINED &&
+                             AovHasDenoisedCopy(aovBinding, denoiseAovs);
     /* A noisy and a denoised render var of one light pass type get a pass each. */
     std::unordered_map<int, const Pass *> &passesOfType = denoiseOnRequest ? denoisedPassOfType :
-                                                                              passOfType;
+                                                          noisyBeauty      ? noisyPassOfType :
+                                                                             passOfType;
     const string lightgroupKey = denoiseOnRequest ? lightgroup + "\n(denoised)" : lightgroup;
-    const string lpeKey = denoiseOnRequest ? lpe + "\n(denoised)" : lpe;
+    const auto lpeKey = [&](const string &expr) {
+      return denoiseOnRequest ? expr + "\n(denoised)" : expr;
+    };
 
     // The kernel writes one buffer per pass type, so AOVs of the same type (the beauty and a
     // "C.*[LO]" LPE, for example) read the first pass of that type. Shader AOVs, light groups
@@ -2469,7 +2662,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
     {
       const auto existing = passesOfType.find(type);
       if (existing != passesOfType.end()) {
-        _passNames[aovBinding.aovName] = existing->second->get_name().string();
+        source.pass = existing->second->get_name().string();
         continue;
       }
     }
@@ -2477,95 +2670,84 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
     if (!lightgroup.empty()) {
       const auto existing = passOfLightgroup.find(lightgroupKey);
       if (existing != passOfLightgroup.end()) {
-        _passNames[aovBinding.aovName] = existing->second->get_name().string();
-        continue;
-      }
-    }
-    /* Karma's `!X`: a pass of `!X`, which the film accumulates as X. */
-    if (type == PASS_LPE && IsNegatedLpe(lpe)) {
-      _lpeNegated.insert(aovBinding.aovName);
-    }
-    /* Karma's `holdout;X` in 4 channels: the alpha is the holdout coverage, a pass of its own. */
-    if (type == PASS_LPE && IsHoldoutLpe(lpe) &&
-        (!aovBinding.renderBuffer ||
-         HdGetComponentCount(aovBinding.renderBuffer->GetFormat()) == 4))
-    {
-      const Pass *&coverage = passOfLpe[kLpeHoldoutCoverage];
-      if (!coverage) {
-        Pass *pass = scene->create_node<Pass>();
-        pass->set_type(PASS_LPE);
-        pass->set_mode(PassMode::NOISY);
-        pass->set_name(ustring(string("__lpe ") + kLpeHoldoutCoverage));
-        pass->set_lpe(ustring(kLpeHoldoutCoverage));
-        coverage = pass;
-      }
-      _lpeHoldoutCoverage[aovBinding.aovName] = coverage->get_name().string();
-    }
-    if (type == PASS_LPE) {
-      const auto existing = passOfLpe.find(lpeKey);
-      if (existing != passOfLpe.end()) {
-        _passNames[aovBinding.aovName] = existing->second->get_name().string();
+        source.pass = existing->second->get_name().string();
         continue;
       }
     }
 
     // Light group and light passes are not denoised (like in Blender), unless the render var
     // asks for it
-    const PassMode mode = !onRequest || denoiseOnRequest ? PassMode::DENOISED : PassMode::NOISY;
+    const PassMode mode = (!onRequest && !noisyBeauty) || denoiseOnRequest ? PassMode::DENOISED :
+                                                                             PassMode::NOISY;
 
-    /* Karma's `shadow;X`: the passes of X and of `unoccluded;X`, which the output driver turns
-     * into the shadow (convert_lpe_shadow in output_driver.cpp). `holdout;shadow;X`: the passes
-     * of `holdout;X` and `holdout;unoccluded;X`. */
-    string shadowPrefix;
-    string shadowExpr;
-    if (type == PASS_LPE && SplitLpeShadow(lpe, shadowPrefix, shadowExpr)) {
-      const auto lpePass = [&](const string &expr) {
-        const Pass *&existing = passOfLpe[denoiseOnRequest ? expr + "\n(denoised)" : expr];
-        if (!existing) {
-          Pass *pass = scene->create_node<Pass>();
-          pass->set_type(PASS_LPE);
-          pass->set_mode(mode);
-          pass->set_name(ustring("__lpe " + expr + (denoiseOnRequest ? " (denoised)" : "")));
-          pass->set_lpe(ustring(expr));
-          existing = pass;
+    if (type == PASS_LPE) {
+      source.negated |= lpe.negated;
+      /* The alpha in 4 channels is the holdout coverage, a pass of its own. */
+      if (lpe.holdout && (!aovBinding.renderBuffer ||
+                          HdGetComponentCount(aovBinding.renderBuffer->GetFormat()) == 4))
+      {
+        const Pass *&coverage = passOfLpe[kLpeHoldoutCoverage];
+        if (!coverage) {
+          Pass *pass = AddPass(scene, PASS_LPE, string("__lpe ") + kLpeHoldoutCoverage);
+          pass->set_lpe(ustring(kLpeHoldoutCoverage));
+          coverage = pass;
         }
-        return existing->get_name().string();
-      };
-      _passNames[aovBinding.aovName] = lpePass(shadowPrefix + shadowExpr);
-      _lpeShadowUnoccluded[aovBinding.aovName] = lpePass(shadowPrefix + "unoccluded;" +
-                                                         shadowExpr);
-      continue;
+        source.holdoutCoverage = coverage->get_name().string();
+      }
+      /* The output driver turns the two passes into the shadow (convert_lpe_shadow). */
+      if (!lpe.unoccluded.empty()) {
+        const auto lpePass = [&](const string &expr) {
+          const Pass *&existing = passOfLpe[lpeKey(expr)];
+          if (!existing) {
+            Pass *pass = AddPass(
+                scene, PASS_LPE, "__lpe " + expr + (denoiseOnRequest ? " (denoised)" : ""), mode);
+            pass->set_lpe(ustring(expr));
+            existing = pass;
+          }
+          return existing->get_name().string();
+        };
+        source.pass = lpePass(lpe.lpe);
+        source.unoccluded = lpePass(lpe.unoccluded);
+        continue;
+      }
+      const auto existing = passOfLpe.find(lpeKey(lpe.lpe));
+      if (existing != passOfLpe.end()) {
+        source.pass = existing->second->get_name().string();
+        continue;
+      }
     }
 
-    Pass *pass = scene->create_node<Pass>();
-    pass->set_type(type);
-    pass->set_mode(mode);
-    pass->set_name(ustring(aovBinding.aovName.GetString()));
+    string passName = aovBinding.aovName.GetString();
+    if (type == PASS_AOV_COLOR || type == PASS_AOV_VALUE) {
+      passName = GetShaderAovPassName(aovBinding);
+      /* Film merges two passes of one AOV after the shaders have counted both, which then write
+       * the AOVs after them one place too far. */
+      if (std::any_of(scene->passes.begin(), scene->passes.end(), [&](const Pass *pass) {
+            return pass->get_type() == type && pass->get_name() == passName;
+          }))
+      {
+        source.pass = passName;
+        continue;
+      }
+    }
+    else if (fixedPassNames.count(passName)) {
+      passName = "__aov " + passName;
+    }
+    Pass *pass = AddPass(scene, type, passName, mode);
+    source.pass = passName;
     /* ustring("") is not the null ustring(): Film merges passes by light group pointer. */
     pass->set_lightgroup(lightgroup.empty() ? ustring() : ustring(lightgroup));
     if (type == PASS_LPE) {
-      pass->set_lpe(ustring(lpe));
+      pass->set_lpe(ustring(lpe.lpe));
     }
-    // Shader AOV passes are matched to AOV Output nodes by name, primvar AOVs get their own
     if (type == PASS_AOV_COLOR || type == PASS_AOV_VALUE) {
-      const TfToken sourceName = GetSourceName(aovBinding);
-      const string primvar = GetPrimvar(sourceName.GetString(),
-                                        TfToken(GetAovSetting(aovBinding, TfToken("sourceType"))));
+      const string primvar = GetAovPrimvar(aovBinding);
       if (!primvar.empty()) {
         primvarAovs.emplace_back(aovBinding.aovName.GetString(), primvar);
       }
-      else {
-        // Karma's object ID is the primId AOV every shader writes
-        const TfToken &passName = sourceName == TfToken("ray:objectid") ? HdAovTokens->primId :
-                                                                           sourceName;
-        if (passName != aovBinding.aovName) {
-          pass->set_name(ustring(passName.GetString()));
-          _passNames[aovBinding.aovName] = passName.GetString();
-        }
-      }
     }
     if (type == PASS_LPE) {
-      passOfLpe[lpeKey] = pass;
+      passOfLpe[lpeKey(lpe.lpe)] = pass;
     }
     else if (lightgroup.empty()) {
       passesOfType[type] = pass;
@@ -2588,15 +2770,11 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
     }
   }
   if (!lpeSet.empty()) {
-    const std::vector<string> lpes(lpeSet.begin(), lpeSet.end());
-    const std::vector<string> errors = LpeErrors(lpes);
+    const vector<string> lpes(lpeSet.begin(), lpeSet.end());
+    const vector<string> errors = lpe_errors(lpes);
     for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
-      const auto passName = _passNames.find(aovBinding.aovName);
-      const auto unoccluded = _lpeShadowUnoccluded.find(aovBinding.aovName);
-      for (const string &name :
-           {passName != _passNames.end() ? passName->second : aovBinding.aovName.GetString(),
-            unoccluded != _lpeShadowUnoccluded.end() ? unoccluded->second : string()})
-      {
+      AovSource &source = _aovSources[aovBinding.aovName];
+      for (const string &name : {source.pass, source.unoccluded}) {
         const auto lpe = lpeOfPass.find(name);
         if (lpe == lpeOfPass.end()) {
           continue;
@@ -2605,16 +2783,16 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
             errors[std::lower_bound(lpes.begin(), lpes.end(), lpe->second) - lpes.begin()];
         if (!error.empty()) {
           aovWarning(string("AOV ") + aovBinding.aovName.GetText() + " (light path expression " +
-                     GetLpe(aovBinding) + ") is black: " + error);
-          _passNames[aovBinding.aovName] = string();
-          _lpeShadowUnoccluded.erase(aovBinding.aovName);
+                     *GetLpe(aovBinding) + ") is black: " + error);
+          source.pass.clear();
+          source.unoccluded.clear();
           break;
         }
         // Rendered as OSL reads it, which is not as written: warned, the pass stays
-        const string pitfall = LpeOslPitfall(lpe->second);
+        const string pitfall = lpe_pitfall(lpe->second);
         if (!pitfall.empty()) {
           aovWarning(string("AOV ") + aovBinding.aovName.GetText() + " (light path expression " +
-                     GetLpe(aovBinding) + ") does not render as written: " + pitfall);
+                     *GetLpe(aovBinding) + ") does not render as written: " + pitfall);
         }
       }
     }
@@ -2671,20 +2849,14 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
   _deepBeautyPass.clear();
   if (deepSlots > 0) {
     for (int index = 0; index < 2 * deepSlots; index++) {
-      Pass *pass = scene->create_node<Pass>();
-      pass->set_type(PASS_DEEP);
-      pass->set_mode(PassMode::NOISY);
-      pass->set_name(ustring(string_printf("%s%02d", kDeepPassPrefix, index)));
+      AddPass(scene, PASS_DEEP, string_printf("%s%02d", kDeepPassPrefix, index));
     }
     const auto sampleCount = passOfType.find(PASS_SAMPLE_COUNT);
     if (sampleCount != passOfType.end()) {
       _deepSampleCountPass = sampleCount->second->get_name().string();
     }
     else {
-      Pass *pass = scene->create_node<Pass>();
-      pass->set_type(PASS_SAMPLE_COUNT);
-      pass->set_mode(PassMode::NOISY);
-      pass->set_name(ustring(kDeepSampleCountPass));
+      AddPass(scene, PASS_SAMPLE_COUNT, kDeepSampleCountPass);
       _deepSampleCountPass = kDeepSampleCountPass;
     }
     /* The beauty's alpha (with the shadows of shadow catchers): the bound beauty, else a pass of
@@ -2694,10 +2866,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
       _deepBeautyPass = beauty->second->get_name().string();
     }
     else {
-      Pass *pass = scene->create_node<Pass>();
-      pass->set_type(PASS_COMBINED);
-      pass->set_mode(PassMode::NOISY);
-      pass->set_name(ustring(kDeepBeautyPass));
+      AddPass(scene, PASS_COMBINED, kDeepBeautyPass);
       _deepBeautyPass = kDeepBeautyPass;
     }
   }
@@ -2707,10 +2876,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
   if (lpeEmissionBound && !passOfType.count(PASS_VISIBLE_LIGHTS) &&
       !denoisedPassOfType.count(PASS_VISIBLE_LIGHTS))
   {
-    Pass *pass = scene->create_node<Pass>();
-    pass->set_type(PASS_VISIBLE_LIGHTS);
-    pass->set_mode(PassMode::NOISY);
-    pass->set_name(ustring("__visible_lights"));
+    AddPass(scene, PASS_VISIBLE_LIGHTS, "__visible_lights");
   }
 
   /* Like Blender (sync.cpp sync_film): the viewport, and renders without a Shadow Catcher pass
@@ -2736,10 +2902,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
       if (type == PASS_UV && passOfType.count(PASS_UV)) {
         continue;
       }
-      Pass *pass = scene->create_node<Pass>();
-      pass->set_type(type);
-      pass->set_mode(PassMode::NOISY);
-      pass->set_name(ustring(name));
+      AddPass(scene, type, name);
     }
   }
 
@@ -2759,17 +2922,13 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
       }
     }
     if (!sampleCount) {
-      Pass *pass = scene->create_node<Pass>();
-      pass->set_type(PASS_SAMPLE_COUNT);
-      pass->set_mode(PassMode::NOISY);
-      pass->set_name(ustring("__per_sample_count"));
-      sampleCount = pass;
+      sampleCount = AddPass(scene, PASS_SAMPLE_COUNT, "__per_sample_count");
     }
     _perSampleCountPass = sampleCount->get_name().string();
   }
 
   /* Like Blender (session.cpp bake), the Shadow bake (the Shadow Catcher pass) makes the bake
-   * target a shadow catcher: the geometry sets it (UpdateObjectSettings) when synced again. */
+   * target a shadow catcher: the geometry sets it (ApplyObjectSettings) when synced again. */
   const bool bakeShadowCatcher = !bake.object.empty() && shadowCatcherBound;
   if (_bakeShadowCatcher.exchange(bakeShadowCatcher) != bakeShadowCatcher) {
     RequestResync(false, true);
@@ -2778,10 +2937,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
   /* The flow of the temporal denoiser: a motion pass, also when no render var binds one. */
   _syncedTemporalDenoise = UseTemporalDenoise();
   if (_syncedTemporalDenoise && !motionPassBound) {
-    Pass *pass = scene->create_node<Pass>();
-    pass->set_type(PASS_MOTION);
-    pass->set_mode(PassMode::NOISY);
-    pass->set_name(ustring("__temporal_denoise_motion"));
+    AddPass(scene, PASS_MOTION, "__temporal_denoise_motion");
     motionPassBound = true;
   }
   /* DLSS in final renders: its motion guides (denoiser passes) need the motion samples. */
@@ -2801,7 +2957,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &hydraA
     RequestResync(false, true);
   }
 
-  FinishFinalAovs(this, scene, finalAovs, _passNames);
+  FinishFinalAovs(this, scene, finalAovs);
 
   const bool primvarAovsChanged = primvarAovs != _primvarAovs;
   _primvarAovs = std::move(primvarAovs);
@@ -2909,10 +3065,11 @@ void HdCyclesSession::SetRenderSettingsMotionPass(const SdfPath &id,
 
 void HdCyclesSession::UpdateDefaultSurface()
 {
-  UpdateDefaultSurface(nullptr);
+  UpdateDefaultSurface(nullptr, KarmaFakeCaustics());
 }
 
-void HdCyclesSession::UpdateDefaultSurface(unique_ptr<ShaderGraph> graph)
+void HdCyclesSession::UpdateDefaultSurface(unique_ptr<ShaderGraph> graph,
+                                           const KarmaFakeCaustics &fakeCaustics)
 {
   if (!_ownCyclesSession) {
     return;  // The application owns the scene and its default shaders
@@ -2939,12 +3096,12 @@ void HdCyclesSession::UpdateDefaultSurface(unique_ptr<ShaderGraph> graph)
     }
   }
 
-  HdCyclesMaterial::AddOutline(graph.get(), GetOutlines(), scene);
-  HdCyclesMaterial::AddIdAOVs(graph.get());
-  HdCyclesMaterial::AddPrimvarAOVs(graph.get(), _primvarAovs);
+  HdCyclesMaterial::FinishGraph(
+      graph.get(), *this, HdCyclesMaterial::GraphRole::SURFACE, fakeCaustics);
   const AttributeRequestSet attributes = scene->default_surface->attributes;
   scene->default_surface->set_graph(std::move(graph));
   scene->default_surface->tag_update(scene);
+  UpdateStencilShaders(scene->default_surface);
 
   /* Geometry only exports the primvars that shaders read when it is synced. */
   if (scene->default_surface->attributes.modified(attributes)) {
@@ -2952,31 +3109,11 @@ void HdCyclesSession::UpdateDefaultSurface(unique_ptr<ShaderGraph> graph)
   }
 }
 
-string HdCyclesSession::GetPassName(const TfToken &aovName) const
+const HdCyclesSession::AovSource &HdCyclesSession::GetAovSource(const TfToken &aovName) const
 {
-  const auto lock = LockAovBindings();
-  const auto it = _passNames.find(aovName);
-  return it != _passNames.end() ? it->second : aovName.GetString();
-}
-
-string HdCyclesSession::GetLpeShadowUnoccludedPass(const TfToken &aovName) const
-{
-  const auto lock = LockAovBindings();
-  const auto it = _lpeShadowUnoccluded.find(aovName);
-  return it != _lpeShadowUnoccluded.end() ? it->second : string();
-}
-
-string HdCyclesSession::GetLpeHoldoutCoveragePass(const TfToken &aovName) const
-{
-  const auto lock = LockAovBindings();
-  const auto it = _lpeHoldoutCoverage.find(aovName);
-  return it != _lpeHoldoutCoverage.end() ? it->second : string();
-}
-
-bool HdCyclesSession::IsLpeNegated(const TfToken &aovName) const
-{
-  const auto lock = LockAovBindings();
-  return _lpeNegated.count(aovName) != 0;
+  static const AovSource black;
+  const auto it = _aovSources.find(aovName);
+  return it != _aovSources.end() ? it->second : black;
 }
 
 /* The short lock is enough to use the bound buffers: RemoveAovBinding() takes it too before a
@@ -3123,16 +3260,11 @@ std::set<std::string> HdCyclesSession::TakeMaterialResyncs()
   return std::exchange(_resyncMaterialIds, {});
 }
 
-void HdCyclesSession::RequestRebind(const std::string &material)
+void HdCyclesSession::RequestRebind(const SdfPath &geometry)
 {
   {
     const std::lock_guard<thread_mutex> lock(_resyncMaterialIdsMutex);
-    const auto it = _unboundGeometry.find(material);
-    if (it == _unboundGeometry.end()) {
-      return;
-    }
-    _rebinds.merge(it->second);
-    _unboundGeometry.erase(it);
+    _rebinds.insert(geometry.GetString());
   }
   ResetConverged();
 }
@@ -3217,24 +3349,18 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
 // and why in `error` (`size` bytes with the terminating null).
 extern "C" ARCH_EXPORT int HdCyclesCheckLpe(const char *authored, char *error, const int size)
 {
-  const string lpe = NormalizeLpe(authored ? authored : "");
-  string prefix;
-  string expr;
-  // Hydra renders `shadow;X` from X and `unoccluded;X` with the same prefixes.
-  const string checked = SplitLpeShadow(lpe, prefix, expr) ? prefix + expr : lpe;
+  const LpeReading lpe = lpe_read(authored ? authored : "");
   string message;
-  if (checked.empty()) {
-    message = "empty expression";
-  }
-  else if (LpeToPassType(checked) == PASS_LPE) {
+  if (lpe.type == PASS_LPE) {
     // shortcut: OSL prints why it cannot parse to std::cerr only, so cerr is redirected for the
     // check; another thread's cerr output in that moment lands in the message. A UI check only.
     std::ostringstream parser;
     std::streambuf *const cerr = std::cerr.rdbuf(parser.rdbuf());
-    message = LpeErrors({checked})[0];
+    // `unoccluded;X` of `shadow;X` has the same expression as X, so the same errors.
+    message = lpe_errors({lpe.lpe})[0];
     std::cerr.rdbuf(cerr);
     if (message.empty()) {
-      message = LpeOslPitfall(checked);
+      message = lpe_pitfall(lpe.lpe);
     }
     const string said = parser.str();
     // "[pathexp] Parse error<why> at char <n>", once per compile of the expression

@@ -9,7 +9,9 @@
 #include "device/cpu/device.h"
 #include "device/device.h"
 
+#include "integrator/denoiser_dlss.h"
 #include "integrator/pass_accessor.h"
+#include "integrator/pass_accessor_cpu.h"
 #include "integrator/path_trace_display.h"
 #include "integrator/path_trace_tile.h"
 #include "integrator/render_scheduler.h"
@@ -82,6 +84,9 @@ void PathTrace::load_kernels()
     }
 
     denoiser_->load_kernels(progress_);
+    if (upscaler_) {
+      upscaler_->load_kernels(progress_);
+    }
 
     if (display_ && path_trace_works_.size() > 1) {
       display_->graphics_interop_deactivate();
@@ -190,8 +195,9 @@ void PathTrace::render_pipeline(RenderWork render_work)
   /* NOTE: Only check for "instant" cancel here. The user-requested cancel via progress is
    * checked in Session and the work in the event of cancel is to be finished here. */
 
-  render_scheduler_.set_need_schedule_cryptomatte(device_scene_->data.film.cryptomatte_passes !=
-                                                  0);
+  render_scheduler_.set_need_schedule_cryptomatte(
+      device_scene_->data.film.cryptomatte_passes != 0 ||
+      device_scene_->data.film.cryptomatte_refract_passes != 0);
 
   render_init_kernel_execution();
   SCOPED_DEFER(render_deinit_kernel_execution());
@@ -219,9 +225,22 @@ void PathTrace::render_pipeline(RenderWork render_work)
     render_scheduler_.set_limit_samples_per_update(limit);
   }
 
+  const bool use_light_cache = device_scene_->data.film.pass_light_cache != PASS_UNUSED;
+  if (use_light_cache) {
+    /* The next batch ends at the next fold, so that the image does not depend on the batch
+     * sizes the scheduler picks from timings. */
+    const uint num_rendered_samples = render_scheduler_.get_num_rendered_samples();
+    render_scheduler_.set_limit_samples_per_update(
+        light_cache_next_fold_sample(num_rendered_samples) - num_rendered_samples);
+  }
+
   path_trace(render_work);
   if (render_cancel_.is_requested) {
     return;
+  }
+
+  if (use_light_cache) {
+    light_cache_fold(render_work);
   }
 
   /* Update the guiding field using the training data/samples collected during the rendering
@@ -230,8 +249,16 @@ void PathTrace::render_pipeline(RenderWork render_work)
   if (use_guiding && train_guiding) {
     guiding_update_structures();
   }
+  if (use_guiding) {
+    guiding_update_image_buffer();
+  }
 
   adaptive_sample(render_work);
+  if (render_cancel_.is_requested) {
+    return;
+  }
+
+  adaptive_sample_denoised(render_work);
   if (render_cancel_.is_requested) {
     return;
   }
@@ -387,7 +414,11 @@ static BufferParams scale_buffer_params(const BufferParams &params, const float 
 
 void PathTrace::update_effective_work_buffer_params(const RenderWork &render_work)
 {
-  const float denoised_resolution_divider = render_work.denoised_resolution_divider;
+  /* hdCycles: without the DLSS Super Resolution upscaler (PathTrace::denoise) the denoised image
+   * has the render resolution. */
+  const float denoised_resolution_divider = upscale_failed_ ?
+                                                render_work.resolution_divider :
+                                                render_work.denoised_resolution_divider;
   const float resolution_divider = render_work.resolution_divider / denoised_resolution_divider;
 
   const BufferParams denoised_big_tile_params = scale_buffer_params(big_tile_params_,
@@ -588,12 +619,137 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
   }
 }
 
-void PathTrace::set_denoiser_params(const DenoiseParams &params)
+void PathTrace::adaptive_sample_denoised(RenderWork &render_work)
 {
-  if (!params.use) {
-    denoiser_.reset();
-    render_scheduler_.set_denoiser_params(params);
+  if (!render_work.adaptive_sampling.denoised_check || !denoiser_ || render_scheduler_.done()) {
     return;
+  }
+
+  const double start_time = time_dt();
+
+  unique_ptr<RenderBuffers> buffers = copy_render_tile_to_host();
+  if (!buffers) {
+    return;
+  }
+  const BufferParams &params = buffers->params;
+  const int combined_offset = params.get_pass_offset(PASS_COMBINED);
+  const int aux_offset = params.get_pass_offset(PASS_ADAPTIVE_AUX_BUFFER);
+  const BufferPass *denoised_pass = params.find_pass(PASS_COMBINED, PassMode::DENOISED);
+  if (combined_offset == PASS_UNUSED || aux_offset == PASS_UNUSED || !denoised_pass) {
+    return;
+  }
+
+  /* Two buffers whose combined pass holds one half of the samples each: the adaptive sampling
+   * buffer holds twice the sum of half the samples. */
+  unique_ptr<RenderBuffers> halves[2];
+  for (unique_ptr<RenderBuffers> &half : halves) {
+    half = make_unique<RenderBuffers>(cpu_device_.get());
+    half->reset(params);
+    memcpy(half->buffer.data(), buffers->buffer.data(), sizeof(float) * buffers->buffer.size());
+  }
+
+  const int64_t num_pixels = int64_t(params.width) * params.height;
+  float *buffer_a = halves[0]->buffer.data();
+  float *buffer_b = halves[1]->buffer.data();
+  parallel_for(int64_t(0), num_pixels, [&](const int64_t i) {
+    float *combined_a = buffer_a + i * params.pass_stride + combined_offset;
+    float *combined_b = buffer_b + i * params.pass_stride + combined_offset;
+    const float *aux = buffer_a + i * params.pass_stride + aux_offset;
+    for (int c = 0; c < 3; c++) {
+      combined_b[c] = 2.0f * combined_a[c] - aux[c];
+      combined_a[c] = aux[c];
+    }
+  });
+
+  /* Read the whole buffer, not only the display window. */
+  BufferParams read_params = params;
+  read_params.window_x = 0;
+  read_params.window_y = 0;
+  read_params.window_width = params.width;
+  read_params.window_height = params.height;
+
+  const int num_samples = get_num_samples_in_buffer();
+  const PassAccessorCPU pass_accessor(
+      PassAccessor::PassAccessInfo(*denoised_pass), 1.0f, num_samples);
+  vector<float> pixels[2];
+  for (int i = 0; i < 2; i++) {
+    halves[i]->copy_to_device();
+    if (!denoiser_->denoise_buffer(params,
+                                   params,
+                                   halves[i].get(),
+                                   num_samples,
+                                   true,
+                                   device_scene_->data.integrator.pixel_jitter))
+    {
+      return;
+    }
+    halves[i]->copy_from_device();
+    pixels[i].resize(num_pixels * 4);
+    pass_accessor.get_render_tile_pixels(
+        halves[i].get(), read_params, PassAccessor::Destination(pixels[i].data(), 4));
+  }
+
+  vector<float> block_errors;
+  const float error = adaptive_sampling_denoised_error(
+      pixels[0].data(), pixels[1].data(), params.width, params.height, &block_errors);
+  const float threshold = render_scheduler_.get_adaptive_denoised_threshold();
+
+  render_scheduler_.report_denoised_check_time(time_dt() - start_time);
+
+  LOG_INFO << "Denoised error " << error << " at " << num_samples << " samples, threshold "
+           << threshold << ".";
+
+  if (error < threshold) {
+    render_scheduler_.render_work_reschedule_on_denoised_converge(render_work);
+    return;
+  }
+
+  /* Stop sampling the pixels of blocks whose denoised error is below the threshold, through the
+   * convergence flag of adaptive sampling. The neighbours of active pixels become active again in
+   * the next adaptive filter. */
+  const int block_size = ADAPTIVE_SAMPLING_DENOISED_BLOCK_SIZE;
+  const int num_blocks_x = int(divide_up(params.width, block_size));
+  int num_converged_blocks = 0;
+  for (size_t block = 0; block < block_errors.size(); block++) {
+    if (block_errors[block] >= threshold) {
+      continue;
+    }
+    num_converged_blocks++;
+    const int block_x = int(block % num_blocks_x) * block_size;
+    const int block_y = int(block / num_blocks_x) * block_size;
+    for (int y = block_y; y < min(block_y + block_size, params.height); y++) {
+      for (int x = block_x; x < min(block_x + block_size, params.width); x++) {
+        float *aux = buffers->buffer.data() +
+                     (int64_t(y) * params.width + x) * params.pass_stride + aux_offset;
+        aux[3] = 1.0f;
+      }
+    }
+  }
+  LOG_INFO << num_converged_blocks << " of " << block_errors.size()
+           << " blocks of the denoised image converged.";
+  if (num_converged_blocks) {
+    copy_from_render_buffers(buffers.get());
+  }
+}
+
+void PathTrace::set_denoiser_params(const DenoiseParams &requested_params)
+{
+  set_upscaler_params(requested_params);
+
+  if (!requested_params.use) {
+    denoiser_.reset();
+    render_scheduler_.set_denoiser_params(requested_params);
+    return;
+  }
+
+  /* hdCycles: with DLSS Super Resolution the denoiser runs at the render resolution, with only
+   * its own passes (the depth and motion ones are the upscaler's). */
+  DenoiseParams params = requested_params;
+  const bool use_super_resolution = upscaler_ || upscale_failed_;
+  if (use_super_resolution) {
+    params.upscale_factor = 1.0f;
+    params.super_resolution = false;
+    params.passes &= DENOISER_PASS_ALBEDO | DENOISER_PASS_NORMAL;
   }
 
   GraphicsInteropDevice interop_device;
@@ -658,17 +814,95 @@ void PathTrace::set_denoiser_params(const DenoiseParams &params)
   }
 
   /* Use actual parameters, if available */
-  if (denoise_device_ && denoiser_) {
-    render_scheduler_.set_denoiser_params(denoiser_->get_params());
+  DenoiseParams scheduler_params = (denoise_device_ && denoiser_) ? denoiser_->get_params() :
+                                                                    effective_denoise_params;
+  if (use_super_resolution) {
+    /* Path trace at the lower resolution the upscaler takes. */
+    scheduler_params.upscale_factor = requested_params.upscale_factor;
   }
-  else {
-    render_scheduler_.set_denoiser_params(effective_denoise_params);
+  render_scheduler_.set_denoiser_params(scheduler_params);
+}
+
+void PathTrace::set_upscaler_params(const DenoiseParams &params)
+{
+#ifndef WITH_DLSS
+  /* hdCycles: DLSS Super Resolution only exists in builds with DLSS. */
+  (void)params;
+#else
+  if (!(params.use && params.super_resolution && params.type != DENOISER_DLSS &&
+        params.upscale_factor != 1.0f))
+  {
+    upscaler_.reset();
+    upscale_failed_ = false;
+    return;
   }
+  if (upscale_failed_ && !upscaler_) {
+    return;
+  }
+
+  DenoiseParams upscaler_params = params;
+  upscaler_params.type = DENOISER_DLSS;
+  upscaler_params.use_gpu = true;
+  upscaler_params.passes = DENOISER_PASS_DEPTH | DENOISER_PASS_BACKWARD_MOTION;
+  /* Like DLSS Ray Reconstruction: a final render frame sequence keeps only the history of the
+   * frame before (DLSSDenoiser::denoise_run), the viewport its own until a cut. */
+  upscaler_params.temporally_stable = render_scheduler_.is_background();
+  if (upscaler_) {
+    upscale_failed_ = false;
+    upscaler_->set_params(upscaler_params);
+    return;
+  }
+
+  GraphicsInteropDevice interop_device;
+  if (display_) {
+    interop_device = display_->graphics_interop_get_device();
+  }
+  /* Picks a CUDA / OptiX device with Super Resolution, or falls back to another denoiser. */
+  upscaler_ = denoise_device_ ? Denoiser::create(denoise_device_,
+                                                 cpu_device_.get(),
+                                                 upscaler_params,
+                                                 interop_device) :
+                                nullptr;
+  if (!upscaler_ || upscaler_->get_params().type != DENOISER_DLSS) {
+    LOG_WARNING << "DLSS Super Resolution is not available, the denoised image stays at 1 / "
+                << params.upscale_factor << " of the resolution";
+    upscaler_.reset();
+    upscale_failed_ = true;
+    return;
+  }
+  upscaler_->is_cancelled_cb = [this]() { return render_cancel_.is_requested; };
+  LOG_INFO << "DLSS Super Resolution upscales the denoised image by " << params.upscale_factor;
+#endif
 }
 
 void PathTrace::set_adaptive_sampling(const AdaptiveSampling &adaptive_sampling)
 {
   render_scheduler_.set_adaptive_sampling(adaptive_sampling);
+}
+
+/* Samples after which the light candidates cache folds: powers of two up to 64, then every 64
+ * samples. Learning is fastest in the first samples, and a batch of 64 samples keeps the device
+ * busy. */
+uint PathTrace::light_cache_next_fold_sample(const uint num_samples)
+{
+  return (num_samples < 64) ? next_power_of_two(num_samples) : (num_samples / 64 + 1) * 64;
+}
+
+void PathTrace::light_cache_fold(const RenderWork &render_work)
+{
+  const uint num_samples = render_work.path_trace.num_samples;
+  if (num_samples == 0) {
+    return;
+  }
+  /* The scheduler already counts the samples of this work. */
+  const uint num_rendered_samples = render_scheduler_.get_num_rendered_samples();
+  if (light_cache_next_fold_sample(num_rendered_samples - num_samples) > num_rendered_samples) {
+    return;
+  }
+
+  parallel_for_each(path_trace_works_, [&](unique_ptr<PathTraceWork> &path_trace_work) {
+    path_trace_work->light_cache_fold();
+  });
 }
 
 void PathTrace::cryptomatte_postprocess(const RenderWork &render_work)
@@ -726,14 +960,51 @@ void PathTrace::denoise(const RenderWork &render_work)
     buffer_to_denoise = path_trace_works_.front()->get_render_buffers();
   }
 
-  if (denoiser_->denoise_buffer(render_state_.effective_big_tile_params,
-                                render_state_.effective_denoised_big_tile_params,
-                                buffer_to_denoise,
-                                get_num_samples_in_buffer(),
-                                allow_inplace_modification,
-                                device_scene_->data.integrator.pixel_jitter))
-  {
+  /* hdCycles: with DLSS Super Resolution the denoiser keeps the render resolution and the
+   * upscaler takes its image to the denoised resolution. */
+  const bool upscale = upscaler_ || upscale_failed_;
+  const bool denoised = denoiser_->denoise_buffer(
+      render_state_.effective_big_tile_params,
+      upscale ? render_state_.effective_big_tile_params :
+                render_state_.effective_denoised_big_tile_params,
+      buffer_to_denoise,
+      get_num_samples_in_buffer(),
+      allow_inplace_modification,
+      device_scene_->data.integrator.pixel_jitter);
+  if (denoised) {
     render_state_.has_denoised_result = true;
+  }
+#ifdef WITH_DLSS
+  if (denoised && upscaler_ &&
+      !upscaler_->denoise_buffer(render_state_.effective_big_tile_params,
+                                 render_state_.effective_denoised_big_tile_params,
+                                 buffer_to_denoise,
+                                 get_num_samples_in_buffer(),
+                                 allow_inplace_modification,
+                                 device_scene_->data.integrator.pixel_jitter))
+  {
+    /* A small Render Region or start resolution must not turn the upscaler off for the session. */
+    const BufferParams &params = render_state_.effective_denoised_big_tile_params;
+    if (min(params.width, params.height) >= DLSSDenoiser::MIN_DENOISED_SIZE) {
+      LOG_WARNING << "DLSS Super Resolution failed, the denoised image stays at the render "
+                     "resolution";
+      upscaler_.reset();
+    }
+    upscale_failed_ = true;
+  }
+#endif
+  if (upscale_failed_ && render_state_.effective_denoised_big_tile_params.width !=
+                             render_state_.effective_big_tile_params.width)
+  {
+    /* Show the denoised image where the denoiser left it, scaled up like the other passes. */
+    update_effective_work_buffer_params(render_work);
+    if (big_tile_denoise_work_) {
+      big_tile_denoise_work_->set_effective_buffer_params(
+          render_state_.effective_big_tile_params,
+          render_state_.effective_big_tile_params,
+          render_state_.effective_denoised_big_tile_params,
+          render_state_.effective_denoised_big_tile_params);
+    }
   }
 
   render_scheduler_.report_denoise_time(render_work, time_dt() - start_time);
@@ -1038,6 +1309,12 @@ void PathTrace::tile_buffer_write()
     return;
   }
 
+  /* hdCycles: the session does not check the device of the denoiser's CPU fallback. The viewport
+   * goes on with the noisy image. */
+  if (progress_ && render_scheduler_.is_background() && cpu_device_->have_error()) {
+    progress_->set_error(cpu_device_->error_message());
+  }
+
   const PathTraceTile tile(*this);
   output_driver_->write_render_tile(tile);
 }
@@ -1295,7 +1572,8 @@ bool PathTrace::get_render_tile_pixels(const PassAccessor &pass_accessor,
      * The guiding passes are allowed to be modified in-place for the needs of the denoiser,
      * so copy those from the original devices buffers. */
     if (pass_accessor.get_pass_access_info().mode == PassMode::DENOISED) {
-      return big_tile_denoise_work_->get_render_tile_pixels(pass_accessor, destination);
+      return big_tile_denoise_work_->get_render_tile_pixels(
+          pass_accessor, destination, use_effective_params);
     }
   }
 
@@ -1344,6 +1622,26 @@ bool PathTrace::get_render_tile_pixels(const vector<const PassAccessor *> &acces
   });
 
   return success;
+}
+
+bool PathTrace::can_read_render_tile_on_device() const
+{
+  return !full_frame_state_.render_buffers && path_trace_works_.size() == 1 &&
+         path_trace_works_.front()->alloc_render_tile_pixels_on_device();
+}
+
+float *PathTrace::get_render_tile_pixels_on_device(
+    const PassAccessor::PassAccessInfo &pass_access_info,
+    const float exposure,
+    const int num_samples,
+    const int num_components,
+    const bool use_effective_params)
+{
+  if (!can_read_render_tile_on_device()) {
+    return nullptr;
+  }
+  return path_trace_works_.front()->get_render_tile_pixels_on_device(
+      pass_access_info, exposure, num_samples, num_components, use_effective_params);
 }
 
 bool PathTrace::set_render_tile_pixels(PassAccessor &pass_accessor,
@@ -1691,9 +1989,17 @@ void PathTrace::guiding_prepare_structures()
   const bool train = (guiding_params_.training_samples == 0) ||
                      (guiding_field_->GetIteration() < guiding_params_.training_samples);
 
+  void *image_buffer = nullptr;
+#  if defined(WITH_GUIDED_RUSSIAN_ROULETTE)
+  /* A new render or tile starts without a pixel estimate (the old one has other pixels). */
+  if (render_scheduler_.get_num_rendered_samples() == 0 || !guiding_params_.use_russian_roulette) {
+    guiding_image_buffer_.reset();
+  }
+  image_buffer = guiding_image_buffer_.get();
+#  endif
   for (auto &&path_trace_work : path_trace_works_) {
     path_trace_work->guiding_init_kernel_globals(
-        guiding_field_.get(), guiding_sample_data_storage_.get(), train);
+        guiding_field_.get(), guiding_sample_data_storage_.get(), image_buffer, train);
   }
 
   if (train) {
@@ -1706,6 +2012,13 @@ void PathTrace::guiding_prepare_structures()
   }
   else {
     render_scheduler_.set_limit_samples_per_update(0);
+  }
+
+  if (guiding_params_.use_russian_roulette) {
+    /* The pixel estimate is updated at powers of two, the same samples on every device. */
+    const uint num_rendered_samples = render_scheduler_.get_num_rendered_samples();
+    render_scheduler_.set_limit_samples_per_update(next_power_of_two(num_rendered_samples) -
+                                                   num_rendered_samples);
   }
 #endif
 }
@@ -1730,6 +2043,50 @@ void PathTrace::guiding_update_structures()
 
     guiding_sample_data_storage_->Clear();
   }
+#endif
+}
+
+void PathTrace::guiding_update_image_buffer()
+{
+#if defined(WITH_GUIDED_RUSSIAN_ROULETTE)
+  const uint num_samples = render_scheduler_.get_num_rendered_samples();
+  /* Guiding runs on one CPU device: one work holds the whole buffer. */
+  if (!guiding_params_.use_russian_roulette || num_samples == 0 || !is_power_of_two(num_samples) ||
+      path_trace_works_.size() != 1)
+  {
+    return;
+  }
+
+  RenderBuffers *buffers = path_trace_works_.front()->get_render_buffers();
+  const BufferParams &params = buffers->params;
+  const int pass_combined = params.get_pass_offset(PASS_COMBINED);
+  const int pass_sample_count = params.get_pass_offset(PASS_SAMPLE_COUNT);
+  const float *data = buffers->buffer.data();
+  if (data == nullptr || pass_combined == PASS_UNUSED) {
+    return;
+  }
+
+  guiding_image_buffer_ = make_unique<openpgl::cpp::util::ImageSpaceGuidingBuffer>(
+      openpgl::cpp::Point2i(params.width, params.height));
+  /* Its buffers start uninitialized. */
+  guiding_image_buffer_->Reset();
+  /* shortcut: constant albedo and normal for the denoiser, the passes may not exist; feed the
+   * denoising passes when they do if the estimate turns out too noisy. */
+  openpgl::cpp::util::ImageSpaceGuidingBuffer::Sample sample;
+  for (int y = 0; y < params.height; y++) {
+    for (int x = 0; x < params.width; x++) {
+      const float *pixel = data + (size_t(y) * params.width + x) * params.pass_stride;
+      const uint n = (pass_sample_count != PASS_UNUSED) ?
+                         __float_as_uint(pixel[pass_sample_count]) :
+                         num_samples;
+      const float inv_n = (n > 0) ? 1.0f / n : 0.0f;
+      sample.contribution = {pixel[pass_combined] * inv_n,
+                             pixel[pass_combined + 1] * inv_n,
+                             pixel[pass_combined + 2] * inv_n};
+      guiding_image_buffer_->AddSample(openpgl::cpp::Point2i(x, y), sample);
+    }
+  }
+  guiding_image_buffer_->Update();
 #endif
 }
 

@@ -14,8 +14,8 @@
 #include "subd/dice.h"
 #include "subd/subpatch.h"
 
-#include "util/set.h"
 #include "util/types.h"
+#include "util/unique_ptr.h"
 #include "util/vector.h"
 
 CCL_NAMESPACE_BEGIN
@@ -29,13 +29,35 @@ class DiagSplit {
   SubdParams params;
   vector<SubPatch> subpatches;
   vector<bool> owned_verts;
-  unordered_set<SubEdge, SubEdge::Hash, SubEdge::Equal> edges;
+  /* Edges keyed by their unordered pair of vertex indices, in an open addressing table.
+   * Edges are stored in chunks, so their addresses stay valid. */
+  vector<std::pair<uint64_t, SubEdge *>> edge_table;
+  size_t num_edges = 0;
+  vector<unique_ptr<SubEdge[]>> edge_chunks;
+  size_t edge_chunk_used = 0;
   int num_verts = 0;
   int num_triangles = 0;
+
+  /* Edge factor of one T() call, precomputed by a speculative split of the face. */
+  struct EdgeFactor {
+    const Patch *patch;
+    float2 uv_start;
+    float2 uv_end;
+    int depth;
+    bool recursive_resolve;
+    std::pair<int, float> result;
+  };
+  /* When set, only record the edge factors of the faces being split. */
+  vector<EdgeFactor> *record_edge_factors = nullptr;
+  /* Edge factors precomputed for the face being split. */
+  const EdgeFactor *precomputed_begin = nullptr;
+  const EdgeFactor *precomputed_end = nullptr;
+  const EdgeFactor *precomputed_next = nullptr;
 
   /* Allocate vertices, edges and subpatches. */
   int alloc_verts(const int num);
   SubEdge *alloc_edge(const int v0, const int v1, const int depth, bool &was_missing);
+  void resize_edge_table(const size_t size);
   void alloc_edge(SubPatch::Edge *sub_edge,
                   const int v0,
                   const int v1,
@@ -46,11 +68,17 @@ class DiagSplit {
 
   /* Compute edge factors. */
   float3 to_world(const Patch *patch, const float2 uv);
+  float z_importance_length(const Camera *cam, const float3 P, const float3 Plast) const;
   std::pair<int, float> T(const Patch *patch,
                           const float2 uv_start,
                           const float2 uv_end,
                           const int depth,
                           const bool recursive_resolve = false);
+  std::pair<int, float> compute_T(const Patch *patch,
+                                  float2 uv_start,
+                                  float2 uv_end,
+                                  const int depth,
+                                  const bool recursive_resolve);
   int limit_edge_factor(const Patch *patch,
                         const float2 uv_start,
                         const float2 uv_end,
@@ -77,6 +105,7 @@ class DiagSplit {
                   const int face_index,
                   const Patch *patches,
                   const size_t patches_byte_stride);
+  void split_face(const Patch *patches, const size_t patches_byte_stride, const int face_index);
 
  public:
   explicit DiagSplit(const SubdParams &params);

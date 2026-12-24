@@ -81,9 +81,11 @@ NODE_DEFINE(Integrator)
 
   SOCKET_BOOLEAN(volume_ray_marching, "Biased", false);
   SOCKET_INT(volume_max_steps, "Volume Max Steps", 1024);
+  SOCKET_BOOLEAN(volume_jackknife, "Jackknife Transmittance", false);
   SOCKET_INT(dielectric_default_priority, "Dielectric Default Priority", 0);
   SOCKET_BOOLEAN(thin_wall_at_transmission_limit, "Thin Wall at Transmission Limit", true);
   SOCKET_BOOLEAN(use_gsplat_peeling, "Depth Peel Gaussian Splats", true);
+  SOCKET_FLOAT(gsplat_peel_transmittance_min, "Gaussian Splat Transmittance Cutoff", 1e-4f);
   SOCKET_FLOAT(volume_step_rate, "Volume Step Rate", 1.0f);
 
   static NodeEnum guiding_distribution_enum;
@@ -107,6 +109,7 @@ NODE_DEFINE(Integrator)
   SOCKET_INT(guiding_training_samples, "Training Samples", 128);
   SOCKET_BOOLEAN(use_guiding_direct_light, "Guide Direct Light", true);
   SOCKET_BOOLEAN(use_guiding_mis_weights, "Use MIS Weights", true);
+  SOCKET_BOOLEAN(use_guided_russian_roulette, "Guided Russian Roulette", false);
   SOCKET_ENUM(guiding_distribution_type,
               "Guiding Distribution Type",
               guiding_distribution_enum,
@@ -142,9 +145,16 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(use_adaptive_sampling, "Use Adaptive Sampling", true);
   SOCKET_FLOAT(adaptive_threshold, "Adaptive Threshold", 0.01f);
   SOCKET_INT(adaptive_min_samples, "Adaptive Min Samples", 0);
+  SOCKET_FLOAT(adaptive_denoised_threshold, "Adaptive Denoised Threshold", 0.0f);
 
   SOCKET_BOOLEAN(use_light_tree, "Use light tree to optimize many light sampling", true);
   SOCKET_FLOAT(light_sampling_threshold, "Light Sampling Threshold", 0.0f);
+  SOCKET_INT(light_candidates, "Light Candidates", 1);
+  SOCKET_BOOLEAN(use_background_mis_compensation, "Background MIS Compensation", false);
+  SOCKET_BOOLEAN(use_light_tree_textured_emission, "Light Tree Textured Emission", true);
+  /* Experimental: helps textured lights a little, costs time (film/light_cache.h). */
+  SOCKET_BOOLEAN(use_light_candidates_cache, "Use Light Candidates Cache", false);
+  SOCKET_INT(volume_light_candidates, "Volume Light Candidates", 1);
 
   static NodeEnum sampling_pattern_enum;
   sampling_pattern_enum.insert("sobol_burley", SAMPLING_PATTERN_SOBOL_BURLEY);
@@ -193,6 +203,9 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(denoise_use_gpu, "Denoise on GPU", true);
   SOCKET_ENUM(denoiser_quality, "Denoiser Quality", denoiser_quality_enum, DENOISER_QUALITY_HIGH);
   SOCKET_FLOAT(denoiser_upscale_factor, "Denoiser Upscale Factor", 1.0f);
+#ifdef WITH_DLSS
+  SOCKET_BOOLEAN(denoiser_super_resolution, "Denoiser Super Resolution", false);
+#endif
 
   return type;
 }
@@ -270,8 +283,10 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
 
   kintegrator->volume_ray_marching = volume_ray_marching;
   kintegrator->volume_max_steps = volume_max_steps;
+  kintegrator->volume_jackknife = volume_jackknife;
   kintegrator->dielectric_default_priority = max(dielectric_default_priority, 0);
   kintegrator->thin_wall_at_transmission_limit = thin_wall_at_transmission_limit;
+  kintegrator->gsplat_peel_transmittance_min = clamp(gsplat_peel_transmittance_min, 0.0f, 1.0f);
 
   kintegrator->caustics_reflective = caustics_reflective;
   kintegrator->caustics_refractive = caustics_refractive;
@@ -372,6 +387,8 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   else {
     kintegrator->light_inv_rr_threshold = 0.0f;
   }
+  kintegrator->light_candidates = clamp(light_candidates, 1, 32);
+  kintegrator->volume_light_candidates = clamp(volume_light_candidates, 1, 32);
 
   /* Build pre-tabulated Sobol samples if needed. */
   const int sequence_size = clamp(
@@ -536,6 +553,7 @@ AdaptiveSampling Integrator::get_adaptive_sampling() const
   /* Arbitrary factor that makes the threshold more similar to what is was before,
    * and gives arguably more intuitive values. */
   adaptive_sampling.threshold *= 5.0f;
+  adaptive_sampling.denoised_threshold = use_denoise ? adaptive_denoised_threshold : 0.0f;
 
   adaptive_sampling.adaptive_step = 16;
 
@@ -562,6 +580,7 @@ DenoiseParams Integrator::get_denoise_params() const
   denoise_params.prefilter = denoiser_prefilter;
   denoise_params.quality = denoiser_quality;
   denoise_params.upscale_factor = denoiser_upscale_factor;
+  denoise_params.super_resolution = denoiser_super_resolution;
   denoise_params.history_id = denoise_history_id;
   denoise_params.temporally_stable = denoise_temporal;
   denoise_params.frame = denoise_frame;
@@ -588,6 +607,8 @@ GuidingParams Integrator::get_guiding_params(const Device *device) const
   guiding_params.type = guiding_distribution_type;
   guiding_params.training_samples = guiding_training_samples;
   guiding_params.deterministic = deterministic_guiding;
+  guiding_params.use_russian_roulette = guiding_params.use_surface_guiding &&
+                                        use_guided_russian_roulette;
   guiding_params.sampling_type = guiding_directional_sampling_type;
   // In Blender/Cycles the user set roughness is squared to behave more linear.
   guiding_params.roughness_threshold = guiding_roughness_threshold * guiding_roughness_threshold;

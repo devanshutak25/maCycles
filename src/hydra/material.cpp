@@ -10,9 +10,11 @@
 #ifdef WITH_HOUDINI_IMAGES
 #  include "hydra/houdini_image.h"
 #endif
+#include "hydra/color_space.h"
 #include "hydra/dome_texture.h"
 #include "hydra/graph_util.h"
 #include "hydra/node_util.h"
+#include "hydra/normal_map.h"
 #include "hydra/outline.h"
 #include "hydra/parallax_occlusion.h"
 #include "hydra/session.h"
@@ -21,6 +23,7 @@
 #ifdef WITH_OSL
 #  include "scene/osl.h"
 #endif
+#include "scene/light.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
 // After shader.h, so that Background::set_shader uses the correct set()
@@ -914,19 +917,19 @@ class UsdToCyclesPreviewSurface : public UsdToCyclesMapping {
     }
 
     /* normal is in tangent space in [-1, 1] (a normal map unpacked with the texture's scale and
-     * bias), the Principled Normal in world space: convert with a Normal Map node, which reads
-     * the normal packed into [0, 1]. */
+     * bias), the Principled Normal in world space. */
     ShaderInput *normal = bsdf->input("Normal");
     if (ShaderOutput *link = normal->link) {
-      VectorMathNode *pack = graph->create_node<VectorMathNode>();
-      pack->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
-      pack->set_vector2(make_float3(0.5f));
-      pack->set_vector3(make_float3(0.5f));
-      NormalMapNode *normalMap = graph->create_node<NormalMapNode>();
+      const TangentFrame frame = uv_tangent_frame(graph);
       graph->disconnect(normal);
-      graph->connect(link, pack->input("Vector1"));
-      graph->connect(pack->output("Vector"), normalMap->input("Color"));
-      graph->connect(normalMap->output("Normal"), normal);
+      graph->connect(
+          tangent_normal_map(graph,
+                             vector_math(graph, NODE_VECTOR_MATH_MULTIPLY_ADD, link, 0.5f, 0.5f),
+                             1.0f,
+                             frame.tangent,
+                             frame.bitangent,
+                             frame.normal),
+          normal);
     }
   }
 };
@@ -1805,23 +1808,40 @@ class UsdToCyclesVexPrincipled : public UsdToCyclesMapping {
       if (!map) {
         return nullptr;
       }
-      /* Karma's tangent space has the opposite X of Cycles' (a normal map tilting along U
-       * lights the other side of its stripes), so X is inverted unless Flip X is on. Flip Y
-       * inverts the green channel. */
-      const bool invertX = GetParameter(params, TfToken(layer + "Normal_flipX"), 0) == 0;
-      const bool invertY = GetParameter(params, TfToken(layer + "Normal_flipY"), 0) != 0;
-      if (invertX || invertY) {
-        VectorMathNode *flip = graph->create_node<VectorMathNode>();
-        flip->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
-        flip->set_vector2(make_float3(invertX ? -1.0f : 1.0f, invertY ? -1.0f : 1.0f, 1.0f));
-        flip->set_vector3(make_float3(invertX ? 1.0f : 0.0f, invertY ? 1.0f : 0.0f, 0.0f));
-        graph->connect(map, flip->input("Vector1"));
-        map = flip->output("Vector");
+      /* A missing file is black, which leaves the normal, instead of Cycles' pink. */
+      static_cast<ImageTextureNode *>(map->parent)->set_missing(zero_float3());
+      /* The VEX tangent changes side with mirrored UVs and on mirrored objects, the bitangent does
+       * not (vop_computeTangents() in voplib.h). */
+      const TangentFrame frame = uv_tangent_frame(graph);
+      ShaderOutput *const tangent = vector_math(
+          graph,
+          NODE_VECTOR_MATH_SCALE,
+          frame.tangent,
+          0.0f,
+          0.0f,
+          math(graph, NODE_MATH_MULTIPLY, frame.uv_sign, frame.object_sign));
+      /* Effect Scale blends with the smooth normal, above 1 it scales the slope. */
+      const float scale = GetParameter(params, TfToken(layer + "Normal_scale"), 1.0f);
+      const float slope = max(scale, 1.0f);
+      const bool flipX = GetParameter(params, TfToken(layer + "Normal_flipX"), 0) != 0;
+      const bool flipY = GetParameter(params, TfToken(layer + "Normal_flipY"), 0) != 0;
+      ShaderOutput *normal = tangent_normal_map(
+          graph,
+          map,
+          make_float3(flipX ? -slope : slope, flipY ? -slope : slope, 1.0f),
+          tangent,
+          frame.bitangent,
+          frame.normal);
+      if (scale < 1.0f) {
+        ShaderOutput *smooth = vector_math(
+            graph, NODE_VECTOR_MATH_SCALE, frame.normal, 0.0f, 0.0f, 1.0f - scale);
+        normal = vector_math(
+            graph,
+            NODE_VECTOR_MATH_NORMALIZE,
+            vector_math(graph, NODE_VECTOR_MATH_MULTIPLY_ADD, normal, scale, smooth),
+            0.0f);
       }
-      NormalMapNode *normalMap = graph->create_node<NormalMapNode>();
-      normalMap->set_strength(GetParameter(params, TfToken(layer + "Normal_scale"), 1.0f));
-      graph->connect(map, normalMap->input("Color"));
-      return normalMap->output("Normal");
+      return normal;
     }
     ShaderOutput *map = image(graph,
                               params,
@@ -1871,7 +1891,7 @@ class UsdToCyclesVexPrincipled : public UsdToCyclesMapping {
 
 /* The Principled and Classic Shader's displacement, a VEX shader on the "vex" context's
  * displacement terminal. The VOP adds the offsets of its enabled displacements: the texture (along
- * the normal, (channel + Offset) x Effect Scale in world units, or a vector displacement), the
+ * the normal, (channel + Offset) x Effect Scale in object units, or a vector displacement), the
  * noise along the normal and the input displacement (the Principled Shader's disp / vdisp
  * values). Without any the Displacement node stays unlinked. */
 class UsdToCyclesVexPrincipledDisplacement : public UsdToCyclesVexPrincipled {
@@ -1937,23 +1957,24 @@ class UsdToCyclesVexPrincipledDisplacement : public UsdToCyclesVexPrincipled {
   }
 
  private:
-  /* A world space Displacement node with midlevel 0 and scale 1, like the VOP's
-   * vop_displaceAlongNormal(). */
+  /* An object space Displacement node with midlevel 0 and scale 1, like the VOP's
+   * vop_displaceAlongNormal(): Karma 22 displaces in object space, so the offset scales with the
+   * object (a box scaled 3x, disp 0.2: 0.6 world units in Karma 22.0.429). */
   static DisplacementNode *alongNormal(ShaderGraph *graph)
   {
     DisplacementNode *displacement = graph->create_node<DisplacementNode>();
-    displacement->set_space(NODE_NORMAL_MAP_WORLD);
+    displacement->set_space(NODE_NORMAL_MAP_OBJECT);
     displacement->set_midlevel(0.0f);
     displacement->set_scale(1.0f);
     return displacement;
   }
 
-  /* A Vector Displacement node in the VOP's Vector Space (uvtangent, object, world) with midlevel 0
-   * and scale 1. In UV tangent space the VOP's X, Y, Z run along the U tangent, the V tangent and
-   * the normal, Cycles' X, Y, Z along the tangent, the normal and the bitangent: Y and Z swap, and
-   * X is flipped like the VEX normal maps (bumpOrNormal()). Channel Order XZY swaps Y and Z first.
-   * shortcut: X flip from the normal map tests (rightHanded meshes); in tangent space Cycles
-   * scales the offset with the object, the VOP does not. */
+  /* A Vector Displacement node in the VOP's Vector Space (uvtangent, object, world) with midlevel
+   * 0 and scale 1. In UV tangent space the VOP's X, Y, Z run along the U tangent, the V tangent
+   * and the normal, Cycles' X, Y, Z along the tangent, the normal and the bitangent: Y and Z swap,
+   * and X is flipped. Channel Order XZY swaps Y and Z first. shortcut: X flip as tested on
+   * mirrored UVs, normal maps flip only there; in tangent space Cycles scales the offset with the
+   * object, the VOP does not. */
   static VectorDisplacementNode *vectorDisplacement(ShaderGraph *graph,
                                                     const string &space,
                                                     const string &order,
@@ -3203,9 +3224,9 @@ static void AddFakeCaustics(ShaderGraph *graph,
   graph->connect(mix->output("Closure"), surface);
 }
 
-void HdCyclesMaterial::AddOutline(ShaderGraph *graph,
-                                  const OutlineSettings &settings,
-                                  const Scene *scene)
+/* Outlines on every surface (rm40 M2): an Outline node expanded into the graph, its line in the
+ * outline AOVs and, unless only for the AOVs, over the surface as emission of the line color. */
+static void AddOutline(ShaderGraph *graph, const OutlineSettings &settings, const Scene *scene)
 {
   ShaderInput *const surface = graph->output()->input("Surface");
   if (!settings.enable || !surface->link) {
@@ -3331,7 +3352,7 @@ void HdCyclesMaterial::AddOutline(ShaderGraph *graph,
         {"export_outline_thickness", radius},
         {"export_outline_color", color}};
     for (const auto &[name, value] : data) {
-      if (ShaderNode *node = AddKarmaAOV(graph, name)) {
+      if (ShaderNode *node = HdCyclesMaterial::AddKarmaAOV(graph, name)) {
         set_input(graph, node->input("Value"), value);
         set_input(graph, node->input("Color"), value);
       }
@@ -3374,6 +3395,7 @@ static void ApplyMaterialSettings(HdCyclesSession *session,
                                          "emission_sampling_method",
                                          "use_transparent_shadow",
                                          "use_bump_map_correction",
+                                         "use_cryptomatte_pass_through",
                                          "volume_sampling_method",
                                          "volume_interpolation_method",
                                          "volume_step_rate"};
@@ -3385,7 +3407,7 @@ static void ApplyMaterialSettings(HdCyclesSession *session,
                                                 nullptr;
     const auto karmaIt = karma.find(name);
     if (socket->name == "volume_stack_priority") {
-      /* Dielectrics without a Karma priority take Karma's default, see UpdateObjectSettings(). */
+      /* Dielectrics without a Karma priority take Karma's default, see ApplyObjectSettings(). */
       session->SetKarmaDielectricPriority(id, !value && karmaIt != karma.end());
     }
     if (value) {
@@ -3410,10 +3432,10 @@ static void ApplyMaterialSettings(HdCyclesSession *session,
   }
 }
 
-void HdCyclesMaterial::AddIdAOVs(ShaderGraph *graph)
+/* Instance and prim ID AOVs are provided for every network, to make picking work. They are
+ * object attributes (HdCyclesGeometry::InitializeInstance). */
+static void AddIdAOVs(ShaderGraph *graph)
 {
-  /* Instance and prim ID AOVs are provided for every network, to make picking work. They are
-   * object attributes (HdCyclesGeometry::InitializeInstance). */
   for (const TfToken &aov : {HdAovTokens->instanceId, HdAovTokens->primId}) {
     const ustring name(aov.GetString());
 
@@ -3582,18 +3604,27 @@ bool HdCyclesMaterial::IsGeometryAOV(const string &sourceName)
          std::end(kGeometryAOVs);
 }
 
-void HdCyclesMaterial::AddPrimvarAOVs(ShaderGraph *graph,
-                                      const std::vector<std::pair<string, string>> &aovs,
-                                      const bool world)
+string HdCyclesMaterial::GetPrimvarPassName(const string &aovName)
 {
-  for (const auto &[passName, primvar] : aovs) {
-    if (world && IsGeometryAOV(primvar)) {
+  return "__primvar " + aovName;
+}
+
+/* Write primvars to AOVs, given as (AOV name, primvar name).
+ * The primvar can also be a Karma geometry value (IsGeometryAOV), computed by shader nodes.
+ * World graphs get none of those: background pixels would get the camera ray's values, Karma
+ * writes 0 there. */
+static void AddPrimvarAOVs(ShaderGraph *graph,
+                           const std::vector<std::pair<string, string>> &aovs,
+                           const bool world)
+{
+  for (const auto &[aovName, primvar] : aovs) {
+    if (world && HdCyclesMaterial::IsGeometryAOV(primvar)) {
       continue;
     }
     OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
-    aovNode->set_name(ustring(passName));
+    aovNode->set_name(ustring(HdCyclesMaterial::GetPrimvarPassName(aovName)));
 
-    if (IsGeometryAOV(primvar)) {
+    if (HdCyclesMaterial::IsGeometryAOV(primvar)) {
       AddGeometryAOV(graph, aovNode, primvar);
       continue;
     }
@@ -3606,18 +3637,14 @@ void HdCyclesMaterial::AddPrimvarAOVs(ShaderGraph *graph,
   }
 }
 
-/* Image textures with "<UDIM>" in the file name (native and MaterialX) read the tiles found next
- * to it on disk. shortcut: only the <UDIM> token, add <UVTILE> when a scene uses it. */
-void HdCyclesMaterial::SetUdimTiles(ShaderGraph *graph)
+void HdCyclesMaterial::ResolveTextures(ShaderGraph *graph)
 {
   /* Files inside USDZ packages and Houdini's .rat textures, as files OpenImageIO reads (before the
    * UDIM tiles are listed). */
   const auto resolve = [](auto *node) {
-    std::string filename = ResolvePackagedFile(node->get_filename().string());
-#ifdef WITH_HOUDINI_IMAGES
-    filename = HdCycles::ResolveHoudiniImage(filename);
-#endif
-    node->set_filename(ustring(filename));
+    const string filename = node->get_filename().string();
+    node->set_filename(ustring(ResolveImageFile(filename)));
+    ResolveAutoColorSpace(node, ImageFileSource(filename), node->get_filename().string());
   };
   for (ShaderNode *node : graph->nodes) {
     if (node->type == ImageTextureNode::get_node_type()) {
@@ -3699,6 +3726,47 @@ void HdCyclesMaterial::SetUdimTiles(ShaderGraph *graph)
       std::sort(tiles.begin(), tiles.end());
       image->set_tiles(tiles);
     }
+  }
+}
+
+/* AOV outputs with only a value write it as a gray color too, for render vars with more than one
+ * channel. */
+static void FillAovColors(ShaderGraph *graph)
+{
+  /* connect() can add a conversion node. */
+  const vector<ShaderNode *> nodes(graph->nodes.begin(), graph->nodes.end());
+  for (ShaderNode *node : nodes) {
+    if (node->type != OutputAOVNode::get_node_type()) {
+      continue;
+    }
+    OutputAOVNode *aov = static_cast<OutputAOVNode *>(node);
+    ShaderInput *color = aov->input("Color");
+    if (color->link || !is_zero(aov->get_color())) {
+      continue;
+    }
+    aov->set_color(make_float3(aov->get_value()));
+    if (ShaderOutput *value = aov->input("Value")->link) {
+      graph->connect(value, color);
+    }
+  }
+}
+
+void HdCyclesMaterial::FinishGraph(ShaderGraph *graph,
+                                   const HdCyclesSession &session,
+                                   const GraphRole role,
+                                   const KarmaFakeCaustics &fakeCaustics)
+{
+  ResolveTextures(graph);
+  FillAovColors(graph);
+  AddIdAOVs(graph);
+  AddPrimvarAOVs(graph, session.GetPrimvarAovs(), role == GraphRole::WORLD);
+  if (role == GraphRole::WORLD) {
+    return;
+  }
+  /* Before the outline, which goes over the surface and hides its refractive closures. */
+  AddFakeCaustics(graph, session.GetFakeCaustics(), fakeCaustics);
+  if (role == GraphRole::SURFACE) {
+    AddOutline(graph, session.GetOutlines(), session.session->scene.get());
   }
 }
 
@@ -3786,7 +3854,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
 
   if (dirtyResource || dirtyParams) {
     /* Prefer cycles network if it exists, then MaterialX, otherwise use universal network. */
-    const auto getNetwork = [](HdMaterialSchema matSchema) {
+    const auto getNetwork = [&id](HdMaterialSchema matSchema) {
       HdMaterialNetworkSchema network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles);
       /* The USD Cycles Material Builder authors its displacement on the universal terminal
        * (outputs:displacement), which UsdImaging lists in the universal network only: the Cycles
@@ -3825,7 +3893,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       if (!network) {
         network = matSchema.GetMaterialNetwork();
       }
-      return network;
+      return SceneLinearColors(network, id);
     };
 
     const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
@@ -3894,13 +3962,19 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
     }
 
-    /* Lights bound to the material before it had a Cycles network take it in their next sync. */
-    if (matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles)) {
-      session->DeferSyncLightsIgnoring(id.GetString());
-    }
+    /* Not that of an override material, which replaces matSchema below. */
+    const bool hasCyclesNetwork = bool(matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles));
 
-    const HdCyclesSession::WorldMaterial *const world = session->GetWorldOf(id.GetString());
+    const auto worlds = session->GetWorldsOf(id.GetString());
+    const HdCyclesSession::WorldMaterial *const world = worlds.empty() ? nullptr :
+                                                                         &worlds[0].second;
     const Transform *const worldRotation = world ? &world->rotation : nullptr;
+    const auto adjustWorld = [&](ShaderGraph *worldGraph,
+                                 const HdCyclesSession::WorldMaterial &dome) {
+      OrientWorldTextures(worldGraph, dome.rotation);
+      HdCyclesSession::AdjustWorld(worldGraph, dome.strength, dome.saturation);
+      session->ExpandDomeTextures(worldGraph, dome);
+    };
 
     /* The cycles:material_override render setting: surfaces render as clay or as another
      * material, like Blender's View Layer Material Override. World and light materials and
@@ -3918,13 +3992,11 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
        * default surface). Its own graph: a graph belongs to one shader. */
       if (hash != _overrideHash || session->materialsResyncing) {
         unique_ptr<ShaderGraph> defaultGraph = buildGraph(id, network, prim.dataSource);
+        KarmaFakeCaustics fakeCaustics;
         if (defaultGraph) {
-          SetUdimTiles(defaultGraph.get());
-          KarmaFakeCaustics fakeCaustics;
           GetKarmaMaterialSettings(id, network, fakeCaustics);
-          AddFakeCaustics(defaultGraph.get(), session->GetFakeCaustics(), fakeCaustics);
         }
-        session->UpdateDefaultSurface(std::move(defaultGraph));
+        session->UpdateDefaultSurface(std::move(defaultGraph), fakeCaustics);
       }
       _overrideHash = hash;
     }
@@ -3957,25 +4029,28 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       }
     }
 
-    SetUdimTiles(graph.get());
     if (worldRotation) {
-      OrientWorldTextures(graph.get(), *worldRotation);
-      HdCyclesSession::AdjustWorld(graph.get(), exp2f(world->exposure), world->saturation);
-      session->ExpandDomeTextures(graph.get(), *world);
+      adjustWorld(graph.get(), *world);
+      session->RemoveWorldSource(worlds[0].first);
     }
-    AddIdAOVs(graph.get());
-    AddPrimvarAOVs(graph.get(),
-                   static_cast<HdCyclesSession *>(renderParam)->GetPrimvarAovs(),
-                   worldRotation != nullptr);
+    /* The other dome lights with this world material turn and scale it on their own. Not the
+     * hidden ones, which come last: showing one syncs the material again (SetWorldMaterial). */
+    for (size_t i = 1; i < worlds.size() && worlds[i].second.visible; ++i) {
+      if (unique_ptr<ShaderGraph> domeGraph = buildGraph(id, network, prim.dataSource)) {
+        ResolveTextures(domeGraph.get());
+        adjustWorld(domeGraph.get(), worlds[i].second);
+        session->SetWorldSource(worlds[i].first, *domeGraph);
+      }
+    }
     KarmaFakeCaustics fakeCaustics;
     const std::map<std::string, VtValue> karma = GetKarmaMaterialSettings(
         id, network, fakeCaustics);
-    if (!worldRotation) {
-      AddFakeCaustics(graph.get(), session->GetFakeCaustics(), fakeCaustics);
-      if (!session->IsLightMaterial(id.GetString())) {
-        AddOutline(graph.get(), session->GetOutlines(), lock.scene);
-      }
-    }
+    FinishGraph(graph.get(),
+                *session,
+                worldRotation                            ? GraphRole::WORLD :
+                session->IsLightMaterial(id.GetString()) ? GraphRole::SURFACE_WITHOUT_OUTLINE :
+                                                           GraphRole::SURFACE,
+                fakeCaustics);
 
     const bool existed = _shader != nullptr;
     if (!_shader) {
@@ -3986,11 +4061,8 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       if (worldRotation) {
         static_cast<HdCyclesSession *>(renderParam)->lightsChanged = true;
       }
-      /* Other lights take the shader in their sync. */
-      session->DeferSyncLightsOf(id.GetString());
-      /* Geometry that lost a material at this path (an undo of its removal). */
-      session->RequestRebind(id.GetString());
     }
+    session->materialUsers.MaterialSynced(id, hasCyclesNetwork);
 
     const AttributeRequestSet attributes = _shader->attributes;
     /* What makes a static BVH (final renders) skip applying the transform of the geometry. */
@@ -4022,6 +4094,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
     }
     _shader->set_graph(std::move(graph));
     _shader->tag_update(lock.scene);
+    session->UpdateStencilShaders(_shader);
 
     if (printTiming) {
       timer.Stop();
@@ -4607,6 +4680,9 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(
                                       terminalName.GetText(),
                                       nameIt->second.GetText()));
       }
+      else if (string(graphInput) == "Displacement") {
+        graph->world_space_displacement_bump = true;
+      }
       continue;
     }
 
@@ -4724,6 +4800,9 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(
     }
 
     graph->connect(output, input);
+    if (nodeIt->second.mapping && string(inputName) == "Displacement") {
+      graph->world_space_displacement_bump = true;
+    }
   }
 
   expand_parallax_occlusion(graph.get());
@@ -4759,7 +4838,9 @@ void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
 
   /* The world material of a dome light: UpdateScene() picks the light's own shader again. */
   session->ReleaseWorldShader(_shader);
+  session->RemoveStencilShaders(_shader, keep_nodes);
   session->SetKarmaDielectricPriority(GetId(), false);
+  session->materialUsers.MaterialRemoved(GetId());
   /* Materials rendered as this override material go back to their own. */
   if (session->GetMaterialOverride() == GetId().GetString()) {
     session->RequestResync(true, false);

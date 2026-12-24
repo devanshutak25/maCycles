@@ -177,6 +177,165 @@ TEST(scene_lpe, errors)
   EXPECT_TRUE(tables.transition.empty());
 }
 
+/* Expressions with nothing in them, which OSL's compiler crashes on: each has its error. */
+TEST(scene_lpe, unusable)
+{
+  vector<string> lpes = {"C()L",
+                         "(())",
+                         "()",
+                         "C(<RD>|())L",
+                         "C.{0}L",
+                         "C.{0,0}L",
+                         "C.{00}[LO]",
+                         "C.{9999}L",
+                         "C.{0,99999999999}L",
+                         "C.{99999999999,}L",
+                         "C(",
+                         "C[",
+                         "C<",
+                         "C'",
+                         "C{",
+                         "C|",
+                         "C.{",
+                         "C.{}",
+                         "C.{,}",
+                         "|",
+                         "*",
+                         "foo;CDL",
+                         ";",
+                         ";CDL",
+                         "shadow;CDL",
+                         "!!CDL",
+                         "C" + string(20000, '(') + "L" + string(20000, ')'),
+                         string(20000, '['),
+                         "C<" + string(20000, ')') + string(20000, '('),
+                         "C" + string(20000, '[')};
+  /* Closing brackets inside `<...>` close nothing. */
+  string hidden = "C";
+  for (int i = 0; i < 100; i++) {
+    hidden += string(200, '(') + "<" + string(200, ')') + ">";
+  }
+  lpes.push_back(hidden);
+  /* Prefixes with nothing after them. */
+  for (const char *a : {"", "unoccluded;", "holdout;", "holdouts;", "shadow;", "foo;"}) {
+    for (const char *b : {"", "unoccluded;", "holdout;", "shadow;", "!"}) {
+      lpes.push_back(string(a) + b);
+      lpes.push_back(string(a) + b + "()");
+    }
+  }
+  vector<std::pair<ustring, int>> all;
+  for (const string &lpe : lpes) {
+    SCOPED_TRACE(lpe);
+    LpeTables tables;
+    vector<string> errors;
+    lpe_compile({{ustring(lpe), 0}, {ustring("CDL"), 3}}, tables, &errors);
+    EXPECT_FALSE(errors[0].empty());
+    EXPECT_TRUE(errors[1].empty());
+    EXPECT_EQ(tables.num_rules, 1);
+    EXPECT_FALSE(lpe_is_valid(ustring(lpe)));
+    all.emplace_back(ustring(lpe), int(all.size()));
+  }
+  /* All in one compile, as Film does it. */
+  LpeTables tables;
+  lpe_compile(all, tables);
+  EXPECT_EQ(tables.num_rules, 0);
+
+  /* Every short string of these characters: no crash. */
+  const string chars = "CD<>[]()|*+{}!';.^0,";
+  size_t num = 1;
+  for (size_t length = 1; length <= 3; length++) {
+    num *= chars.size();
+    for (size_t n = 0; n < num; n++) {
+      string lpe;
+      for (size_t i = 0, digits = n; i < length; i++, digits /= chars.size()) {
+        lpe += chars[digits % chars.size()];
+      }
+      for (const string &expr : {lpe, "C" + lpe + "L"}) {
+        lpe_compile({{ustring(expr), 0}}, tables);
+      }
+    }
+  }
+}
+
+/* What looks like them but is fine. */
+TEST(scene_lpe, repetitions)
+{
+  LpeTables tables;
+  lpe_compile({{ustring("C.{0,1}L"), 0},
+               {ustring("C.{0,}L"), 3},
+               {ustring("CD{10}L"), 6},
+               {ustring("C.*<L.'()'>"), 9},
+               {ustring("C.*<L.'{0}'>"), 12}},
+              tables);
+  EXPECT_EQ(tables.num_rules, 5);
+}
+
+/* Karma's prefixes and the passes that render them. */
+TEST(scene_lpe, read)
+{
+  struct Case {
+    const char *authored;
+    PassType type;
+    const char *lpe;
+    const char *unoccluded;
+    bool holdout;
+    bool negated;
+  };
+  const Case cases[] = {
+      {"C.*[LO]", PASS_COMBINED, "", "", false, false},
+      {" C . * [LO] ", PASS_COMBINED, "", "", false, false},
+      {"C<L>", PASS_VISIBLE_LIGHTS, "", "", false, false},
+      {"CO", PASS_EMISSION, "", "", false, false},
+      {"C <RD> L", PASS_LPE, "C<RD>L", "", false, false},
+      {"C.*<L. 'key light'>", PASS_LPE, "C.*<L.'key light'>", "", false, false},
+      {"!C.*[LO]", PASS_LPE, "!C.*[LO]", "", false, true},
+      {"holdout;!CDL", PASS_LPE, "holdout;!CDL", "", true, true},
+      {"unoccluded;CDL", PASS_LPE, "unoccluded;CDL", "", false, false},
+      {"holdouts;CDL", PASS_LPE, "holdouts;CDL", "", true, false},
+      {"holdout;C.*[LO]", PASS_LPE, "holdout;C.*[LO]", "", true, false},
+      {"shadow;C.*[LO]", PASS_LPE, "C.*[LO]", "unoccluded;C.*[LO]", false, false},
+      {"shadow; !CDL", PASS_LPE, "!CDL", "unoccluded;!CDL", false, true},
+      {"holdouts;shadow;CDL", PASS_LPE, "holdouts;CDL", "holdouts;unoccluded;CDL", true, false},
+      {"shadow;holdout;CDL", PASS_LPE, "holdout;CDL", "unoccluded;holdout;CDL", true, false},
+      /* Bad ones stay as they are. */
+      {"foo;shadow;CDL", PASS_LPE, "foo;shadow;CDL", "", false, false},
+      {"shadow;", PASS_LPE, "", "unoccluded;", false, false},
+      {"", PASS_LPE, "", "", false, false},
+      {"  ", PASS_LPE, "", "", false, false},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.authored);
+    const LpeReading reading = lpe_read(c.authored);
+    EXPECT_EQ(reading.type, c.type);
+    EXPECT_EQ(reading.lpe, c.lpe);
+    EXPECT_EQ(reading.unoccluded, c.unoccluded);
+    EXPECT_EQ(reading.holdout, c.holdout);
+    EXPECT_EQ(reading.negated, c.negated);
+  }
+}
+
+TEST(scene_lpe, never_matches)
+{
+  const vector<string> errors = lpe_errors({"C(", "CDL", "L", "unoccluded;"});
+  ASSERT_EQ(errors.size(), 4);
+  EXPECT_FALSE(errors[0].empty());
+  EXPECT_TRUE(errors[1].empty());
+  EXPECT_FALSE(errors[2].empty());
+  EXPECT_FALSE(errors[3].empty());
+}
+
+/* What OSL reads differently from how it is written, next to the spelling that works. */
+TEST(scene_lpe, pitfall)
+{
+  for (const char *lpe : {"C[LO]|C.[LO]", "(C<RD>L)|(C<RG>L)", "C(<RD>L|<RG>L)", "!C[LO]|C.[LO]"})
+  {
+    EXPECT_FALSE(lpe_pitfall(lpe).empty()) << lpe;
+  }
+  for (const char *lpe : {"C.{0,1}[LO]", "C(<RD>|<RG>)L", "C[<L.'a'><L.'b'>]", "C<RD>'wall'.*L"}) {
+    EXPECT_TRUE(lpe_pitfall(lpe).empty()) << lpe;
+  }
+}
+
 /* Above the cap: left out, one error each. */
 TEST(scene_lpe, cap)
 {

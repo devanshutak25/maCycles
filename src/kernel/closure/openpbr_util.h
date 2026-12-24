@@ -208,9 +208,11 @@ ccl_device_inline float2 openpbr_specular_roughness(const ccl_global SVMNodeOpen
                                                     const ccl_private Coat &coat)
 {
   if ((coat.weight > 0.0f) && (coat.roughness > 0.0f)) {
-    /* Coat roughening, OpenPBR Surface specification v1.1, Eq. (73). */
+    /* Coat roughening, OpenPBR Surface specification v1.1, Eq. (73), with the factor x_C of the
+     * OpenPBR paper (arXiv 2512.23696, Eq. 86): an index-matched coat does not roughen. */
+    const float x_c = 1.0f - fminf(coat.ior, 1.0f / coat.ior);
     const float min_coated_roughness = min(
-        1.0f, powf(sqr(sqr(specular_roughness)) + 2.0f * sqr(sqr(coat.roughness)), 0.25f));
+        1.0f, powf(sqr(sqr(specular_roughness)) + 2.0f * x_c * sqr(sqr(coat.roughness)), 0.25f));
     specular_roughness = mix(specular_roughness, min_coated_roughness, coat.weight);
   }
 
@@ -254,13 +256,15 @@ ccl_device_inline float3 openpbr_coat_darkening(const ccl_global SVMNodeOpenPBRB
   {
     const float F0 = F0_from_ior(specular.ior);
     const float3 E_glossy = F0 * specular.color;
-    const float3 E_glossy_diffuse = E_glossy + (1.0f - E_glossy) * base.color;
+    /* The diffuse is layered under the untinted specular albedo F0. */
+    const float3 E_glossy_diffuse = E_glossy + (1.0f - F0) * base.color;
     const float3 E_opaque = mix(E_glossy_diffuse, Spectrum(subsurface.color), subsurface.weight);
 
     const float3 E_translucent = E_glossy + (1.0f - F0) * transmission.color;
     const float3 E_dielectric = mix(E_opaque, E_translucent, transmission.weight);
 
-    const float3 E_metal = base.color;
+    /* The metal lobe is scaled by the specular weight, clamped to 1. */
+    const float3 E_metal = saturate(base.color * specular.weight);
     E_b = mix(E_dielectric, E_metal, base.metalness);
   }
 

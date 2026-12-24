@@ -128,6 +128,28 @@ class PathTraceWork {
   bool get_render_tile_pixels(const vector<const PassAccessor *> &accessors,
                               const vector<PassAccessor::Destination> &destinations);
 
+  /* hdCycles: allocate the buffer of get_render_tile_pixels_on_device(). False when this work
+   * cannot read on the device or the device has no room for the buffer. */
+  virtual bool alloc_render_tile_pixels_on_device()
+  {
+    return false;
+  }
+
+  /* hdCycles: read one pass on the device into a buffer of the work that holds only that pass,
+   * and copy only it to the host: no copy of the whole render buffers (the drawn passes of a
+   * viewport update). The pixels of get_render_tile_pixels() with a pass accessor of these
+   * arguments, in rows of the window width, valid until the next read. Nullptr when this work
+   * cannot do it: read the copied render buffers instead. */
+  virtual float *get_render_tile_pixels_on_device(
+      const PassAccessor::PassAccessInfo & /*pass_access_info*/,
+      const float /*exposure*/,
+      const int /*num_samples*/,
+      const int /*num_components*/,
+      const bool /*use_effective_params*/)
+  {
+    return nullptr;
+  }
+
   /* Set pass data for baking. */
   bool set_render_tile_pixels(PassAccessor &pass_accessor, const PassAccessor::Source &source);
 
@@ -141,6 +163,9 @@ class PathTraceWork {
 
   /* Run cryptomatte pass post-processing kernels. */
   virtual void cryptomatte_postproces() = 0;
+
+  /* Merge what the light candidates cache learned in the last samples (film/light_cache.h). */
+  virtual void light_cache_fold() = 0;
 
   /* Cheap-ish request to see whether rendering is requested and is to be stopped as soon as
    * possible, without waiting for any samples to be finished. */
@@ -160,6 +185,7 @@ class PathTraceWork {
 #if defined(WITH_PATH_GUIDING)
   /* Initializes the per-thread guiding kernel data. */
   virtual void guiding_init_kernel_globals(void * /*unused*/,
+                                           void * /*unused*/,
                                            void * /*unused*/,
                                            const bool /*unused*/)
   {

@@ -584,6 +584,12 @@ ccl_device_forceinline void guiding_record_direct_light(
        * distance is set to GUIDING_MAX_LIGHT_DISTANCE.
        * NOTE: checking for FLT_MAX is not working.*/
       pgl_sample.distance = dist > GUIDING_FLT_LARGE ? GUIDING_MAX_LIGHT_DISTANCE : dist;
+#  ifdef OPENPGL_RADIANCE_CACHES
+      pgl_sample.radianceIn = guiding_vec3f(Lo_rgb);
+      pgl_sample.radianceInMISWeight = 1.0f;
+      pgl_sample.directionOut = state->shadow_path.path_segment->directionOut;
+      pgl_sample.radianceOut = guiding_vec3f(scattering_weight * Lo_rgb);
+#  endif
       kg->opgl_sample_data_storage->AddSample(pgl_sample);
     }
   }
@@ -608,6 +614,51 @@ ccl_device_forceinline void guiding_record_continuation_probability(
     openpgl::cpp::SetRussianRouletteProbability(state->guiding.path_segment,
                                                 continuation_probability);
   }
+#endif
+}
+
+/* Guided Russian roulette (Open PGL, adjoint-driven weight window, Vorba and Krivanek 2016): the
+ * survival probability compares the expected contribution of the path (throughput times the
+ * radiance cache's incoming radiance in the sampled direction) with the denoised pixel estimate.
+ * Any probability keeps the result unbiased; where the caches know nothing, after volume and
+ * transparent bounces and at vertices without surface guiding, the given probability is kept. */
+ccl_device_forceinline float guiding_continuation_probability(
+    ccl_attr_maybe_unused KernelGlobals kg,
+    ccl_attr_maybe_unused ConstIntegratorState state,
+    ccl_attr_maybe_unused const uint32_t path_flag,
+    const float probability)
+{
+#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4 && defined(WITH_GUIDED_RUSSIAN_ROULETTE)
+  if (kg->opgl_image_buffer == nullptr ||
+      !(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
+      !INTEGRATOR_STATE(state, guiding, use_surface_guiding) ||
+      (path_flag & PATH_RAY_TRANSPARENT) ||
+      (INTEGRATOR_STATE(state, path, visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER) ||
+      INTEGRATOR_STATE(state, path, bounce) <= kernel_data.integrator.min_bounce)
+  {
+    return probability;
+  }
+
+  const uint pixel = INTEGRATOR_STATE(state, path, render_pixel_index);
+  const int width = kg->opgl_image_buffer_width;
+  const pgl_vec3f estimate = kg->opgl_image_buffer->GetPixelContributionEstimate(
+      openpgl::cpp::Point2i(pixel % width, pixel / width));
+  pgl_vec3f wi = guiding_vec3f(INTEGRATOR_STATE(state, ray, D));
+  const pgl_vec3f adjoint = guiding_ssd->IncomingRadiance(wi, true);
+  if (!(estimate.x + estimate.y + estimate.z > 0.0f) ||
+      !(adjoint.x + adjoint.y + adjoint.z > 0.0f))
+  {
+    return probability;
+  }
+
+  const float3 throughput = spectrum_to_rgb(INTEGRATOR_STATE(state, path, throughput));
+  /* At least half the classic probability: where the cache underestimates the incoming light, the
+   * weight window alone ends paths that carry it (outliers in dark rooms). */
+  return max(
+      openpgl::cpp::util::GuidedRussianRoulette(guiding_vec3f(throughput), adjoint, estimate),
+      0.5f * probability);
+#else
+  return probability;
 #endif
 }
 

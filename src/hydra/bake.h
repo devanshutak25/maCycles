@@ -94,9 +94,6 @@ bool IsBakeTarget(const BakeSettings &bake, const std::string &primPath);
  * prefer, unless they are the mesh's UV map. Without host UVs only removes them. */
 void ApplyHostBakeUVs(CCL_NS::Mesh *mesh, const PXR_NS::VtVec3fArray &points, bool isBakeTarget);
 
-/* The shift filters of a Karma image filter list (JSON, `[["shift", {...}], ...]`), in order. */
-std::vector<BakeShift> ParseBakeShifts(const std::string &imageFilters);
-
 /* Applies the shift filters naming the AOV to its pixels, in order. A cryptomatte AOV only gets
  * the filters that name it. */
 void ApplyBakeShifts(const std::vector<BakeShift> &shifts,

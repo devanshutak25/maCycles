@@ -60,6 +60,7 @@ class Integrator : public Node {
 
   NODE_SOCKET_API(bool, volume_ray_marching)
   NODE_SOCKET_API(int, volume_max_steps)
+  NODE_SOCKET_API(bool, volume_jackknife)
 
   /* Nested dielectric priority of dielectrics without one on their object or shader. */
   NODE_SOCKET_API(int, dielectric_default_priority)
@@ -69,6 +70,8 @@ class Integrator : public Node {
   /* Composite Gaussian splats with the default splat shader by depth peeling, noise free and in
    * their sRGB encoded space, instead of hitting them stochastically. */
   NODE_SOCKET_API(bool, use_gsplat_peeling)
+  /* Transmittance at which depth-peeled Gaussian splats are opaque and the path ends. */
+  NODE_SOCKET_API(float, gsplat_peel_transmittance_min)
   NODE_SOCKET_API(float, volume_step_rate)
 
   NODE_SOCKET_API(bool, use_guiding);
@@ -80,6 +83,7 @@ class Integrator : public Node {
   NODE_SOCKET_API(int, guiding_training_samples);
   NODE_SOCKET_API(bool, use_guiding_direct_light);
   NODE_SOCKET_API(bool, use_guiding_mis_weights);
+  NODE_SOCKET_API(bool, use_guided_russian_roulette);
   NODE_SOCKET_API(GuidingDistributionType, guiding_distribution_type);
   NODE_SOCKET_API(GuidingDirectionalSamplingType, guiding_directional_sampling_type);
   NODE_SOCKET_API(float, guiding_roughness_threshold);
@@ -113,10 +117,16 @@ class Integrator : public Node {
 
   NODE_SOCKET_API(bool, use_light_tree)
   NODE_SOCKET_API(float, light_sampling_threshold)
+  NODE_SOCKET_API(int, light_candidates)
+  NODE_SOCKET_API(bool, use_background_mis_compensation)
+  NODE_SOCKET_API(bool, use_light_tree_textured_emission)
+  NODE_SOCKET_API(bool, use_light_candidates_cache)
+  NODE_SOCKET_API(int, volume_light_candidates)
 
   NODE_SOCKET_API(bool, use_adaptive_sampling)
   NODE_SOCKET_API(int, adaptive_min_samples)
   NODE_SOCKET_API(float, adaptive_threshold)
+  NODE_SOCKET_API(float, adaptive_denoised_threshold)
 
   NODE_SOCKET_API(SamplingPattern, sampling_pattern)
   NODE_SOCKET_API(float, scrambling_distance)
@@ -135,6 +145,9 @@ class Integrator : public Node {
   NODE_SOCKET_API(bool, denoise_use_gpu);
   NODE_SOCKET_API(DenoiserQuality, denoiser_quality);
   NODE_SOCKET_API(float, denoiser_upscale_factor);
+  /* hdCycles: DLSS Super Resolution upscales the denoised image (DenoiseParams). A socket only
+   * in builds with DLSS: without, it stays false and its get_ / set_ must not be called. */
+  NODE_SOCKET_API(bool, denoiser_super_resolution);
 
   enum : uint32_t {
     AO_PASS_MODIFIED = (1 << 0),

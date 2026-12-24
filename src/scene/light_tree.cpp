@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "scene/light_tree.h"
+#include "scene/light.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
 
@@ -128,11 +129,15 @@ LightTreeEmitter::LightTreeEmitter(Scene *scene,
       }
     }
 
-    /* TODO: need a better way to handle this when textures are used. */
     const float area = triangle_area(vertices[0], vertices[1], vertices[2]);
     /* Use absolute value of emission_estimate so lights with negative strength are properly
      * supported in the light tree. */
     measure.energy = area * average(fabs(shader->emission_estimate));
+    /* With textured emission, the triangle's own estimate if the light manager made one. */
+    const float emission = scene->light_manager->get_triangle_emission(mesh, prim_id);
+    if (emission >= 0.0f) {
+      measure.energy = area * emission;
+    }
 
     /* NOTE: the original implementation used the bounding box centroid, but triangle centroid
      * seems to work fine. */
@@ -331,8 +336,12 @@ LightTree::LightTree(Scene *scene,
       }
     }
     else {
-      /* Emissive triangles. */
-      light_link_receiver_used |= (uint64_t(1) << object->get_receiver_light_set());
+      /* Emissive triangles. Sets past the maximum use set 0, as in
+       * ObjectManager::device_update_object_transform(). */
+      const uint receiver_light_set = object->get_receiver_light_set();
+      light_link_receiver_used |= uint64_t(1) << (receiver_light_set >= LIGHT_LINK_SET_MAX ?
+                                                      0 :
+                                                      receiver_light_set);
 
       if (!object->usable_as_light()) {
         continue;

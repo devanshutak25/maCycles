@@ -11,6 +11,7 @@
 #include "kernel/closure/bsdf_phong_ramp.h"
 #include "kernel/closure/bsdf_diffuse_ramp.h"
 #include "kernel/closure/bsdf_microfacet.h"
+#include "kernel/closure/bsdf_microfacet_glint.h"
 #include "kernel/closure/bsdf_burley.h"
 #include "kernel/closure/bsdf_sheen.h"
 #include "kernel/closure/bsdf_transparent.h"
@@ -39,6 +40,20 @@ ccl_device_inline float bsdf_get_specular_roughness_squared(const ccl_private Sh
   }
 
   return 1.0f;
+}
+
+/* The same for one direction, for closures that mix sharp and rough lobes. */
+ccl_device_inline float bsdf_get_direction_roughness_squared(
+    ccl_attr_maybe_unused const ccl_private ShaderData *sd,
+    const ccl_private ShaderClosure *sc,
+    ccl_attr_maybe_unused const float3 wo)
+{
+#if defined(__SVM__) || defined(__OSL__)
+  if (sc->type == CLOSURE_BSDF_LAYERED_ID) {
+    return bsdf_layered_roughness_squared(sc, sd->wi, wo);
+  }
+#endif
+  return bsdf_get_specular_roughness_squared(sc);
 }
 
 ccl_device_inline float bsdf_get_roughness_pass_squared(const ccl_private ShaderClosure *sc)
@@ -240,6 +255,10 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
       label = bsdf_microfacet_ggx_sample(
           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
       break;
+    case CLOSURE_BSDF_MICROFACET_GGX_GLINT_ID:
+      label = bsdf_microfacet_glint_sample(
+          kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+      break;
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
       label = bsdf_thin_glass_transmission_sample(
           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
@@ -272,6 +291,7 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_LAYERED_ID:
+    case CLOSURE_BSDF_LAYERED_DIFFUSE_ID:
       label = bsdf_layered_sample(kg, sc, Ng, sd->wi, rand, sd->lcg_state, eval, wo, pdf);
       *sampled_roughness = one_float2();
       *eta = 1.0f;
@@ -379,6 +399,7 @@ ccl_device_inline void bsdf_roughness_eta(const ccl_private ShaderClosure *sc,
       *roughness = zero_float2();
       *eta = 1.0f;
       break;
+    case CLOSURE_BSDF_MICROFACET_GGX_GLINT_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
@@ -411,6 +432,7 @@ ccl_device_inline void bsdf_roughness_eta(const ccl_private ShaderClosure *sc,
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_LAYERED_ID:
+    case CLOSURE_BSDF_LAYERED_DIFFUSE_ID:
       *roughness = one_float2();
       *eta = 1.0f;
       break;
@@ -489,6 +511,7 @@ ccl_device_inline int bsdf_label(const KernelGlobals kg,
     case CLOSURE_BSDF_RAY_PORTAL_ID:
       label = LABEL_TRANSMIT | LABEL_RAY_PORTAL;
       break;
+    case CLOSURE_BSDF_MICROFACET_GGX_GLINT_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
@@ -510,6 +533,7 @@ ccl_device_inline int bsdf_label(const KernelGlobals kg,
       label = LABEL_REFLECT | LABEL_DIFFUSE;
       break;
     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+    case CLOSURE_BSDF_LAYERED_DIFFUSE_ID:
       label = LABEL_REFLECT | LABEL_DIFFUSE;
       break;
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
@@ -612,6 +636,9 @@ ccl_device_inline
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
       eval = bsdf_microfacet_ggx_eval(kg, sc, sd->wi, wo, pdf);
       break;
+    case CLOSURE_BSDF_MICROFACET_GGX_GLINT_ID:
+      eval = bsdf_microfacet_glint_eval(kg, sc, sd->wi, wo, pdf);
+      break;
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
       eval = bsdf_thin_glass_transmission_eval(kg, sc, sd->wi, wo, pdf);
       break;
@@ -633,6 +660,7 @@ ccl_device_inline
       eval = bsdf_glossy_toon_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_LAYERED_ID:
+    case CLOSURE_BSDF_LAYERED_DIFFUSE_ID:
       eval = bsdf_layered_eval(kg, sc, sd->wi, wo, sd->lcg_state, pdf);
       break;
 #  ifdef __PRINCIPLED_HAIR__
@@ -691,6 +719,11 @@ ccl_device void bsdf_blur(ccl_private ShaderClosure *sc, const float roughness)
       /* TODO: Recompute energy preservation after blur? */
       bsdf_microfacet_blur(sc, roughness);
       break;
+    case CLOSURE_BSDF_MICROFACET_GGX_GLINT_ID:
+      /* Filter Glossy: blurred glints are the smooth distribution. */
+      sc->type = CLOSURE_BSDF_MICROFACET_GGX_ID;
+      bsdf_microfacet_blur(sc, roughness);
+      break;
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
       bsdf_ashikhmin_shirley_blur(sc, roughness);
       break;
@@ -729,7 +762,7 @@ ccl_device_inline Spectrum bsdf_albedo(KernelGlobals kg,
     albedo = bsdf_microfacet_estimate_albedo(
         kg, sd->wi, (const ccl_private MicrofacetBsdf *)sc, reflection, transmission);
   }
-  else if (sc->type == CLOSURE_BSDF_LAYERED_ID) {
+  else if (sc->type == CLOSURE_BSDF_LAYERED_ID || sc->type == CLOSURE_BSDF_LAYERED_DIFFUSE_ID) {
     albedo = (reflection) ? bsdf_layered_albedo((const ccl_private LayeredBsdf *)sc, sd->wi) :
                             zero_spectrum();
   }

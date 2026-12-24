@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "hydra/resolved_settings.h"
 #include "hydra/resync_scene_index.h"
 
 #include <pxr/imaging/hd/renderDelegate.h>
@@ -15,7 +16,10 @@
 #include <atomic>
 #include <climits>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace CCL_NS {
@@ -36,6 +40,7 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((threads, "cycles:threads")) \
     ((shadingSystem, "cycles:shading_system")) \
     ((useResolutionDivider, "cycles:use_resolution_divider")) \
+    ((navigationResolution, "cycles:navigation_resolution")) \
     ((curveShape, "cycles:curve_shape")) \
     ((useTextureCache, "cycles:use_texture_cache")) \
     ((autoTextureCache, "cycles:auto_texture_cache")) \
@@ -111,11 +116,56 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((fakeCaustics, "cycles:fake_caustics")) \
     ((overrideLighting, "cycles:override_lighting")) \
     ((lightingMode, "lighting_mode")) \
+    ((viewportStudioLight, "cycles:viewport_studio_light")) \
+    ((viewportStudioFile, "cycles:viewport_studio_file")) \
+    ((viewportStudioStrength, "cycles:viewport_studio_strength")) \
+    ((viewportStudioRotation, "cycles:viewport_studio_rotation")) \
+    ((viewportStudioOpacity, "cycles:viewport_studio_opacity")) \
+    ((viewportLightMix, "cycles:viewport_light_mix")) \
+    ((viewportLightMixWeights, "cycles:viewport_light_mix_weights")) \
+    ((instanceArrays, "cycles:instance_arrays")) \
+    ((instanceArrayMin, "cycles:instance_array_min")) \
     ((shutterOpen, "shutter:open")) \
     ((shutterClose, "shutter:close"))
+
+/* Karma's Outlines as Cycles settings. A list of their own: with them the one above would nest more
+ * macros than MSVC allows. */
+#define HD_CYCLES_OUTLINE_SETTINGS_TOKENS \
+    ((enable, "cycles:outline:enable")) \
+    ((apply, "cycles:outline:apply")) \
+    ((linesAovs, "cycles:outline:lines_aovs")) \
+    ((radius, "cycles:outline:radius")) \
+    ((primary, "cycles:outline:primary")) \
+    ((primarySamples, "cycles:outline:primary_samples")) \
+    ((primaryStencils, "cycles:outline:primary_stencils")) \
+    ((secondary, "cycles:outline:secondary")) \
+    ((secondarySamples, "cycles:outline:secondary_samples")) \
+    ((secondaryStencils, "cycles:outline:secondary_stencils")) \
+    ((mode, "cycles:outline:mode")) \
+    ((intensity, "cycles:outline:intensity")) \
+    ((fitMin, "cycles:outline:fit_min")) \
+    ((fitMax, "cycles:outline:fit_max")) \
+    ((depthBlend, "cycles:outline:depth_blend")) \
+    ((depthThreshold, "cycles:outline:depth_threshold")) \
+    ((color, "cycles:outline:color")) \
+    ((debug, "cycles:outline:debug"))
 // clang-format on
 
 TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+TF_DECLARE_PUBLIC_TOKENS(HdCyclesOutlineSettingsTokens, HD_CYCLES_OUTLINE_SETTINGS_TOKENS);
+
+/* A render setting as text, `defaultValue` when it has none. Houdini sends menu values as tokens,
+ * while other clients may use strings. */
+inline std::string GetStringSetting(const PXR_NS::VtValue &value, const std::string &defaultValue)
+{
+  if (value.IsHolding<PXR_NS::TfToken>()) {
+    return value.UncheckedGet<PXR_NS::TfToken>().GetString();
+  }
+  return PXR_NS::VtValue::Cast<std::string>(value).GetWithDefault(defaultValue);
+}
+
+/* The cycles:override_lighting tokens, by HdCyclesSession::OverrideLighting mode, Karma's order. */
+inline constexpr const char *OverrideLightingModes[] = {"off", "emissive", "headlight", "dome"};
 
 struct SceneLock;
 class HdCyclesSceneIndexObserver;
@@ -194,16 +244,23 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
 
   /* Mark the prims that HdCyclesSession::RequestResync asked for dirty, so that the next sync
    * syncs them. Scene indices must not send notices during a sync: called after setting changes,
-   * after a sync (CommitResources) and after the render pass. */
+   * after a sync (CommitResources) and after the render pass. While another thread syncs the
+   * requests stay queued for its CommitResources or the next execute, IsConverged stays false. */
   void SendResync();
-  /* Sync every light again (DeferSync), for settings their sync reads: Override Lighting, the
-   * light mix weights. */
+  /* Sync every light again, for settings their sync reads: Override Lighting, the light mix
+   * weights. Only a request for SendResync(): the render pass calls it with the scene locked. */
   void ResyncLights();
+  /* Holds back syncs of other threads, which change the prims of the scene index observer. Not
+   * owned while one runs or sets a setting. Never waits: the scene may be locked, which the sync
+   * waits for. */
+  std::unique_lock<std::recursive_mutex> TryLockSync();
   /* The light mix of every viewport delegate, from any thread: on / off (enable 1 / 0, -1 keeps
    * it) and the weights string (nullptr keeps them), like the display options set them. For the
    * Cycles Light Mixer panel (HdCyclesSetViewportLightMix), as Houdini's Python cannot set display
    * options. Returns the number of viewport delegates. */
   static int SetViewportLightMix(int enable, const char *weights);
+  /* The number of delegates created so far: the panel sends its mix again to new renders. */
+  static int CreatedDelegates();
 
   PXR_NS::TfToken GetMaterialBindingPurpose() const override;
 
@@ -223,6 +280,10 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   PXR_NS::HdCommandDescriptors GetCommandDescriptors() const override;
   bool InvokeCommand(const PXR_NS::TfToken &command, const PXR_NS::HdCommandArgs &args) override;
 
+  /* Read colors and images again when the host changed the OpenColorIO configuration (Houdini's
+   * OCIO settings). Called without the scene lock. */
+  void RefreshColorConfig();
+
  private:
   PXR_NS::Hgi *_hgi = nullptr;
   /* HDCYCLES_DISPLAY_DRIVER=0 when the delegate was created: no Cycles display driver. */
@@ -238,43 +299,70 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   PXR_NS::HdRenderIndex *_renderIndex = nullptr;
   HdCyclesResyncSceneIndexPtr _resyncSceneIndex;
 
+  /* SetRenderSetting() on the thread that syncs, or while there is no sync. */
+  void ApplyRenderSetting(const PXR_NS::TfToken &key, const PXR_NS::VtValue &value);
+  /* What _settingsMap, the settings as authored, resolves to. */
+  ResolvedSettings _resolved;
+
   /* The part of CommitResources that needs the scene lock: COP images, UpdateScene. */
   void CommitLocked(const SceneLock &lock);
 
-  /* Blender's Fast GI settings, which set the integrator's AO sockets together. */
-  bool _fastGi = false;
-  std::string _fastGiMethod = "replace";
-  int _aoBounces = 1;
-  float _aoFactor = 1.0f;
+  /* The settings a session of this delegate is created from. */
+  PXR_NS::HdRenderSettingsMap GetSessionSettings(const ResolvedSettings &settings) const;
+  /* Has the session made again, or warns when it is too late, if the settings change it. */
+  void OutdateSession(const ResolvedSettings &settings);
+  /* Make the session again when session settings changed since it was created. A new session
+   * creates its device again, so this is not done for each setting, but once when the host goes
+   * on: it creates prims, the render pass or syncs. Houdini creates its render buffers first, on
+   * the thread that also reads the render stats. The first session, which has no device, is
+   * only made again by the sync (sync true). */
+  void UpdateSession(bool sync = false);
+  std::atomic<bool> _sessionOutdated = false;
+  /* The device the constructor's settings choose, which the render stats and the device setting
+   * show while the first session has none. Not changed after the constructor. */
+  std::string _firstDevice;
+  PXR_NS::TfToken _firstDeviceType;
 
+  /* Set the sockets that differ from _resolved, all of them on the scene of a new session. Returns
+   * whether the render must restart. */
+  bool ApplySockets(const ResolvedSettings &settings, bool newSession);
   /* Set the integrator's denoising sockets from the settings, with what DLSS needs when it
    * denoises, or another denoiser when it cannot. Returns whether they changed. */
-  bool UpdateDenoiser();
+  bool UpdateDenoiser(const ResolvedSettings &settings);
   /* The same on a scratch integrator, which UpdateDenoiser copies with the scene locked. */
-  void SetDenoiserSockets(CCL_NS::Integrator *integrator);
+  void SetDenoiserSockets(CCL_NS::Integrator *integrator, const ResolvedSettings &settings);
   /* Build the world shader from the "cycles:world:" settings. */
-  void UpdateWorld();
+  void UpdateWorld(const ResolvedSettings &settings);
   bool _dlssWarned = false;
 
   /* Set the integrator's adaptive sampling, sampling pattern, scrambling distance and seed from
    * the settings, like Blender's sync (viewport adaptive sampling, Automatic pattern, automatic
    * scrambling distance, animated seed). Returns whether they changed. Call after
    * UpdateDenoiser (DLSS turns scrambling off). */
-  bool UpdateSampling();
+  bool UpdateSampling(const ResolvedSettings &settings);
 
-  /* Set the session's dicing settings (Blender's Subdivision panel and Simplify Max Subdivision)
-   * and its Simplify culling settings from the settings. */
-  void UpdateDicing();
-
-  /* Set the Cycles settings that have a Karma fallback (GetKarmaFallbacks) using the Karma or
-   * Cycles setting `key`, from Karma's settings while the Cycles setting is not authored. */
-  void ApplyKarmaFallbacks(const PXR_NS::TfToken &key);
-  /* Set the session's Karma Render Curves As and Render Points As render settings, the default
-   * of curves and points without their own. An authored Cycles Curve Shape wins over Karma's
-   * Render Curves As, as for the scene's shape. */
-  void UpdateKarmaObjectStyles();
-  /* Cycles settings in the settings map that were set from Karma's. */
-  PXR_NS::TfToken::Set _karmaFallbacks;
+  /* Resolve _settingsMap and apply it, as far as `apply` says.
+   *
+   * Not inside itself: applying takes locks, sends notices and warns, and code of the host that
+   * runs meanwhile on this thread may set a setting (_syncMutex is recursive for it). Such a
+   * setting only enters _settingsMap here, and the call that is running resolves and applies again
+   * when it is done, until nothing is left. So a setting counts when the outer call returns, not
+   * the inner one. After 16 rounds it stops with a warning: the next setting applies the rest. */
+  enum class Apply {
+    Changes,
+    NewSession, /* Also all that is in the Cycles session, which was made again. */
+    /* Also all that HdCyclesSession keeps. The host set up the Cycles session: what is authored at
+     * its default leaves that alone. */
+    HostSession,
+    All
+  };
+  void ApplySettings(Apply apply);
+  bool _applying = false;
+  /* What ApplySettings() still has to do. */
+  std::optional<Apply> _applyNext;
+  /* Give the session the groups of `settings` that differ from _resolved, which they become. Never
+   * compared with the session: the Light Mixer panel and the render pass change it too. */
+  void ApplyGroups(const ResolvedSettings &settings, Apply apply);
 
   /* Farm aborts of GetRenderStats: the texture files last checked, the first of them missing,
    * and whether the abort was reported. */
@@ -291,9 +379,39 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   mutable PXR_NS::VtDictionary _lightTypes;
   mutable PXR_NS::VtDictionary _geometryCounts;
 
+  /* The Cryptomatte metadata of GetRenderStats, for the ConvergedResets() of its render: the
+   * manifests of 100 000 objects take about 80 ms, and the stats are polled. */
+  mutable std::mutex _cryptomatteMutex;
+  mutable unsigned int _cryptomatteResets = UINT_MAX;
+  mutable PXR_NS::VtDictionary _cryptomatteStats;
+
+  /* The thread of the last sync, from its Update() to CommitResources(), else none, and the
+   * settings the host sent on another thread meanwhile. Setting the thread applies them. The
+   * mutex is held while the host sets a setting, before the scene is locked, never the other
+   * way, except by TryLockSync(), which does not wait. Recursive: a thread that waits for TBB
+   * meanwhile can take up another task of the host. */
+  void SetSyncThread(std::thread::id thread);
+  /* Whether another thread syncs now. With _syncMutex held, a sync that starts later waits for it
+   * in SetSyncThread(). */
+  bool SyncsElsewhere() const;
+  std::recursive_mutex _syncMutex;
+  std::atomic<std::thread::id> _syncThread = std::thread::id();
+  std::vector<std::pair<PXR_NS::TfToken, PXR_NS::VtValue>> _syncSettings;
+  /* The OpenColorIO configuration the scene was synced with. */
+  std::string _colorConfig;
+  /* Reload Textures arrived meanwhile. */
+  bool _syncReload = false;
+  /* The resolved values between SetRenderSetting() and GetRenderSetting(), nothing else is locked
+   * meanwhile. */
+  mutable std::mutex _settingsMutex;
+
   /* houdini:cop_texture_changed arrived: the next CommitResources converts the op: images
    * again. */
   std::atomic<bool> _copTexturesChanged = false;
+
+  /* houdini:frame changed: the next Update() looks for animated geometry subset indices, when
+   * the stage has the new time. */
+  std::atomic<bool> _frameChanged = false;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

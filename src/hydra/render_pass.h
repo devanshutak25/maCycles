@@ -51,6 +51,11 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   // Render tags drawn by the last execute, and the version of the prims' render tags then
   PXR_NS::TfTokenVector _lastRenderTags;
   unsigned int _lastRenderTagVersion = ~0u;
+  // The last execute found another thread syncing or setting a setting (TryLockSync): what reads
+  // the prims waits for the next one
+  bool _syncRunning = false;
+  // Whether the scene had a dome light then
+  bool _hasDomeLight = false;
   // Selected to Active sources resolved last, and the scene state version then
   std::string _lastBakeSources;
   unsigned int _lastBakeSourcesVersion = ~0u;

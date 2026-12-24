@@ -4,6 +4,7 @@
 
 #include "hydra/resync_scene_index.h"
 #include "hydra/mesh_light.h"
+#include "hydra/si_observer.h"
 #include "hydra/util.h"
 
 #include <algorithm>
@@ -11,8 +12,10 @@
 
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/imaging/hd/cameraSchema.h>
+#include <pxr/imaging/hd/geomSubsetSchema.h>
 #include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
+#include <pxr/imaging/hd/meshSchema.h>
 #include <pxr/imaging/hd/overlayContainerDataSource.h>
 #include <pxr/imaging/hd/primvarSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
@@ -155,6 +158,13 @@ class SceneGlobalsSceneIndex final : public HdSingleInputFilteringSceneIndexBase
   std::shared_ptr<const std::atomic<double>> _timeCodesPerSecond;
 };
 
+VtIntArray SubsetIndices(const HdSceneIndexBase &sceneIndex, const SdfPath &subset)
+{
+  const HdIntArrayDataSourceHandle ds =
+      HdGeomSubsetSchema::GetFromParent(sceneIndex.GetPrim(subset).dataSource).GetIndices();
+  return ds ? ds->GetTypedValue(0.0f) : VtIntArray();
+}
+
 }  // namespace
 
 HdCyclesResyncSceneIndexRefPtr HdCyclesResyncSceneIndex::New(
@@ -178,6 +188,24 @@ HdCyclesResyncSceneIndex::HdCyclesResyncSceneIndex(
 void HdCyclesResyncSceneIndex::SetTimeCodesPerSecond(const double timeCodesPerSecond)
 {
   *_timeCodesPerSecond = timeCodesPerSecond;
+}
+
+void HdCyclesResyncSceneIndex::ResyncAnimatedSubsets()
+{
+  HdSceneIndexObserver::DirtiedPrimEntries entries;
+  {
+    const std::lock_guard<std::mutex> lock(_subsetMutex);
+    for (auto &[subset, indices] : _subsetIndices) {
+      VtIntArray now = SubsetIndices(*_GetInputSceneIndex(), subset);
+      if (now != indices) {
+        indices = std::move(now);
+        entries.emplace_back(subset.GetParentPath(), HdMeshSchema::GetTopologyLocator());
+      }
+    }
+  }
+  if (!entries.empty()) {
+    _SendPrimsDirtied(entries);
+  }
 }
 
 HdSceneIndexPrim HdCyclesResyncSceneIndex::GetPrim(const SdfPath &primPath) const
@@ -217,6 +245,14 @@ void HdCyclesResyncSceneIndex::UpdateVolumeFields(const SdfPath &volume)
   SetDependencies(_volumeFields, volume, std::move(fields));
 }
 
+void HdCyclesResyncSceneIndex::UpdateCameraMaterial(const SdfPath &camera)
+{
+  const SdfPath material = GetMaterialBindingPath(
+      _GetInputSceneIndex()->GetPrim(camera).dataSource);
+  SetDependencies(
+      _cameraMaterials, camera, material.IsEmpty() ? SdfPathVector() : SdfPathVector{material});
+}
+
 void HdCyclesResyncSceneIndex::SetDependencies(PathMap &dependencies,
                                                const SdfPath &user,
                                                SdfPathVector paths)
@@ -241,11 +277,22 @@ const HdCyclesResyncSceneIndex::EntriesMap &HdCyclesResyncSceneIndex::Users()
     for (const auto &[light, filters] : _lightFilters) {
       for (const SdfPath &filter : filters) {
         _users[filter].emplace_back(light, HdLightSchema::GetDefaultLocator());
+        /* The light of a geometry light has no sync of its own: the material of its gprim
+         * (HdCyclesGeometryLight). */
+        if (light.GetNameToken() == GeometryLightChildName()) {
+          _users[filter].emplace_back(light.GetParentPath(),
+                                      HdMaterialBindingsSchema::GetDefaultLocator());
+        }
       }
     }
     for (const auto &[volume, fields] : _volumeFields) {
       for (const SdfPath &field : fields) {
         _users[field].emplace_back(volume, HdVolumeFieldBindingSchema::GetDefaultLocator());
+      }
+    }
+    for (const auto &[camera, materials] : _cameraMaterials) {
+      for (const SdfPath &material : materials) {
+        _users[material].emplace_back(camera, HdCameraSchema::GetDefaultLocator());
       }
     }
     _usersValid = true;
@@ -256,8 +303,8 @@ const HdCyclesResyncSceneIndex::EntriesMap &HdCyclesResyncSceneIndex::Users()
 void HdCyclesResyncSceneIndex::_PrimsAdded(const HdSceneIndexBase & /*sender*/,
                                            const HdSceneIndexObserver::AddedPrimEntries &entries)
 {
-  /* The lights and volumes first, so a batch of interleaved lights and filters rebuilds the users
-   * of the filters once. */
+  /* The lights, volumes and cameras first, so a batch of interleaved lights and filters rebuilds
+   * the users of the filters once. */
   for (const HdSceneIndexObserver::AddedPrimEntry &entry : entries) {
     if (HdPrimTypeIsLight(entry.primType)) {
       UpdateLightFilters(entry.primPath);
@@ -271,10 +318,30 @@ void HdCyclesResyncSceneIndex::_PrimsAdded(const HdSceneIndexBase & /*sender*/,
     else if (_volumeFields.erase(entry.primPath)) {
       _usersValid = false;
     }
+    if (entry.primType == HdPrimTypeTokens->camera) {
+      UpdateCameraMaterial(entry.primPath);
+    }
+    else if (_cameraMaterials.erase(entry.primPath)) {
+      _usersValid = false;
+    }
+  }
+  {
+    const std::lock_guard<std::mutex> lock(_subsetMutex);
+    for (const HdSceneIndexObserver::AddedPrimEntry &entry : entries) {
+      if (entry.primType == HdPrimTypeTokens->geomSubset &&
+          _GetInputSceneIndex()->GetPrim(entry.primPath.GetParentPath()).primType ==
+              HdPrimTypeTokens->mesh)
+      {
+        _subsetIndices[entry.primPath] = SubsetIndices(*_GetInputSceneIndex(), entry.primPath);
+      }
+      else {
+        _subsetIndices.erase(entry.primPath);
+      }
+    }
   }
   /* The lights of a filter added at a path sync again, whatever its type now: it may replace a
    * removed filter, or a prim retyped to or from a light filter. The same for the volumes of a
-   * field. */
+   * field and the cameras of a material. */
   HdSceneIndexObserver::DirtiedPrimEntries dirtied;
   const EntriesMap &users = Users();
   if (!users.empty()) {
@@ -294,9 +361,9 @@ void HdCyclesResyncSceneIndex::_PrimsAdded(const HdSceneIndexBase & /*sender*/,
 void HdCyclesResyncSceneIndex::_PrimsRemoved(
     const HdSceneIndexBase & /*sender*/, const HdSceneIndexObserver::RemovedPrimEntries &entries)
 {
-  /* Removed lights and volumes are forgotten, the remaining users of removed light filters and
-   * fields sync again. */
-  for (PathMap *dependencies : {&_lightFilters, &_volumeFields}) {
+  /* Removed lights, volumes and cameras are forgotten, the remaining users of removed light
+   * filters, fields and materials sync again. */
+  for (PathMap *dependencies : {&_lightFilters, &_volumeFields, &_cameraMaterials}) {
     for (const HdSceneIndexObserver::RemovedPrimEntry &entry : entries) {
       for (auto it = dependencies->begin(); it != dependencies->end();) {
         if (it->first.HasPrefix(entry.primPath)) {
@@ -306,6 +373,15 @@ void HdCyclesResyncSceneIndex::_PrimsRemoved(
         else {
           ++it;
         }
+      }
+    }
+  }
+  {
+    const std::lock_guard<std::mutex> lock(_subsetMutex);
+    for (const HdSceneIndexObserver::RemovedPrimEntry &entry : entries) {
+      auto it = _subsetIndices.lower_bound(entry.primPath);
+      while (it != _subsetIndices.end() && it->first.HasPrefix(entry.primPath)) {
+        it = _subsetIndices.erase(it);
       }
     }
   }
@@ -354,7 +430,9 @@ void HdCyclesResyncSceneIndex::_PrimsDirtied(
     if (const auto it = users.find(entries[i].primPath); it != users.end()) {
       const bool gridChanged = locators.Intersects(HdVolumeFieldSchema::GetDefaultLocator());
       for (const HdSceneIndexObserver::DirtiedPrimEntry &user : it->second) {
-        if (gridChanged || user.dirtyLocators.Contains(HdLightSchema::GetDefaultLocator())) {
+        if (gridChanged ||
+            !user.dirtyLocators.Contains(HdVolumeFieldBindingSchema::GetDefaultLocator()))
+        {
           if (!mapped) {
             mapped = entries;
           }
@@ -374,14 +452,20 @@ void HdCyclesResyncSceneIndex::_PrimsDirtied(
                            HdMaterialBindingsSchema::GetDefaultLocator());
     }
     /* Nor material bindings of lights: dirty a light's parameters for a material bound to it as
-     * the world or the light's shader (HdCyclesLight::Sync). */
-    if (locators.Intersects(HdMaterialBindingsSchema::GetDefaultLocator()) &&
-        HdPrimTypeIsLight(_GetInputSceneIndex()->GetPrim(entries[i].primPath).primType))
-    {
-      if (!mapped) {
-        mapped = entries;
+     * the world or the light's shader (HdCyclesLight::Sync), and a camera for its lens. */
+    if (locators.Intersects(HdMaterialBindingsSchema::GetDefaultLocator())) {
+      const TfToken primType = _GetInputSceneIndex()->GetPrim(entries[i].primPath).primType;
+      const bool camera = primType == HdPrimTypeTokens->camera;
+      if (camera) {
+        UpdateCameraMaterial(entries[i].primPath);
       }
-      (*mapped)[i].dirtyLocators.insert(HdLightSchema::GetDefaultLocator());
+      if (camera || HdPrimTypeIsLight(primType)) {
+        if (!mapped) {
+          mapped = entries;
+        }
+        (*mapped)[i].dirtyLocators.insert(camera ? HdCameraSchema::GetDefaultLocator() :
+                                                   HdLightSchema::GetDefaultLocator());
+      }
     }
     if (!locators.Intersects(HdPrimvarsSchema::GetDefaultLocator())) {
       continue;

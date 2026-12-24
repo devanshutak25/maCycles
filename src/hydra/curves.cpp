@@ -141,8 +141,8 @@ void HdCyclesCurves::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
         GetPrim(sceneDelegate, GetId()).dataSource);
     bool oriented;
     bool flat;
-    const bool thick = GetCurveShape(primvars, oriented, flat) == CURVE_THICK;
-    if (thick != (_geom->curve_shape != CURVE_RIBBON) || oriented != _geom->curve_oriented ||
+    const int shape = GetCurveShape(primvars, oriented, flat);
+    if (shape != _curveShape || oriented != _geom->curve_oriented ||
         flat != _geom->curve_flat_normals)
     {
       dirtyBits |= HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPoints |
@@ -258,6 +258,7 @@ void HdCyclesCurves::PopulatePoints(HdSceneDelegate *sceneDelegate)
     /* The keys are already allocated and not initialized: collapse the curves, with radius 0 from
      * PopulateWidths, as round curves of any radius would still show. */
     attr_P->remove_motion();
+    _positionTimes.clear();
     std::fill_n(
         attr_P->data_for_write<packed_float3>(), _geom->num_keys(), packed_float3(zero_float3()));
     _geom->tag_position_modified();
@@ -286,7 +287,7 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
   const VtValue value = ReadPrimvar(primvars, HdTokens->widths);
-  const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->widths);
+  const HdInterpolation widthsInterpolation = ReadPrimvarInterpolation(primvars, HdTokens->widths);
   Attribute *attr_R = _geom->attributes.add(ATTR_STD_RADIUS);
 
   if (_pointsCollapsed) {
@@ -311,6 +312,10 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
     if (!widthsValue.IsHolding<VtFloatArray>()) {
       return false;
     }
+    /* One value is the width of every curve, whatever its interpolation. */
+    const HdInterpolation interpolation = widthsValue.GetArraySize() == 1 ?
+                                              HdInterpolationConstant :
+                                              widthsInterpolation;
     const VtValue keyValue = (interpolation == HdInterpolationVertex) ?
                                  _vertexMap.Apply(widthsValue) :
                              (interpolation == HdInterpolationVarying ||
@@ -352,24 +357,18 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
   /* Motion blur: radii at the motion steps of the points, when the widths are animated. Cycles
    * reads the radius steps with the position steps, so they need the same number. */
   const Attribute *attr_P = _geom->attributes.find(ATTR_STD_POSITION);
-  const std::vector<float> motionTimes = GetObjectMotionTimes(
-      primvars.GetPrimvar(HdTokens->points).GetPrimvarValue(), true);
   const HdSampledDataSourceHandle widthsDs =
       primvars.GetPrimvar(HdTokens->widths).GetFlattenedPrimvarValue();
-  std::vector<float> sampleTimes;
   const int numSteps = int(_geom->get_motion_steps());
-  if (!attr_P || !attr_P->has_motion() || int(motionTimes.size()) != numSteps || !widthsDs ||
-      !widthsDs->GetContributingSampleTimesForInterval(
-          motionTimes.front(), motionTimes.back(), &sampleTimes))
-  {
+  if (!attr_P || !attr_P->has_motion() || !MovesOver(widthsDs, _positionTimes)) {
     attr_R->remove_motion();
     return;
   }
   attr_R->add_motion(_geom);
   for (int step = 0; step < numSteps; ++step) {
     const int attrStep = attr_R->time_step_to_attr_step(step, numSteps);
-    if (attrStep != 0 &&
-        !setRadius(widthsDs->GetValue(motionTimes[step]), attr_R->data_for_write<float>(attrStep)))
+    if (attrStep != 0 && !setRadius(widthsDs->GetValue(_positionTimes[step]),
+                                    attr_R->data_for_write<float>(attrStep)))
     {
       attr_R->remove_motion(); /* Changing topology. */
       break;
@@ -479,8 +478,8 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   bool oriented;
   bool flat;
-  _geom->curve_shape = CurveShapeType(
-      GetCurveShape(HdPrimvarsSchema::GetFromParent(prim.dataSource), oriented, flat));
+  _curveShape = GetCurveShape(HdPrimvarsSchema::GetFromParent(prim.dataSource), oriented, flat);
+  _geom->curve_shape = CurveShapeType(_curveShape);
   _geom->curve_oriented = oriented;
   _geom->curve_flat_normals = flat;
   const HdBasisCurvesTopologySchema topoSchema =
@@ -506,6 +505,22 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
   if (auto ds = topoSchema.GetCurveIndices()) {
     curveIndices = ds->GetTypedValue(0.0f);
   }
+  size_t numIndices = 0;
+  for (const int count : std::as_const(curveVertexCounts)) {
+    numIndices += size_t(std::max(count, 0));
+  }
+  const bool indexed = !curveIndices.empty();
+  if (indexed && (numIndices > curveIndices.size() ||
+                  *std::ranges::min_element(std::as_const(curveIndices)) < 0))
+  {
+    TF_WARN("Invalid curve indices for %s", GetId().GetText());
+    curveVertexCounts = VtIntArray();
+  }
+  /* USD's bounds and origin draw modes send indexed segments: every two indices are a line of its
+   * own. shortcut: no uniform primvars on segments, split those too when a client sends them. */
+  else if (curveType == HdTokens->linear && curveWrap == HdTokens->segmented) {
+    curveVertexCounts = VtIntArray(numIndices / 2, 2);
+  }
   const HdBasisCurvesTopology topology(
       curveType, curveBasis, curveWrap, curveVertexCounts, curveIndices);
 
@@ -526,23 +541,14 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
   const TfToken basis = (curveBasis == HdTokens->bspline || curveBasis == HdTokens->catmullRom) ?
                             curveBasis :
                             HdTokens->bezier;
-  _numControlPoints = 0;
-  for (const int count : vertCounts) {
-    _numControlPoints += size_t(std::max(count, 0));
-  }
-  /* Indexed curves (mayaHydra's light and camera gizmos): Cycles has no indexed curves, so the
-   * keys look up the control points through the indices, one key per index (fewer keys than
-   * indices made the BVH build write past its buffers). */
-  if (!curveIndices.empty() && curveIndices.size() < _numControlPoints) {
-    TF_WARN("Fewer curve indices than curve vertices for %s", GetId().GetText());
-    curveIndices = {};
-  }
-  const bool indexed = !curveIndices.empty();
-  const auto cv = [&](const int i) { return indexed ? curveIndices[i] : i; };
   /* A curve without control points gets one zero key from the key map: Cycles counts a segment
    * less than keys per curve. */
   const bool identity = !cubic && !periodic && !indexed &&
                         std::ranges::all_of(vertCounts, [](const int count) { return count > 0; });
+  _numControlPoints = 0;
+  for (const int count : vertCounts) {
+    _numControlPoints += size_t(std::max(count, 0));
+  }
   std::vector<int> keyCounts;
   for (const int count : vertCounts) {
     keyCounts.push_back(std::max(count, 0));
@@ -578,18 +584,18 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
 
       const auto addPoint = [&](const int i, const float weight) {
         if (periodic) {
-          vertex.AddTerm(cv(int(cvOffset) + (i % n + n) % n), weight);
+          vertex.AddTerm(int(cvOffset) + (i % n + n) % n, weight);
         }
         else if (i < 0) { /* Pinned phantom points. */
-          vertex.AddTerm(cv(int(cvOffset)), 2.0f * weight);
-          vertex.AddTerm(cv(int(cvOffset) + 1), -weight);
+          vertex.AddTerm(int(cvOffset), 2.0f * weight);
+          vertex.AddTerm(int(cvOffset) + 1, -weight);
         }
         else if (i >= n) {
-          vertex.AddTerm(cv(int(cvOffset) + n - 1), 2.0f * weight);
-          vertex.AddTerm(cv(int(cvOffset) + n - 2), -weight);
+          vertex.AddTerm(int(cvOffset) + n - 1, 2.0f * weight);
+          vertex.AddTerm(int(cvOffset) + n - 2, -weight);
         }
         else {
-          vertex.AddTerm(cv(int(cvOffset) + i), weight);
+          vertex.AddTerm(int(cvOffset) + i, weight);
         }
       };
       const auto addKey = [&](const int segment, const float t) {
@@ -614,7 +620,7 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
         /* Not a valid curve: its control points as keys (one zero key without any). */
         for (int i = 0; i < std::max(n, 1); ++i) {
           if (n > 0) {
-            vertex.AddTerm(cv(int(cvOffset) + std::min(i, n - 1)), 1.0f);
+            vertex.AddTerm(int(cvOffset) + std::min(i, n - 1), 1.0f);
           }
           vertex.EndKey();
           if (numVarying > 0) {
@@ -642,11 +648,23 @@ void HdCyclesCurves::PopulateTopology(HdSceneDelegate *sceneDelegate)
       cvOffset += n;
       varyingOffset += std::max(numVarying, 0);
     }
-    if (indexed) {
-      _numControlPoints = topology.CalculateNeededNumberOfControlPoints();
-    }
     _vertexMap.sourceSize = _numControlPoints;
     _varyingMap.sourceSize = varyingOffset;
+    if (indexed && _numControlPoints > 0) {
+      /* The control points, and the varying values of linear curves, are in index order. */
+      const VtIntArray &indices = topology.GetCurveIndices();
+      _numControlPoints = size_t(*std::ranges::max_element(indices)) + 1;
+      const auto applyIndices = [&](HdCyclesCurveKeyMap &map) {
+        for (auto &term : map.terms) {
+          term.first = indices[term.first];
+        }
+        map.sourceSize = _numControlPoints;
+      };
+      applyIndices(_vertexMap);
+      if (!cubic) {
+        applyIndices(_varyingMap);
+      }
+    }
   }
 
   size_t numKeys = 0;
@@ -679,15 +697,17 @@ int HdCyclesCurves::GetCurveShape(const HdPrimvarsSchema &primvars,
   const bool hasNormals = normals == HdInterpolationVertex || normals == HdInterpolationVarying;
   oriented = false;
   flat = false;
-  // Blender's Curves Shape for this object ("ribbon" or "thick"), or "oriented": ribbons facing
-  // the normals
+  /* Blender's Curves Shape for this object ("ribbon", "thick" or "thick_linear"), or "oriented":
+   * ribbons facing the normals. */
   const VtValue cycles = GetObjectSetting(primvars, "curve_shape");
   const std::string shape = cycles.IsHolding<TfToken>() ?
                                 cycles.UncheckedGet<TfToken>().GetString() :
                                 VtValue::Cast<std::string>(cycles).GetWithDefault(std::string());
-  if (shape == "ribbon" || shape == "thick" || shape == "oriented") {
+  if (shape == "ribbon" || shape == "thick" || shape == "thick_linear" || shape == "oriented") {
     oriented = shape == "oriented";
-    return shape == "thick" ? CURVE_THICK : CURVE_RIBBON;
+    return shape == "thick"        ? CURVE_THICK :
+           shape == "thick_linear" ? CURVE_THICK_LINEAR :
+                                     CURVE_RIBBON;
   }
   /* Karma's Render Curves As of the object, else of the render settings unless a Cycles Shape is
    * authored (its Flat Ribbons shade flat), else the scene's shape (with Cycles' rounded
@@ -702,9 +722,7 @@ int HdCyclesCurves::GetCurveShape(const HdPrimvarsSchema &primvars,
     flat = KarmaFlatRibbons(karmaStyle);
     return karma;
   }
-  return static_cast<const Scene *>(_geom->get_owner())->params.hair_shape == CURVE_THICK ?
-             CURVE_THICK :
-             CURVE_RIBBON;
+  return static_cast<const Scene *>(_geom->get_owner())->params.hair_shape;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

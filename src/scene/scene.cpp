@@ -35,6 +35,7 @@
 #include "util/guarded_allocator.h"
 #include "util/log.h"
 #include "util/progress.h"
+#include "util/tbb.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -173,6 +174,22 @@ void Scene::free_memory(bool final)
   }
 }
 
+/* Whether a shader of a geometry other than a light changed. */
+static bool geometry_shaders_modified(const Scene *scene)
+{
+  for (const Geometry *geom : scene->geometry) {
+    if (geom->is_light()) {
+      continue;
+    }
+    for (const Node *shader : geom->get_used_shaders()) {
+      if (shader->is_modified()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 void Scene::device_update(Device *device_, Progress &progress)
 {
   if (!device) {
@@ -194,6 +211,15 @@ void Scene::device_update(Device *device_, Progress &progress)
   });
 
   while (true) {
+    /* The estimates of textured mesh lights evaluate shaders, which can read all of these. Here,
+     * as the updates below clear the tags. */
+    if ((shader_manager->need_update() && geometry_shaders_modified(this)) ||
+        camera->is_modified() || scene_attribute->is_modified() ||
+        particle_system_manager->need_update())
+    {
+      light_manager->need_update_triangle_emission = true;
+    }
+
     /* Only report the last pass when the scene was updated while loading the kernels. */
     if (update_stats) {
       update_stats->clear();
@@ -207,8 +233,28 @@ void Scene::device_update(Device *device_, Progress &progress)
       object_manager->tag_update(this, ccl::ObjectManager::OBJECT_MODIFIED);
       background->tag_modified();
     }
+    /* The lights hold the light candidates' emission estimates (LightManager). */
+    if (integrator->light_candidates_is_modified() ||
+        integrator->volume_light_candidates_is_modified())
+    {
+      light_manager->tag_update(this, ccl::LightManager::LIGHT_MODIFIED);
+    }
     if (film->exposure_is_modified()) {
       integrator->tag_modified();
+    }
+    /* The importance map of the world depends on the compensation. */
+    if (integrator->use_background_mis_compensation_is_modified()) {
+      light_manager->need_update_background = true;
+      light_manager->tag_update(this, ccl::LightManager::LIGHT_MODIFIED);
+    }
+    /* The light tree's estimates of textured mesh lights. */
+    if (integrator->use_light_tree_textured_emission_is_modified()) {
+      light_manager->tag_update(this, ccl::LightManager::EMISSIVE_MESH_MODIFIED);
+    }
+
+    /* The constant emission flag of a shader with AOVs depends on it being the background. */
+    if (background->shader_is_modified() || background->use_shader_is_modified()) {
+      shader_manager->tag_update(this, ShaderManager::SHADER_MODIFIED);
     }
 
     /* Compile shaders and get information about features they used. */
@@ -266,6 +312,12 @@ void Scene::device_update(Device *device_, Progress &progress)
 
   if (progress.get_cancel()) {
     return;
+  }
+
+  /* After the shaders and procedurals, which tag images and geometry. A change of an object that
+   * is no light tags the geometry manager too. */
+  if (geometry_manager->need_update() || image_manager->need_update()) {
+    light_manager->need_update_triangle_emission = true;
   }
 
   progress.set_status("Updating Background");
@@ -574,83 +626,119 @@ void Scene::update_kernel_features()
   const bool use_motion = need_motion() == Scene::MotionType::MOTION_BLUR;
   kernel_features |= KERNEL_FEATURE_PATH_TRACING;
 
-  /* Track the max prim count in case the backend needs to rebuild BVHs or
-   * kernels to support different limits. */
-  size_t kernel_max_prim_count = 0;
+  /* Per-object features. Every value is combined with OR, max or a sum, so the objects can be
+   * visited in any order. */
+  struct ObjectFeatures {
+    uint64_t kernel_features = 0;
+    /* Track the max prim count in case the backend needs to rebuild BVHs or
+     * kernels to support different limits. */
+    size_t kernel_max_prim_count = 0;
+    /* Figure out whether the scene will use shader ray-trace we need at least
+     * one caustic light, one caustic caster and one caustic receiver to use
+     * and enable the MNEE code path. */
+    bool has_caustics_receiver = false;
+    bool has_caustics_caster = false;
+    bool has_caustics_light = false;
+    /* Kernel object rows (instance array rows count one each), for the OptiX top level split. */
+    size_t num_rows = 0;
+  };
 
-  /* Figure out whether the scene will use shader ray-trace we need at least
-   * one caustic light, one caustic caster and one caustic receiver to use
-   * and enable the MNEE code path. */
-  bool has_caustics_receiver = false;
-  bool has_caustics_caster = false;
-  bool has_caustics_light = false;
-
-  /* Kernel object rows (instance array rows count one each), for the OptiX top level split. */
-  size_t num_rows = 0;
-
-  for (Object *object : objects) {
-    num_rows += object->num_rows();
+  const auto add_object_features = [this, use_motion](const Object *object, ObjectFeatures &f) {
+    f.num_rows += object->num_rows();
     if (object->get_is_caustics_caster()) {
-      has_caustics_caster = true;
+      f.has_caustics_caster = true;
     }
     else if (object->get_is_caustics_receiver()) {
-      has_caustics_receiver = true;
+      f.has_caustics_receiver = true;
     }
     Geometry *geom = object->get_geometry();
     if (use_motion) {
       if (object->use_motion() || geom->get_use_motion_blur()) {
-        kernel_features |= KERNEL_FEATURE_OBJECT_MOTION;
+        f.kernel_features |= KERNEL_FEATURE_OBJECT_MOTION;
       }
     }
     if (is_shadow_catcher(object)) {
-      kernel_features |= KERNEL_FEATURE_SHADOW_CATCHER;
+      f.kernel_features |= KERNEL_FEATURE_SHADOW_CATCHER;
     }
     if (geom->is_hair()) {
       const Hair *hair = static_cast<const Hair *>(geom);
-      kernel_features |= (hair->curve_shape == CURVE_RIBBON) ? KERNEL_FEATURE_HAIR_RIBBON :
-                                                               KERNEL_FEATURE_HAIR_THICK;
-      kernel_max_prim_count = max(kernel_max_prim_count, hair->num_segments());
+      f.kernel_features |= (hair->curve_shape == CURVE_RIBBON) ? KERNEL_FEATURE_HAIR_RIBBON :
+                                                                 KERNEL_FEATURE_HAIR_THICK;
+      f.kernel_max_prim_count = max(f.kernel_max_prim_count, hair->num_segments());
     }
     else if (geom->is_pointcloud()) {
       const PointCloud *pointcloud = static_cast<const PointCloud *>(geom);
-      kernel_features |= KERNEL_FEATURE_POINTCLOUD;
+      f.kernel_features |= KERNEL_FEATURE_POINTCLOUD;
       if (pointcloud->primitive_type() & PRIMITIVE_GSPLAT) {
-        kernel_features |= KERNEL_FEATURE_GSPLATS;
+        f.kernel_features |= KERNEL_FEATURE_GSPLATS;
       }
-      kernel_max_prim_count = max(kernel_max_prim_count, pointcloud->num_points());
+      f.kernel_max_prim_count = max(f.kernel_max_prim_count, pointcloud->num_points());
     }
     else if (geom->is_mesh()) {
-      kernel_max_prim_count = max(kernel_max_prim_count,
-                                  static_cast<Mesh *>(geom)->num_triangles());
+      f.kernel_max_prim_count = max(f.kernel_max_prim_count,
+                                    static_cast<Mesh *>(geom)->num_triangles());
     }
     else if (geom->is_light()) {
       const Light *light = static_cast<const Light *>(object->get_geometry());
       if (light->get_use_caustics()) {
-        has_caustics_light = true;
+        f.has_caustics_light = true;
       }
       if (!light->is_background_light() &&
           (light->get_diffuse_factor() != 1.0f || light->get_specular_factor() != 1.0f))
       {
-        kernel_features |= KERNEL_FEATURE_LIGHT_MULTIPLIERS;
+        f.kernel_features |= KERNEL_FEATURE_LIGHT_MULTIPLIERS;
       }
       if (light->get_shadow_distance() < FLT_MAX) {
-        kernel_features |= KERNEL_FEATURE_SHADOW_DISTANCE;
+        f.kernel_features |= KERNEL_FEATURE_SHADOW_DISTANCE;
       }
     }
     if (object->get_dielectric_priority() > 0) {
-      kernel_features |= KERNEL_FEATURE_DIELECTRIC_PRIORITY;
+      f.kernel_features |= KERNEL_FEATURE_DIELECTRIC_PRIORITY;
     }
     if (reduce_max(object->get_shadow_color()) > 0.0f) {
-      kernel_features |= KERNEL_FEATURE_SHADOW_COLOR;
+      f.kernel_features |= KERNEL_FEATURE_SHADOW_COLOR;
     }
     if (object->has_light_linking()) {
-      kernel_features |= KERNEL_FEATURE_LIGHT_LINKING;
+      f.kernel_features |= KERNEL_FEATURE_LIGHT_LINKING;
     }
     if (object->has_shadow_linking()) {
-      kernel_features |= KERNEL_FEATURE_SHADOW_LINKING;
+      f.kernel_features |= KERNEL_FEATURE_SHADOW_LINKING;
     }
+  };
+
+  /* A loop over all objects costs tens of milliseconds with 500 000 objects, on every scene
+   * update. Visit them in fixed blocks on all cores, each block with its own result. */
+  constexpr size_t block_size = 4096;
+  const size_t num_blocks = divide_up(objects.size(), block_size);
+  vector<ObjectFeatures> blocks(num_blocks);
+  const auto add_block_features = [&](const size_t b) {
+    /* Collect on the stack: neighbouring blocks share a cache line. */
+    ObjectFeatures f;
+    const size_t end = min(objects.size(), (b + 1) * block_size);
+    for (size_t i = b * block_size; i < end; i++) {
+      add_object_features(objects[i], f);
+    }
+    blocks[b] = f;
+  };
+  if (num_blocks == 1) {
+    add_block_features(0);
+  }
+  else {
+    parallel_for(size_t(0), num_blocks, add_block_features);
   }
 
+  ObjectFeatures features;
+  for (const ObjectFeatures &f : blocks) {
+    features.kernel_features |= f.kernel_features;
+    features.kernel_max_prim_count = max(features.kernel_max_prim_count, f.kernel_max_prim_count);
+    features.has_caustics_receiver |= f.has_caustics_receiver;
+    features.has_caustics_caster |= f.has_caustics_caster;
+    features.has_caustics_light |= f.has_caustics_light;
+    features.num_rows += f.num_rows;
+  }
+  kernel_features |= features.kernel_features;
+  const size_t kernel_max_prim_count = features.kernel_max_prim_count;
+  const size_t num_rows = features.num_rows;
   /* Above this many rows one OptiX top level build needs too much device memory (~336 bytes per
    * instance on 24 GB cards), so the top level is split. CYCLES_TOP_LEVEL_SPLIT_ROWS overrides. */
   static const size_t split_rows = [] {
@@ -662,8 +750,8 @@ void Scene::update_kernel_features()
   }
 
   dscene.data.integrator.use_caustics = false;
-  if (device->info.has_mnee() && has_caustics_caster && has_caustics_receiver &&
-      has_caustics_light)
+  if (device->info.has_mnee() && features.has_caustics_caster &&
+      features.has_caustics_receiver && features.has_caustics_light)
   {
     dscene.data.integrator.use_caustics = true;
     kernel_features |= KERNEL_FEATURE_MNEE;

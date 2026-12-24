@@ -7,6 +7,7 @@
 #include "kernel/globals.h"
 #include "kernel/types.h"
 
+#include "kernel/film/cryptomatte_refract.h"
 #include "kernel/film/write.h"
 
 #include "kernel/integrator/state.h"
@@ -128,6 +129,7 @@ ccl_device_forceinline void integrator_path_terminate(KernelGlobals kg,
 {
   write_optical_depth(kg, state, render_buffer);
   write_ray_count(kg, state, render_buffer);
+  film_cryptomatte_refract_path_end(kg, state, render_buffer);
 
   atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
                               1);
@@ -182,6 +184,10 @@ ccl_device_forceinline IntegratorShadowState integrator_shadow_path_init(
   if (kernel_data.kernel_features & KERNEL_FEATURE_LPE_UNOCCLUDED) {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, unshadowed_throughput) = zero_spectrum();
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, lpe_unoccluded_weight) = 1.0f;
+  }
+  /* Not a light candidate unless integrate_surface_direct_light sets one. */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_CACHE) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, light_cache_key) = 0;
   }
   return shadow_state;
 }
@@ -284,6 +290,7 @@ ccl_device_forceinline void integrator_path_terminate(KernelGlobals kg,
 {
   write_optical_depth(kg, state, render_buffer);
   write_ray_count(kg, state, render_buffer);
+  film_cryptomatte_refract_path_end(kg, state, render_buffer);
 
   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
   (void)current_kernel;
@@ -340,6 +347,10 @@ integrator_shadow_path_init(ccl_attr_maybe_unused KernelGlobals kg,
   if (kernel_data.kernel_features & KERNEL_FEATURE_LPE_UNOCCLUDED) {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, unshadowed_throughput) = zero_spectrum();
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, lpe_unoccluded_weight) = 1.0f;
+  }
+  /* Not a light candidate unless integrate_surface_direct_light sets one. */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_CACHE) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, light_cache_key) = 0;
   }
   return shadow_state;
 }

@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/render_buffer.h"
+#include "hydra/int_pixel.h"
 #include "hydra/session.h"
 #include "util/half.h"
 #include "util/math_base.h"
+#include "util/tbb.h"
 #include "util/time.h"
 
 #include <pxr/base/gf/vec3i.h>
@@ -21,17 +23,6 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 HdCyclesRenderBuffer::HdCyclesRenderBuffer(const SdfPath &bprimId) : HdRenderBuffer(bprimId) {}
 
 HdCyclesRenderBuffer::~HdCyclesRenderBuffer() = default;
-
-void HdCyclesRenderBuffer::Sync(HdSceneDelegate *sceneDelegate,
-                                HdRenderParam *renderParam,
-                                HdDirtyBits *dirtyBits)
-{
-  // husk writes integer render vars ("primid", ...) as zero, but reads float buffers. Outside the
-  // viewport (which needs integer IDs for selection), IDs are floats: object pass index, 0 = none.
-  _floatIds = !static_cast<const HdCyclesSession *>(renderParam)->IsViewport();
-
-  HdRenderBuffer::Sync(sceneDelegate, renderParam, dirtyBits);
-}
 
 void HdCyclesRenderBuffer::Finalize(HdRenderParam *renderParam)
 {
@@ -49,10 +40,6 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
   if (dimensions[2] != 1) {
     TF_RUNTIME_ERROR("HdCyclesRenderBuffer::Allocate called with dimensions that are not 2D.");
     return false;
-  }
-
-  if (format == HdFormatInt32 && _floatIds) {
-    format = HdFormatFloat32;
   }
 
   const auto lock = LockData();
@@ -166,12 +153,16 @@ struct SimpleConversion {
     return value;
   }
 };
-struct IdConversion {
-  /* Rounded: the ID AOVs are averaged over the samples, which can leave them just below the
-   * ID (large polygon indices, adaptive sampling). */
+struct Int32Conversion {
   static int32_t convert(const float value)
   {
-    return static_cast<int32_t>(std::lround(value)) - 1;
+    return int_pixel_from_float(value);
+  }
+};
+struct IdConversion {
+  static int32_t convert(const float value)
+  {
+    return int_pixel_from_float(value) - 1;
   }
 };
 struct UInt8Conversion {
@@ -180,11 +171,12 @@ struct UInt8Conversion {
     return isnan_safe(value) ? 0 : float_to_byte(value);
   }
 };
-struct SInt8Conversion {
-  static int8_t convert(const float value)
+struct UInt16Conversion {
+  static uint16_t convert(const float value)
   {
-    return isnan_safe(value) ? 0 :
-                               static_cast<int8_t>(std::lround(clamp(value, -1.0f, 1.0f) * 127.f));
+    return isnan_safe(value) ?
+               0 :
+               static_cast<uint16_t>(std::lround(clamp(value, 0.0f, 1.0f) * 65535.0f));
   }
 };
 struct HalfConversion {
@@ -206,15 +198,19 @@ void writePixels(const SrcT *srcPtr,
   const auto writeSize = GfVec2i(GfMin(srcSize[0], dstSize[0]), GfMin(srcSize[1], dstSize[1]));
   const auto writeChannelCount = GfMin(srcChannelCount, dstChannelCount);
 
-  for (int y = 0; y < writeSize[1]; ++y) {
+  /* Rows in parallel: the viewport writes a 2K half float color AOV on every update. */
+  parallel_for(0, writeSize[1], [&](const int y) {
+    const SrcT *const srcRow = srcPtr + size_t(y) * srcSize[0] * srcChannelCount;
+    DstT *const dstRow = dstPtr + size_t(y) * dstSize[0] * dstChannelCount;
     for (int x = 0; x < writeSize[0]; ++x) {
       for (int c = 0; c < writeChannelCount; ++c) {
-        dstPtr[x * dstChannelCount + c] = convertor.convert(srcPtr[x * srcChannelCount + c]);
+        dstRow[x * dstChannelCount + c] = convertor.convert(srcRow[x * srcChannelCount + c]);
+      }
+      for (int c = writeChannelCount; c < dstChannelCount; ++c) {
+        dstRow[x * dstChannelCount + c] = DstT(0);
       }
     }
-    srcPtr += srcSize[0] * srcChannelCount;
-    dstPtr += dstSize[0] * dstChannelCount;
-  }
+  });
 }
 
 }  // namespace
@@ -231,19 +227,12 @@ void HdCyclesRenderBuffer::WritePixels(const float *srcPixels,
   dstPixels += srcOffset[1] * (formatSize * _width) + srcOffset[0] * formatSize;
 
   switch (_format) {
+    /* husk reads the signed formats as unsigned, and Karma writes both alike: 0 to 255 (16 bits:
+     * 65535) for 0 to 1. */
     case HdFormatUNorm8:
     case HdFormatUNorm8Vec2:
     case HdFormatUNorm8Vec3:
     case HdFormatUNorm8Vec4:
-      writePixels(srcPixels,
-                  srcDims,
-                  srcChannels,
-                  dstPixels,
-                  GfVec2i(_width, _height),
-                  1 + (_format - HdFormatUNorm8),
-                  UInt8Conversion());
-      break;
-
     case HdFormatSNorm8:
     case HdFormatSNorm8Vec2:
     case HdFormatSNorm8Vec3:
@@ -253,8 +242,25 @@ void HdCyclesRenderBuffer::WritePixels(const float *srcPixels,
                   srcChannels,
                   dstPixels,
                   GfVec2i(_width, _height),
-                  1 + (_format - HdFormatSNorm8),
-                  SInt8Conversion());
+                  int(HdGetComponentCount(_format)),
+                  UInt8Conversion());
+      break;
+
+    case HdFormatInt16:
+    case HdFormatInt16Vec2:
+    case HdFormatInt16Vec3:
+    case HdFormatInt16Vec4:
+    case HdFormatUInt16:
+    case HdFormatUInt16Vec2:
+    case HdFormatUInt16Vec3:
+    case HdFormatUInt16Vec4:
+      writePixels(srcPixels,
+                  srcDims,
+                  srcChannels,
+                  reinterpret_cast<uint16_t *>(dstPixels),
+                  GfVec2i(_width, _height),
+                  int(HdGetComponentCount(_format)),
+                  UInt16Conversion());
       break;
 
     case HdFormatFloat16:
@@ -299,7 +305,8 @@ void HdCyclesRenderBuffer::WritePixels(const float *srcPixels,
                     srcChannels,
                     reinterpret_cast<int *>(dstPixels),
                     GfVec2i(_width, _height),
-                    1);
+                    1,
+                    Int32Conversion());
       }
       break;
     case HdFormatInt32Vec2:
@@ -310,7 +317,8 @@ void HdCyclesRenderBuffer::WritePixels(const float *srcPixels,
                   srcChannels,
                   reinterpret_cast<int *>(dstPixels),
                   GfVec2i(_width, _height),
-                  1 + (_format - HdFormatInt32));
+                  1 + (_format - HdFormatInt32),
+                  Int32Conversion());
       break;
 
     default:

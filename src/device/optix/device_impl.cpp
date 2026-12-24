@@ -29,6 +29,8 @@
 #  include <atomic>
 #  include <cstdlib>
 
+#  include <optix.h> /* OPTIX_VERSION, for the version checks below. */
+
 #  define __KERNEL_OPTIX__
 #  include "kernel/device/optix/globals.h"
 
@@ -50,6 +52,45 @@ static void execute_optix_task(TaskPool &pool, OptixTask task, OptixResult &fail
   else {
     failure_reason = result;
   }
+}
+
+/* Smooth 3D curves with the Rocaps intersector of OptiX 9 instead of the default one. Opt-in for
+ * measurements: CYCLES_OPTIX_ROCAPS=1. */
+static bool optix_use_rocaps()
+{
+#  if OPTIX_VERSION >= 90000
+  static const bool use_rocaps = getenv("CYCLES_OPTIX_ROCAPS") != nullptr;
+  return use_rocaps;
+#  else
+  return false;
+#  endif
+}
+
+static OptixPrimitiveType optix_curve_type_catmullrom()
+{
+#  if OPTIX_VERSION >= 90000
+  if (optix_use_rocaps()) {
+    return OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM_ROCAPS;
+  }
+#  endif
+  return OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
+}
+
+/* Module creation stopped by cancel(): fail without a device error, so that the next render
+ * loads the kernels again. */
+static bool optix_creation_canceled(const std::initializer_list<OptixResult> results)
+{
+#  if OPTIX_VERSION >= 90100
+  for (const OptixResult result : results) {
+    if (result == OPTIX_ERROR_CREATION_CANCELED) {
+      LOG_INFO << "OptiX: module creation canceled.";
+      return true;
+    }
+  }
+#  else
+  (void)results;
+#  endif
+  return false;
 }
 
 OptiXDevice::OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless)
@@ -270,6 +311,16 @@ static unsigned int hit_program_continuation_stack_size(const OptixStackSizes *s
   return trace_css;
 }
 
+void OptiXDevice::cancel()
+{
+#  if OPTIX_VERSION >= 90100
+  /* A first compile of the modules can take minutes: stop it instead of waiting for it. */
+  if (context) {
+    optixDeviceContextCancelCreations(context, OPTIX_CREATION_FLAG_NONE);
+  }
+#  endif
+}
+
 bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 {
   if (have_error()) {
@@ -420,11 +471,21 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   pipeline_options.numAttributeValues = 2; /* u, v */
   pipeline_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
   pipeline_options.pipelineLaunchParamsVariableName = "kernel_params"; /* See globals.h */
+#  if OPTIX_VERSION >= 90100
+  /* Optional since OptiX 9.1, required in the next major version: the compiler checks it. */
+  pipeline_options.pipelineLaunchParamsSizeInBytes = sizeof(KernelParamsOptiX);
+#  endif
 
   pipeline_options.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
   if (kernel_features & KERNEL_FEATURE_HAIR_THICK) {
-    pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR |
-                                               OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM;
+    pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR;
+#  if OPTIX_VERSION >= 90000
+    pipeline_options.usesPrimitiveTypeFlags |= optix_use_rocaps() ?
+                                                   OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM_ROCAPS :
+                                                   OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM;
+#  else
+    pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM;
+#  endif
   }
   if (kernel_features & (KERNEL_FEATURE_HAIR_RIBBON | KERNEL_FEATURE_POINTCLOUD)) {
     pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
@@ -564,6 +625,17 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     pool.wait_work();
     LOG_INFO << "OptiX: modules created in " << load_module_timer.get_time() << " seconds.";
 
+    if (optix_creation_canceled({base_result, mnee_result, shader_raytrace_result})) {
+      return false;
+    }
+#  ifdef WITH_OSL
+    if (optix_creation_canceled(
+            {osl_camera_result, osl_shadow_result, osl_shadow_curve_result, osl_volume_result}))
+    {
+      return false;
+    }
+#  endif
+
     if (base_result != OPTIX_SUCCESS) {
       set_error(string_printf("Failed to load OptiX kernel from '%s' (%s)",
                               ptx_filename.c_str(),
@@ -654,7 +726,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   if (kernel_features & KERNEL_FEATURE_HAIR_THICK) {
     /* Built-in thick curve intersection. */
     OptixBuiltinISOptions builtin_options = {};
-    builtin_options.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
+    builtin_options.builtinISModuleType = optix_curve_type_catmullrom();
     builtin_options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE |
                                  OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_ALLOW_UPDATE;
     builtin_options.curveEndcapFlags = OPTIX_CURVE_ENDCAP_DEFAULT; /* Disable end-caps. */
@@ -1108,6 +1180,10 @@ bool OptiXDevice::load_osl_kernels()
                << " seconds.";
     }
 
+    if (optix_creation_canceled({services_result, shadeops_result})) {
+      return false;
+    }
+
     {
       if (services_result != OPTIX_SUCCESS) {
         set_error(string_printf("Failed to load OptiX OSL services kernel from '%s' (%s)",
@@ -1171,6 +1247,9 @@ bool OptiXDevice::load_osl_kernels()
       continue;
     }
 
+    if (optix_creation_canceled({results[i]})) {
+      return false;
+    }
     if (results[i] != OPTIX_SUCCESS) {
       set_error(string_printf("Failed to load OptiX OSL kernel for %s (%s)",
                               osl_kernels[i].fused_entry.c_str(),
@@ -1700,7 +1779,7 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
           build_input.curveArray.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR;
         }
         else {
-          build_input.curveArray.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
+          build_input.curveArray.curveType = optix_curve_type_catmullrom();
         }
         build_input.curveArray.numPrimitives = num_segments;
         build_input.curveArray.vertexBuffers = (CUdeviceptr *)vertex_ptrs.data();
@@ -2208,6 +2287,15 @@ void OptiXDevice::fill_top_level_instance(TopLevelCache &cache, const size_t slo
 
     /* Also skip point clouds in local trace calls. */
     instance.visibilityMask |= 4;
+
+    if (ob->gsplat_peel) {
+      /* Rays that composite depth-peeled splats skip them in the closest hit query, which would
+       * otherwise run the intersection program of every splat along the ray. The peel query and
+       * rays that hit them like other splats find them with the raycast bit (see scene_intersect
+       * and scene_intersect_gsplat_peel_optix). */
+      instance.visibilityMask = (instance.visibilityMask & ~PATH_RAY_VISIBILITY_GSPLAT_PEEL) |
+                                PATH_RAY_VISIBILITY_RAYCAST;
+    }
   }
   {
     /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick

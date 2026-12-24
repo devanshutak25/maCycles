@@ -22,7 +22,7 @@ KERNEL_DATA_ARRAY(uint, object_node)
 KERNEL_DATA_ARRAY(float2, prim_time)
 
 /* objects */
-KERNEL_DATA_ARRAY(KernelObject, objects)
+KERNEL_DATA_ARRAY(KernelObject, object_records)
 KERNEL_DATA_ARRAY(KernelObjectRow, object_rows)
 KERNEL_DATA_ARRAY(Transform, object_motion_pass)
 KERNEL_DATA_ARRAY(DecomposedTransform, object_motion)
@@ -64,6 +64,7 @@ KERNEL_DATA_ARRAY(PackedSphericalHarmonicsRest, attributes_spherical_harmonics_r
 /* lights */
 KERNEL_DATA_ARRAY(KernelLightDistribution, light_distribution)
 KERNEL_DATA_ARRAY(KernelLight, lights)
+KERNEL_DATA_ARRAY(float4, light_emission)
 KERNEL_DATA_ARRAY(float2, light_background_marginal_cdf)
 KERNEL_DATA_ARRAY(float2, light_background_conditional_cdf)
 

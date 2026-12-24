@@ -5,6 +5,7 @@
 #include "hydra/materialx.h"
 #include "hydra/material.h"
 #include "hydra/node_util.h"
+#include "hydra/normal_map.h"
 #include "hydra/util.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
@@ -106,6 +107,9 @@ struct Val {
   /* Value of a default geometric property (shading normal, tangent, ...), that Cycles nodes
    * already use when their input is not connected. */
   bool geomDefault = false;
+  /* X and Y are linked to the same output, as in a textured isotropic roughness. False does not
+   * mean that they differ. */
+  bool equalXY = false;
   /* Output of chiang_hair_roughness: the Cycles hair roughnesses (longitudinal, azimuthal), from
    * which Cycles computes the variance and logistic scale itself, instead of those. */
   bool hairRoughness = false;
@@ -289,6 +293,9 @@ class Translator {
   bool _thin = false;
   std::map<ShaderOutput *, ShaderNode *> _separated;
   std::map<std::pair<const Scope *, const mx::Element *>, ShaderNode *> _cyclesNodes;
+  std::optional<TangentFrame> _uvFrame;
+  /* Height and scale of the heighttonormal nodes, by their output. */
+  std::map<ShaderOutput *, std::pair<Val, Val>> _heights;
   /* kma_curvature amounts, see AtomicKarma. */
   std::map<std::tuple<const mx::Element *,
                       bool,
@@ -603,7 +610,9 @@ class Translator {
     Link(Cast(x, Kind::Float), In(node, "X"));
     Link(Cast(y, Kind::Float), In(node, "Y"));
     Link(Cast(z, Kind::Float), In(node, "Z"));
-    return Of(Out(node, "Vector"), Kind::Vec3);
+    Val v = Of(Out(node, "Vector"), Kind::Vec3);
+    v.equalXY = x.out && x.out == y.out;
+    return v;
   }
 
   static Val WithAlpha(Val rgb, const Val &alpha)
@@ -628,6 +637,7 @@ class Translator {
         if (v.kind == Kind::Float) {
           /* Cycles broadcasts a float output linked to a vector input. */
           v.c = make_float4(v.c.x, v.c.x, v.c.x, 1.0f);
+          v.equalXY = true;
         }
         v.kind = Kind::Vec3;
         v.alpha = nullptr;
@@ -1850,7 +1860,9 @@ class Translator {
         v->c.z = 0.0f;
       }
       else {
+        const bool equalXY = v->equalXY;
         *v = VMath("multiply", *v, Const(1.0f, 1.0f, 0.0f));
+        v->equalXY = equalXY;
       }
     }
     return v;
@@ -2168,43 +2180,44 @@ class Translator {
       const Val b0 = v138 ? Val() : input("bitangent");
       const bool uniform = scale.kind == Kind::Float ||
                            (scale.isConstant() && scale.c.x == scale.c.y);
-      if (!object &&
-          (!n.geomDefault || !t0.geomDefault || (!v138 && !b0.geomDefault) || !uniform))
-      {
-        /* A frame of its own, or a scale per axis: normalize(T x sx + B y sy + N z) of the
-         * decoded map, as MaterialX's GLSL. The defaults are the UV map's frame, as Cycles'
-         * Normal Map node's. */
-        const Val t = t0.geomDefault ? UvTangent() : t0;
-        const Val b = !v138 && !b0.geomDefault ? b0 :
-                      t0.geomDefault          ? UvBitangent(n, t) :
-                                                VMath("cross_product", n, t);
-        const Val m = VMath(
-            "multiply_add", input("in"), Const(2.0f, 2.0f, 2.0f), Const(-1.0f, -1.0f, -1.0f));
-        return VMath("normalize",
-                     RowTimes({Math("multiply", Component(m, 0), Component(scale, 0)),
-                               Math("multiply", Component(m, 1), Component(scale, 1)),
-                               Component(m, 2)},
-                              Matrix(Kind::Mat3, {t, b, n})));
+      const Val map = Cast(input("in"), Kind::Vec3);
+      if (object) {
+        ShaderNode *normalMap = Create("normal_map");
+        SetEnum(normalMap, "space", "object");
+        Link(map, In(normalMap, "Color"));
+        return Of(Out(normalMap, "Normal"), Kind::Vec3);
       }
-      ShaderNode *normalMap = Create("normal_map");
-      SetEnum(normalMap, "space", object ? "object" : "tangent");
-      if (!object) {
-        Link(Component(scale, 0), In(normalMap, "Strength"));
+      const bool uvFrame = n.geomDefault && t0.geomDefault && (v138 || b0.geomDefault);
+      const auto height = _heights.find(map.out);
+      if (uvFrame && uniform && height != _heights.end()) {
+        /* A bump map (heighttonormal and normalmap, or the bump node): no way through a tangent
+         * space is needed, which curves do not have. */
+        return Bump(height->second.first,
+                    Math("multiply", height->second.second, Component(scale, 0)));
       }
-      Link(Cast(input("in"), Kind::Vec3), In(normalMap, "Color"));
-      return Of(Out(normalMap, "Normal"), Kind::Vec3);
+      /* normalize(T x sx + B y sy + N z) of the decoded map, as MaterialX's GLSL and Karma. The
+       * Strength of the Normal Map node is not this scale, below 1 it flattens Z too. */
+      const Val t = t0.geomDefault ? Of(UvFrame().tangent, Kind::Vec3) : t0;
+      const Val b = !v138 && !b0.geomDefault ? b0 :
+                    uvFrame                  ? Of(UvFrame().bitangent, Kind::Vec3) :
+                    t0.geomDefault           ? UvBitangent(n, t) :
+                                               VMath("cross_product", n, t);
+      return TangentNormal(map, scale, t, b, n);
     }
     if (category == "heighttonormal") {
-      ShaderNode *bump = Create("bump");
-      Link(Cast(input("in"), Kind::Float), In(bump, "Height"));
-      Link(Cast(input("scale"), Kind::Float), In(bump, "Distance"));
+      const Val height = input("in"), scale = Cast(input("scale"), Kind::Float);
       /* MaterialX's output is a tangent space normal encoded to 0..1 (flat = 0.5, 0.5, 1), made
        * for a normalmap node: express the bumped normal in the UV frame normalmap decodes with. */
-      const Val nb = Of(Out(bump, "Normal"), Kind::Vec3), n = Geometry("Normal"), t = UvTangent();
-      return VMath("multiply_add",
-                   Combine(Dot(nb, t), Dot(nb, UvBitangent(n, t)), Dot(nb, n)),
-                   Const(0.5f, 0.5f, 0.5f),
-                   Const(0.5f, 0.5f, 0.5f));
+      const Val nb = Bump(height, scale);
+      const TangentFrame &frame = UvFrame();
+      const Val encoded = VMath("multiply_add",
+                                Combine(Dot(nb, Of(frame.tangent, Kind::Vec3)),
+                                        Dot(nb, Of(frame.bitangent, Kind::Vec3)),
+                                        Dot(nb, Of(frame.normal, Kind::Vec3))),
+                                Const(0.5f, 0.5f, 0.5f),
+                                Const(0.5f, 0.5f, 0.5f));
+      _heights.emplace(encoded.out, std::make_pair(height, scale));
+      return encoded;
     }
     if (category == "noise2d" || category == "noise3d" || category == "fractal3d" ||
         category == "fractal2d")
@@ -2587,7 +2600,9 @@ class Translator {
     }
     if (category == "roughness_dual") {
       const Val roughness = input("roughness");
-      return Op(Kind::Vec3, "multiply", "multiply", roughness, roughness);
+      Val alpha = Op(Kind::Vec3, "multiply", "multiply", roughness, roughness);
+      alpha.equalXY = roughness.equalXY;
+      return alpha;
     }
 
     return std::nullopt;
@@ -3466,6 +3481,39 @@ class Translator {
     return Of(Out(node, "Vector"), Kind::Vec3);
   }
 
+  /* The normal bumped by a height in world units, as Karma's. */
+  Val Bump(const Val &height, const Val &scale)
+  {
+    ShaderNode *bump = Create("bump");
+    Link(Cast(height, Kind::Float), In(bump, "Height"));
+    Link(Cast(scale, Kind::Float), In(bump, "Distance"));
+    return Of(Out(bump, "Normal"), Kind::Vec3);
+  }
+
+  /* The frame in which Karma decodes tangent space normal maps. */
+  const TangentFrame &UvFrame()
+  {
+    if (!_uvFrame) {
+      _uvFrame = uv_tangent_frame(_graph);
+    }
+    return *_uvFrame;
+  }
+
+  Val TangentNormal(const Val &map, const Val &scale, const Val &t, const Val &b, const Val &n)
+  {
+    const auto value = [](const Val &v) {
+      return v.out ? CCL_NS::Value(v.out) : CCL_NS::Value(make_float3(v.c.x, v.c.y, v.c.z));
+    };
+    return Of(
+        tangent_normal_map(_graph,
+                           value(map),
+                           value(Combine(Component(scale, 0), Component(scale, 1), Const(1.0f))),
+                           value(t),
+                           value(b),
+                           value(n)),
+        Kind::Vec3);
+  }
+
   /* The tangent of the UV map, along which normal maps are oriented. */
   Val UvTangent()
   {
@@ -3822,17 +3870,13 @@ class Translator {
      * older OpenColorIO 2) may not have them. */
     if (colorspace == "srgb_displayp3") {
       /* By its interop ID: __builtin_srgb has the Rec.709 primaries, but the right curve. */
-      static const bool p3 = ColorSpaceManager::colorspace_exists("srgb_p3d65_scene");
+      const bool p3 = ColorSpaceManager::colorspace_exists("srgb_p3d65_scene");
       return p3 ? "srgb_p3d65_scene" : u_colorspace_srgb.string();
     }
     if (colorspace == "lin_rec709" || colorspace == "lin_srgb") {
-      /* Linear Rec.709 by its interop ID: no-op in Rec.709 configs, a matrix in others. Not
-       * scene_linear_srgb, which is the sRGB curve. */
-      static const bool rec709 = ColorSpaceManager::colorspace_exists("lin_rec709_scene");
-      return std::string(ColorSpaceManager::get_scene_linear_interop_id()) == "lin_rec709_scene" ||
-                     !rec709 ?
-                 u_colorspace_scene_linear.string() :
-                 "lin_rec709_scene";
+      /* No-op in Rec.709 configs, a matrix in others. Not scene_linear_srgb, which is the sRGB
+       * curve. */
+      return u_colorspace_rec709.string();
     }
     if (colorspace == "raw") {
       return u_colorspace_data.string();
@@ -4537,12 +4581,15 @@ class Translator {
     return v.isConstant() && v.c.x == 1.0f && v.c.y == 1.0f && v.c.z == 1.0f;
   }
 
-  /* HD_CYCLES_MTLX_LAYER_EXACT=1 (ROADMAP 36 L2): layer(dielectric_bsdf R, a diffuse or conductor
-   * base) as Cycles' exact layered BSDF, which simulates the light bouncing between coat and base
-   * instead of weighting the base by the coat's throughput. Other stacks, and coats with a tint
-   * (a reflection tint in MaterialX), thin film, retroreflection or a normal of their own, keep
-   * the approximate layering. A rough diffuse base (Oren-Nayar, Burley) is Oren-Nayar, as the
-   * Diffuse BSDF it maps to without layering.
+  /* ROADMAP 36 L2, on unless HD_CYCLES_MTLX_LAYER_EXACT=0: layer(dielectric_bsdf R, a diffuse or
+   * conductor base) as Cycles' exact layered BSDF, which simulates the light bouncing between coat
+   * and base instead of weighting the base by the coat's throughput. Other stacks, and coats with
+   * a tint (a reflection tint in MaterialX), thin film, retroreflection or a normal of their own,
+   * keep the approximate layering. So do an anisotropic coat or metal base, as the closure has one
+   * alpha per interface (unless known to be equal, a connected roughness counts as anisotropic),
+   * and a retroreflective metal base. So does a base with a normal of its own: the closure has one
+   * normal, which would give the bump of the base to the coat too. A rough diffuse base
+   * (Oren-Nayar, Burley) is Oren-Nayar, as the Diffuse BSDF it maps to without layering.
    * shortcut: the base's own `energy_compensation` is not read (the node's switch, on, covers coat
    * and base); read it if an uncompensated base under a coat must match Karma closely. */
   template<typename InputFn>
@@ -4551,7 +4598,7 @@ class Translator {
                                 const Scope *scope,
                                 const InputFn &input)
   {
-    static const bool exact = TfGetenvBool("HD_CYCLES_MTLX_LAYER_EXACT", false);
+    static const bool exact = TfGetenvBool("HD_CYCLES_MTLX_LAYER_EXACT", true);
     if (!exact || !top || !base || top->getCategory() != "dielectric_bsdf") {
       return std::nullopt;
     }
@@ -4564,9 +4611,13 @@ class Translator {
     }
     const auto coat = [&](const char *name) { return Input(top, name, scope); };
     const auto under = [&](const char *name) { return Input(base, name, scope); };
+    const auto isotropic = [](const Val &alpha) { return alpha.equalXY || IsIsotropic(alpha); };
     if (coat("scatter_mode").str != "R" || !IsWhite(coat("tint")) ||
         !IsZero(coat("thinfilm_thickness")) || !IsZero(coat("retroreflective")) ||
-        !coat("normal").geomDefault || (metal && !IsZero(under("thinfilm_thickness"))))
+        !coat("normal").geomDefault || !under("normal").geomDefault ||
+        !isotropic(coat("roughness")) ||
+        (metal && (!IsZero(under("thinfilm_thickness")) || !IsZero(under("retroreflective")) ||
+                   !isotropic(under("roughness")))))
     {
       return std::nullopt;
     }
@@ -4574,7 +4625,6 @@ class Translator {
     ShaderNode *bsdf = Create("layered_bsdf");
     Link(coat("ior"), In(bsdf, "Coat IOR"));
     Link(RoughnessFromAlpha(coat("roughness")), In(bsdf, "Coat Roughness"));
-    LinkGeom(under("normal"), In(bsdf, "Normal"));
     if (metal) {
       /* Normal incidence reflectance of the complex IOR, for the closure's Schlick conductor.
        * shortcut: the base weight scales F0, not the whole base lobe; exact for weight 1. */
@@ -5207,10 +5257,12 @@ class Translator {
      * Principled Normal in world space. A constant keeps the shading normal, as on the USD path. */
     const Val normal = input("normal");
     if (!normal.isConstant()) {
-      ShaderNode *normalMap = Create("normal_map");
-      SetEnum(normalMap, "space", "tangent");
-      Link(VMath("multiply_add", normal, Const(0.5f), Const(0.5f)), In(normalMap, "Color"));
-      p.normal = Of(Out(normalMap, "Normal"), Kind::Vec3);
+      const TangentFrame &frame = UvFrame();
+      p.normal = TangentNormal(VMath("multiply_add", normal, Const(0.5f), Const(0.5f)),
+                               Const(1.0f),
+                               Of(frame.tangent, Kind::Vec3),
+                               Of(frame.bitangent, Kind::Vec3),
+                               Of(frame.normal, Kind::Vec3));
     }
     return CreatePrincipled(p);
   }
@@ -6180,6 +6232,9 @@ unique_ptr<ShaderGraph> BuildMaterialXShaderGraph(const SdfPath &materialId,
         graphInput = "Volume";
       }
       graph->connect(result.out, graph->output()->input(graphInput));
+      if (terminalName == MaterialXTokens->displacement) {
+        graph->world_space_displacement_bump = true;
+      }
       anyLinked = true;
     }
   }

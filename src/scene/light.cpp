@@ -23,6 +23,7 @@
 #include "util/log.h"
 #include "util/path.h"
 #include "util/progress.h"
+#include "util/set.h"
 #include "util/time.h"
 
 CCL_NAMESPACE_BEGIN
@@ -643,8 +644,14 @@ void LightManager::test_enabled_lights(Scene *scene)
       /* Shadow Color only tints light sampling, so a shadow-colored world needs it even when
        * the world is uniform. */
       const bool has_shadow_color = reduce_max(object->get_shadow_color()) > 0.0f;
+      /* So does a linked world: the kernel finds its links through the enabled world light. Only
+       * the sets it is a member of count. The world is no receiver or blocker, and those sets can
+       * be other than 0 because of the links of other lights. */
+      const bool is_linked = object->get_light_set_membership() != LIGHT_LINK_MASK_ALL ||
+                             object->get_shadow_set_membership() != LIGHT_LINK_MASK_ALL;
       light->is_enabled = has_portal || (light->use_mis && (shader->has_surface_spatial_varying ||
-                                                            has_shadow_color || lpe_unoccluded));
+                                                            has_shadow_color || lpe_unoccluded ||
+                                                            is_linked));
       if (light->is_enabled) {
         background_enabled = true;
         background_resolution = light->get_map_resolution();
@@ -1070,22 +1077,28 @@ static std::pair<int, LightTreeMeasure> light_tree_specialize_nodes_flatten(
   else if (node->is_leaf() || node->is_distant()) {
     /* Specialize leaf node. */
     node_index = next_node_index++;
+    const LightTreeNode::Leaf &leaf = node->get_leaf();
     int first_emitter = -1;
-    int num_emitters = 0;
+    int last_emitter = -1;
 
-    for (int i = 0; i < node->get_leaf().num_emitters; i++) {
-      const LightTreeEmitter &emitter = flatten.emitters[node->get_leaf().first_emitter_index + i];
-      if (emitter.light_set_membership & light_link_mask) {
-        /* Assumes emitters are consecutive due to LightTree::sort_leaf. */
+    for (int i = leaf.first_emitter_index; i < leaf.first_emitter_index + leaf.num_emitters; i++) {
+      if (flatten.emitters[i].light_set_membership & light_link_mask) {
         if (first_emitter == -1) {
-          first_emitter = node->get_leaf().first_emitter_index + i;
+          first_emitter = i;
         }
-        num_emitters++;
-        new_node.measure.add(emitter.measure);
+        last_emitter = i;
       }
     }
 
     assert(first_emitter != -1);
+
+    /* LightTree::sort_leaf keeps the members together for most links, but with three kinds of
+     * links or more, other emitters can be between them. Those are part of the leaf here, and
+     * light_sample() rejects them. */
+    for (int i = first_emitter; i <= last_emitter; i++) {
+      new_node.measure.add(flatten.emitters[i].measure);
+    }
+    const int num_emitters = last_emitter - first_emitter + 1;
 
     /* Preserve the type of the node, so that the kernel can do proper decision when sampling
      * node with multiple distant lights in it. */
@@ -1147,7 +1160,7 @@ static std::pair<int, LightTreeMeasure> light_tree_specialize_nodes_flatten(
   }
   light_tree_node_copy_to_device(knodes[node_index], new_node, left_child, right_child);
 
-  if (node->light_link.shareable) {
+  if (can_share && node->light_link.shareable) {
     node->light_link.shared_node_index = node_index;
   }
 
@@ -1806,6 +1819,36 @@ void LightManager::device_update_background(Device *device,
     return;
   }
 
+  /* MIS compensation (Karlik et al. 2019, "MIS Compensation: Optimizing Sampling Techniques in
+   * Multiple Importance Sampling"): BSDF sampling, MIS-combined with the map, already covers the
+   * directions where the world is near its average, so sample the map by its excess over the
+   * average only. Not when the world is uniform: nothing would be left to sample. The light tree
+   * keeps the average radiance of the world itself. */
+  float compensated_average_radiance = -1.0f;
+  if (scene->integrator->get_use_background_mis_compensation()) {
+    double weighted_sum = 0.0;
+    for (int y = 0; y < res.y; y++) {
+      const float sin_theta = sinf(M_PI_F * (y + 0.5f) / res.y);
+      for (int x = 0; x < res.x; x++) {
+        weighted_sum += average(fabs(pixels[y * res.x + x])) * sin_theta;
+      }
+    }
+    /* Per solid angle: the sines of the rows sum to 2 / pi per pixel. */
+    const float average_radiance = float(weighted_sum / (double(res.x) * res.y)) * M_PI_2_F;
+    bool has_excess = false;
+    for (const float3 &pixel : pixels) {
+      has_excess |= average(fabs(pixel)) > average_radiance;
+    }
+    if (has_excess) {
+      for (float3 &pixel : pixels) {
+        pixel = make_float3(max(average(fabs(pixel)) - average_radiance, 0.0f));
+      }
+      compensated_average_radiance = average_radiance;
+    }
+    LOG_INFO << "Background MIS compensation " << (has_excess ? "on" : "off (uniform world)")
+             << ", average radiance " << average_radiance;
+  }
+
   /* build row distributions and column distribution for the infinite area environment light */
   const int cdf_width = res.x + 1;
   float2 *marg_cdf = dscene->light_background_marginal_cdf.alloc(res.y + 1);
@@ -1832,7 +1875,9 @@ void LightManager::device_update_background(Device *device,
   const float cdf_total = marg_cdf[res.y - 1].y + marg_cdf[res.y - 1].x / res.y;
   marg_cdf[res.y].x = cdf_total;
 
-  const float map_average_radiance = cdf_total * M_PI_2_F;
+  const float map_average_radiance = (compensated_average_radiance >= 0.0f) ?
+                                         compensated_average_radiance :
+                                         cdf_total * M_PI_2_F;
   if (sun_average_radiance > 0.0f) {
     /* The weighting here is just a heuristic that was empirically determined.
      * The Sun's average radiance is much higher than the map's average radiance,
@@ -1858,6 +1903,159 @@ void LightManager::device_update_background(Device *device,
   /* update device */
   dscene->light_background_marginal_cdf.copy_to_device();
   dscene->light_background_conditional_cdf.copy_to_device();
+}
+
+/* The light tree's estimate of each emissive triangle of a mesh whose shader varies over it (a
+ * texture): the average emission over the triangle, evaluated on the device at a few points per
+ * triangle, in place of one estimate per shader (`LightTreeEmitter`). Triangles with constant
+ * emission keep the shader's exact value. An instanced mesh shares the estimate of its first
+ * object. */
+void LightManager::device_update_triangle_emission(Device *device,
+                                                   DeviceScene *dscene,
+                                                   Scene *scene,
+                                                   Progress &progress)
+{
+  /* IES profiles, and the tags of a host that asks for a full update. The shaders of lights tag
+   * this manager too: Scene::device_update looks for the ones of geometry. */
+  if (update_flags & ~(LIGHT_MODIFIED | LIGHT_ADDED | LIGHT_REMOVED | OBJECT_MANAGER |
+                       SHADER_MODIFIED | SHADER_COMPILED))
+  {
+    need_update_triangle_emission = true;
+  }
+  if (!dscene->data.integrator.use_light_tree ||
+      !scene->integrator->get_use_light_tree_textured_emission())
+  {
+    triangle_emission.clear();
+    need_update_triangle_emission = true;
+    return;
+  }
+  if (!need_update_triangle_emission) {
+    return;
+  }
+  triangle_emission.clear();
+
+  /* Meshes with textured emission, the object row to evaluate them with, their triangles. */
+  struct TexturedMesh {
+    const Mesh *mesh;
+    int object;
+    vector<int> triangles;
+  };
+  vector<TexturedMesh> meshes;
+  unordered_set<const Mesh *> seen;
+  size_t num_triangles = 0;
+  for (Object *object : scene->objects) {
+    if (object->get_geometry()->is_light() || !object->usable_as_light()) {
+      continue;
+    }
+    Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
+    if (!seen.insert(mesh).second) {
+      continue;
+    }
+    TexturedMesh textured{mesh, object->get_device_index(0), {}};
+    const size_t mesh_num_triangles = mesh->num_triangles();
+    for (size_t i = 0; i < mesh_num_triangles; i++) {
+      if (LightTree::triangle_usable_as_light(mesh, i) &&
+          !static_cast<const Shader *>(mesh->get_used_shaders()[mesh->get_shader()[i]])
+               ->emission_is_constant)
+      {
+        textured.triangles.push_back(int(i));
+      }
+    }
+    if (!textured.triangles.empty()) {
+      num_triangles += textured.triangles.size();
+      meshes.push_back(std::move(textured));
+    }
+  }
+  if (meshes.empty()) {
+    need_update_triangle_emission = false;
+    return;
+  }
+
+  /* About a million evaluations in all: many points per triangle for a few large triangles (a
+   * textured quad), one per triangle for dense meshes. */
+  const int num_samples = clamp(int((1 << 20) / num_triangles), 1, 64);
+  const int size = int(num_triangles) * num_samples;
+  const double start = time_dt();
+
+  progress.set_status("Updating Lights", "Textured emission");
+  scene->object_manager->device_upload_row_tables(dscene);
+  device->const_copy_to("data", &dscene->data, sizeof(dscene->data));
+  ShaderEval shader_eval(device, progress);
+  const bool success = shader_eval.eval(
+      SHADER_EVAL_BACKGROUND,
+      size,
+      3,
+      [&](device_vector<KernelShaderEvalInput> &d_input) {
+        KernelShaderEvalInput *d_input_data = d_input.data();
+        int k = 0;
+        for (const TexturedMesh &textured : meshes) {
+          for (const int triangle : textured.triangles) {
+            for (int s = 0; s < num_samples; s++) {
+              /* R2 sequence over the unit square, folded onto the triangle. */
+              float u = fractf(0.5f + s * 0.7548776662f);
+              float v = fractf(0.5f + s * 0.5698402910f);
+              if (u + v > 1.0f) {
+                u = 1.0f - u;
+                v = 1.0f - v;
+              }
+              KernelShaderEvalInput in;
+              /* A negative prim selects the triangle evaluation (kernel_triangle_emission_evaluate). */
+              in.object = textured.object;
+              in.prim = -1 - int(textured.mesh->prim_offset + triangle);
+              in.u = u;
+              in.v = v;
+              d_input_data[k++] = in;
+            }
+          }
+        }
+        return size;
+      },
+      [&](device_vector<float> &d_output) {
+        const float *d_output_data = d_output.data();
+        int k = 0;
+        for (const TexturedMesh &textured : meshes) {
+          vector<float> &estimates = triangle_emission[textured.mesh];
+          estimates.resize(textured.mesh->num_triangles(), -1.0f);
+          double mesh_sum = 0.0;
+          for (const int triangle : textured.triangles) {
+            float sum = 0.0f;
+            for (int s = 0; s < num_samples; s++, k++) {
+              sum += (d_output_data[k * 3 + 0] + d_output_data[k * 3 + 1] +
+                      d_output_data[k * 3 + 2]) *
+                     (1.0f / 3.0f);
+            }
+            estimates[triangle] = sum / num_samples;
+            mesh_sum += estimates[triangle];
+          }
+          /* A triangle whose points all missed a small bright spot keeps a share of the mesh's
+           * average, so that light sampling still finds it. A mesh seen as black on every point
+           * keeps the shader's estimate. */
+          const float floor = 0.05f * float(mesh_sum / textured.triangles.size());
+          if (floor == 0.0f) {
+            triangle_emission.erase(textured.mesh);
+            continue;
+          }
+          for (const int triangle : textured.triangles) {
+            estimates[triangle] = max(estimates[triangle], floor);
+          }
+        }
+      });
+
+  /* A cancelled evaluation runs again. */
+  if (!success || progress.get_cancel()) {
+    return;
+  }
+  need_update_triangle_emission = false;
+
+  LOG_INFO << "Light tree textured emission: " << num_triangles << " triangles of "
+           << meshes.size() << " meshes, " << num_samples << " points each, in "
+           << time_dt() - start << " s";
+}
+
+float LightManager::get_triangle_emission(const Mesh *mesh, const int prim) const
+{
+  const auto it = triangle_emission.find(mesh);
+  return (it == triangle_emission.end()) ? -1.0f : it->second[prim];
 }
 
 void LightManager::count_lights(KernelIntegrator *kintegrator, const Scene *scene)
@@ -1928,6 +2126,131 @@ void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
   dscene->lights.copy_to_device();
 }
 
+/* The light candidates' emission estimate of each light, without its strength: the shader's
+ * constant emission, or for a light whose shader varies (a texture) the shader's average over the
+ * light, evaluated on the device. An area light also gets the averages of the cells of a coarse
+ * grid over it (LIGHT_EMISSION_GRID), after the lights' entries; `w` of its entry is the grid's
+ * offset, 0 for none. Only with light candidates: one render without them needs none, and the
+ * array is left out when every light is constant. */
+void LightManager::device_update_light_emission(Device *device,
+                                                DeviceScene *dscene,
+                                                Scene *scene,
+                                                Progress &progress)
+{
+  KernelIntegrator *kintegrator = &dscene->data.integrator;
+  dscene->light_emission.free();
+  kintegrator->use_light_emission = false;
+  if ((scene->integrator->get_light_candidates() <= 1 &&
+       scene->integrator->get_volume_light_candidates() <= 1) ||
+      !kintegrator->use_light_tree)
+  {
+    return;
+  }
+
+  const int num_lights = kintegrator->num_lights;
+  const KernelLight *klights = dscene->lights.data();
+  const KernelShader *kshaders = dscene->shaders.data();
+  vector<int> varying;
+  for (int i = 0; i < num_lights; i++) {
+    if (klights[i].type != LIGHT_BACKGROUND &&
+        !(kshaders[klights[i].shader_id & SHADER_MASK].flags & SD_HAS_CONSTANT_EMISSION))
+    {
+      varying.push_back(i);
+    }
+  }
+  if (varying.empty()) {
+    return;
+  }
+
+  int num_grids = 0;
+  for (const int i : varying) {
+    num_grids += (klights[i].type == LIGHT_AREA);
+  }
+  constexpr int cells = LIGHT_EMISSION_GRID * LIGHT_EMISSION_GRID;
+  float4 *emission = dscene->light_emission.alloc(num_lights + num_grids * cells);
+  for (int i = 0; i < num_lights; i++) {
+    const KernelShader &kshader = kshaders[klights[i].shader_id & SHADER_MASK];
+    emission[i] = make_float4(kshader.constant_emission[0],
+                              kshader.constant_emission[1],
+                              kshader.constant_emission[2],
+                              0.0f);
+  }
+
+  /* A stratified grid of points on each varying light, each seen from its own direction. */
+  constexpr int grid = 16;
+  constexpr int num_samples = grid * grid;
+  const int size = int(varying.size()) * num_samples;
+  device->const_copy_to("data", &dscene->data, sizeof(dscene->data));
+  ShaderEval shader_eval(device, progress);
+  shader_eval.eval(
+      SHADER_EVAL_BACKGROUND,
+      size,
+      3,
+      [&](device_vector<KernelShaderEvalInput> &d_input) {
+        KernelShaderEvalInput *d_input_data = d_input.data();
+        for (int l = 0; l < varying.size(); l++) {
+          for (int s = 0; s < num_samples; s++) {
+            KernelShaderEvalInput in;
+            /* A negative object selects the light evaluation (kernel_light_emission_evaluate). */
+            in.object = -1 - varying[l];
+            in.prim = s;
+            in.u = (s % grid + 0.5f) / grid;
+            in.v = (s / grid + 0.5f) / grid;
+            d_input_data[l * num_samples + s] = in;
+          }
+        }
+        return size;
+      },
+      [&](device_vector<float> &d_output) {
+        const float *d_output_data = d_output.data();
+        int grid_offset = num_lights;
+        for (int l = 0; l < varying.size(); l++) {
+          constexpr int sub = grid / LIGHT_EMISSION_GRID;
+          float3 cell_sum[cells] = {};
+          int cell_count[cells] = {};
+          for (int s = 0; s < num_samples; s++) {
+            const float *out = d_output_data + (l * num_samples + s) * 3;
+            if (out[0] >= 0.0f) {
+              const int cell = (s / grid / sub) * LIGHT_EMISSION_GRID + (s % grid) / sub;
+              cell_sum[cell] += make_float3(out[0], out[1], out[2]);
+              cell_count[cell]++;
+            }
+          }
+          float3 sum = zero_float3();
+          int count = 0;
+          for (int c = 0; c < cells; c++) {
+            sum += cell_sum[c];
+            count += cell_count[c];
+          }
+          /* No emission found keeps the shader's estimate: a target of 0 would never pick the
+           * light where it does emit, which biases the render. */
+          if (count == 0 || !(reduce_max(sum) > 0.0f)) {
+            continue;
+          }
+          float3 average = sum / count;
+          /* The same for each channel: the light's strength can select one that no point found. */
+          average = max(average, make_float3(0.01f * reduce_max(average)));
+          emission[varying[l]] = make_float4(average.x, average.y, average.z, 0.0f);
+          if (klights[varying[l]].type == LIGHT_AREA) {
+            /* A cell outside an ellipse is never sampled: it keeps the average. A dark cell keeps
+             * a tenth of it, for the same reason as above. */
+            for (int c = 0; c < cells; c++) {
+              const float3 e = max(cell_count[c] ? cell_sum[c] / cell_count[c] : average,
+                                   average * 0.1f);
+              emission[grid_offset + c] = make_float4(e.x, e.y, e.z, 0.0f);
+            }
+            emission[varying[l]].w = float(grid_offset);
+            grid_offset += cells;
+          }
+          LOG_DEBUG << "Light candidates: light " << varying[l] << " emission estimate "
+                    << emission[varying[l]];
+        }
+      });
+
+  dscene->light_emission.copy_to_device();
+  kintegrator->use_light_emission = true;
+}
+
 void LightManager::device_update(Device *device,
                                  DeviceScene *dscene,
                                  Scene *scene,
@@ -1964,6 +2287,18 @@ void LightManager::device_update(Device *device,
     return;
   }
 
+  /* Before the shader evaluations below (world map, light and triangle emission estimates): their
+   * shaders can read IES textures. */
+  device_update_ies(dscene);
+  if (progress.get_cancel()) {
+    return;
+  }
+
+  device_update_light_emission(device, dscene, scene, progress);
+  if (progress.get_cancel()) {
+    return;
+  }
+
   if (need_update_background) {
     device_update_background(device, dscene, scene, progress);
     if (progress.get_cancel()) {
@@ -1972,6 +2307,11 @@ void LightManager::device_update(Device *device,
   }
 
   device_update_distribution(device, dscene, scene, progress);
+  if (progress.get_cancel()) {
+    return;
+  }
+
+  device_update_triangle_emission(device, dscene, scene, progress);
   if (progress.get_cancel()) {
     return;
   }
@@ -1986,11 +2326,6 @@ void LightManager::device_update(Device *device,
   else {
     device_update_tree(device, dscene, scene, progress);
   }
-  if (progress.get_cancel()) {
-    return;
-  }
-
-  device_update_ies(dscene);
   if (progress.get_cancel()) {
     return;
   }
@@ -2020,6 +2355,7 @@ void LightManager::device_free(Device * /*unused*/,
 
   dscene->light_distribution.free();
   dscene->lights.free();
+  dscene->light_emission.free();
   if (free_background) {
     dscene->light_background_marginal_cdf.free();
     dscene->light_background_conditional_cdf.free();

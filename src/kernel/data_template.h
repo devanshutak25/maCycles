@@ -128,6 +128,12 @@ KERNEL_STRUCT_MEMBER(film, int, pass_render_time)
 KERNEL_STRUCT_MEMBER(film, int, cryptomatte_passes)
 KERNEL_STRUCT_MEMBER(film, int, cryptomatte_depth)
 KERNEL_STRUCT_MEMBER(film, int, pass_cryptomatte)
+/* Refracted Cryptomatte: CryptomatteType bits with the CRYPT_REFRACT_* options, ranks per type,
+ * first slot pass and the pass of the sum of the sample weights (film/cryptomatte_refract.h). */
+KERNEL_STRUCT_MEMBER(film, int, cryptomatte_refract_passes)
+KERNEL_STRUCT_MEMBER(film, int, cryptomatte_refract_depth)
+KERNEL_STRUCT_MEMBER(film, int, pass_cryptomatte_refract)
+KERNEL_STRUCT_MEMBER(film, int, pass_cryptomatte_refract_weight)
 /* Deep output: first pass, number of slots, depth bucket scale 1 / log2(1 + tolerance) (or
  * -1 / bucket size for absolute buckets), and holdouts left out of the slots
  * (film/deep_passes.h). */
@@ -182,7 +188,8 @@ KERNEL_STRUCT_MEMBER(film, int, lpe_num_classes)
 /* Ray count passes (KERNEL_FEATURE_RAY_COUNT). */
 KERNEL_STRUCT_MEMBER(film, int, pass_ray_count)
 KERNEL_STRUCT_MEMBER(film, int, pass_indirect_ray_count)
-KERNEL_STRUCT_MEMBER(film, int, pad_ray_count1)
+/* Light candidates cache (film/light_cache.h), in the place of a padding member. */
+KERNEL_STRUCT_MEMBER(film, int, pass_light_cache)
 /* Deep output: the optical depth the bins of a world volume end at (integrator/shade_volume.h),
  * in the place of a padding member. */
 KERNEL_STRUCT_MEMBER(film, float, deep_world_depth)
@@ -271,6 +278,19 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
 KERNEL_STRUCT_MEMBER(integrator, int, dielectric_default_priority)
 /* Thin wall at the transmission limit. */
 KERNEL_STRUCT_MEMBER(integrator, int, thin_wall_at_transmission_limit)
+/* Light candidates resampled per camera hit (1 = off). Padded to keep the size 16 byte aligned. */
+KERNEL_STRUCT_MEMBER(integrator, int, light_candidates)
+/* Transmittance at which depth-peeled Gaussian splats are opaque. */
+KERNEL_STRUCT_MEMBER(integrator, float, gsplat_peel_transmittance_min)
+/* The light candidates' emission estimate of each light is in `light_emission`. */
+KERNEL_STRUCT_MEMBER(integrator, int, use_light_emission)
+/* Jackknife transmittance estimator for heterogeneous volumes (biased, fixed cost). */
+KERNEL_STRUCT_MEMBER(integrator, int, volume_jackknife)
+/* Light candidates of volume segments (1 = off), in their own 16 byte group. */
+KERNEL_STRUCT_MEMBER(integrator, int, volume_light_candidates)
+KERNEL_STRUCT_MEMBER(integrator, int, pad_volume_light_candidates1)
+KERNEL_STRUCT_MEMBER(integrator, int, pad_volume_light_candidates2)
+KERNEL_STRUCT_MEMBER(integrator, int, pad_volume_light_candidates3)
 /* hdCycles: sample the pixel filter around pixel_jitter, not a point at it (DLSS upscale of a
  * final render). Also keeps pixel_jitter 8 byte aligned. */
 KERNEL_STRUCT_MEMBER(integrator, int, pixel_jitter_filter)

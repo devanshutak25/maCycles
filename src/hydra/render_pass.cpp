@@ -39,6 +39,7 @@
 
 #include "util/image.h"
 #include "util/log.h"
+#include "util/time.h"
 
 #include <pxr/base/arch/export.h>
 #include <pxr/base/gf/half.h>
@@ -251,6 +252,13 @@ bool HdCyclesRenderPass::IsConverged() const
   {
     return false;
   }
+  if (_syncRunning) {
+    return false;
+  }
+  /* Other passes for the image filter or the deep product, which the next execute makes. */
+  if (_renderParam->denoiseAovsChanged || _renderParam->deepChanged) {
+    return false;
+  }
   /* A click, or the focus box, which the whole image follows at an execute. */
   if (_focusBox != GfVec2i(0) || _renderParam->GetFocus().second != _lastFocusVersion) {
     return false;
@@ -279,6 +287,12 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
   Scene *const scene = _renderParam->session->scene.get();
   Session *const session = _renderParam->session;
 
+  /* Before the return below: an error also cancels the session. */
+  if (session->progress.get_error() && !_errorReported) {
+    _errorReported = true;
+    TF_RUNTIME_ERROR("Cycles render failed: %s", session->progress.get_error_message().c_str());
+  }
+
   if (session->progress.get_cancel()) {
     return;  // Something went wrong and cannot continue without recreating the session
   }
@@ -288,9 +302,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     session->set_pause(false);
   }
 
-  if (session->progress.get_error() && !_errorReported) {
-    _errorReported = true;
-    TF_RUNTIME_ERROR("Cycles render failed: %s", session->progress.get_error_message().c_str());
+  /* husk's configuration does not change. */
+  if (!session->params.background) {
+    static_cast<HdCyclesDelegate *>(GetRenderIndex()->GetRenderDelegate())->RefreshColorConfig();
   }
 
   /* Final frames wait for the scene, the viewport draws what is there and comes back. */
@@ -298,6 +312,12 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
   if (callback ? (scene->mutex.lock(), true) : scene->mutex.try_lock()) {
     auto *const renderDelegate = static_cast<HdCyclesDelegate *>(
         GetRenderIndex()->GetRenderDelegate());
+    /* Houdini's viewport can sync on another thread meanwhile. */
+    const std::unique_lock<std::recursive_mutex> syncLock = renderDelegate->TryLockSync();
+    _syncRunning = !syncLock;
+    /* A sync reset the render for its scene changes since the last execute
+     * (HD_CYCLES_RESET_AT_SYNC). */
+    const bool syncReset = std::exchange(_renderParam->syncReset, false);
 
     const unsigned int settingsVersion = renderDelegate->GetRenderSettingsVersion();
 
@@ -305,22 +325,30 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     // Cycles objects (a prim whose purpose became guide, the viewer's purpose toggles). An empty
     // list draws every tag.
     HdRenderIndex *const renderIndex = GetRenderIndex();
-    const unsigned int renderTagVersion = renderIndex->GetChangeTracker().GetRenderTagVersion();
-    if (renderTags != _lastRenderTags || renderTagVersion != _lastRenderTagVersion) {
-      _lastRenderTags = renderTags;
-      _lastRenderTagVersion = renderTagVersion;
+    const HdChangeTracker &tracker = renderIndex->GetChangeTracker();
+    const unsigned int renderTagVersion = tracker.GetRenderTagVersion();
+    if (syncLock && (renderTags != _lastRenderTags || renderTagVersion != _lastRenderTagVersion)) {
+      bool tagsDirty = false;
       for (const SdfPath &id : renderIndex->GetRprimIds()) {
         // The render index hands out const prims, the Cycles objects are this delegate's
         if (auto *const prim = dynamic_cast<HdCyclesRenderTagVisibility *>(
                 const_cast<HdRprim *>(renderIndex->GetRprim(id))))
         {
           const TfToken tag = renderIndex->GetRenderTag(id);
+          tagsDirty |= (tracker.GetRprimDirtyBits(id) & HdChangeTracker::DirtyRenderTag) != 0;
           prim->SetRenderTagVisible(
               scene,
               renderTags.empty() ||
                   std::find(renderTags.begin(), renderTags.end(), tag) != renderTags.end());
         }
       }
+      _lastRenderTags = renderTags;
+      /* The version rises with the edit, but the next sync reads the new tags: again after it. */
+      if (!tagsDirty) {
+        _lastRenderTagVersion = renderTagVersion;
+      }
+      /* The default world is grey or black by the visible emissive objects. No commit follows. */
+      _renderParam->UpdateScene();
     }
 
     // Update requested AOV bindings
@@ -333,7 +361,8 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     /* The light mix turned on or off, or a light group added or renamed while it is on (an edit,
      * which restarts the render anyway). */
     const bool lightMixChanged = _renderParam->lightMixChanged.exchange(false) ||
-                                 ((_renderParam->sceneChanged || scene->need_reset()) &&
+                                 ((_renderParam->sceneChanged || syncReset ||
+                                   scene->need_reset()) &&
                                   _renderParam->LightMixGroupsChanged());
     if (_renderParam->GetAovBindings() != aovBindings ||
         _renderParam->finalAovs != _renderParam->syncedFinalAovs ||
@@ -421,19 +450,20 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
        * adds the light group passes to it. */
       // From the render index: the scene's light state lags one reset behind
       const HdCyclesSceneIndexObserver *observer = renderDelegate->GetSceneIndexObserver();
-      const bool hasDomeLight = !GetRenderIndex()
-                                     ->GetSprimSubtree(HdPrimTypeTokens->domeLight,
-                                                       SdfPath::AbsoluteRootPath())
-                                     .empty() ||
-                                (observer &&
-                                 !observer->GetPaths(HdPrimTypeTokens->domeLight).empty());
+      if (syncLock) {
+        _hasDomeLight = !GetRenderIndex()
+                             ->GetSprimSubtree(HdPrimTypeTokens->domeLight,
+                                               SdfPath::AbsoluteRootPath())
+                             .empty() ||
+                        (observer && !observer->GetPaths(HdPrimTypeTokens->domeLight).empty());
+      }
       const bool hasDepthAov = std::any_of(
           aovBindings.begin(), aovBindings.end(), [](const HdRenderPassAovBinding &aovBinding) {
             return aovBinding.aovName == HdAovTokens->depth && aovBinding.renderBuffer;
           });
       HdRenderPassAovBinding displayAovBinding;
       if (!aovBindings.empty() && aovBindings.front().aovName == HdAovTokens->color &&
-          aovBindings.front().renderBuffer && !hasDomeLight && !hasDepthAov && !hasRegion &&
+          aovBindings.front().renderBuffer && !_hasDomeLight && !hasDepthAov && !hasRegion &&
           !focus && !_renderParam->lightMixActive)
       {
         displayAovBinding = aovBindings.front();
@@ -568,6 +598,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       }
       camera->ApplyCameraSettings(_renderParam, scene->camera, windowPolicy, aspectRatio);
       exposureScale = camera->GetExposureScale();
+      if (camera->UseLensShaderChanged(GetRenderIndex()->GetTerminalSceneIndex())) {
+        _renderParam->DeferSync(camera->GetId(), HdPrimTypeTokens->camera);
+      }
     }
     else {
       HdCyclesCamera::ApplyCameraSettings(_renderParam,
@@ -594,8 +627,13 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     /* OptiX temporal denoising and DLSS in final renders: the frame whose result the denoiser
      * keeps for the next one. With motion blur the motion vectors come from the shutter. */
     const bool dlssFinal = _renderParam->UseDlssFinal();
-    scene->integrator->denoise_temporal = _renderParam->UseTemporalDenoise() || dlssFinal;
-    scene->integrator->denoise_frame = int(_renderParam->temporalDenoiseFrame);
+    /* Not with DLSS Super Resolution: it upscales the image of OptiX, temporal only when asked. */
+    scene->integrator->denoise_temporal = _renderParam->UseTemporalDenoise() ||
+                                          (dlssFinal && scene->integrator->get_denoiser_type() ==
+                                                            DENOISER_DLSS);
+    scene->integrator->denoise_frame = _renderParam->temporalDenoiseBetweenFrames ?
+                                           INT_MIN :
+                                           int(_renderParam->temporalDenoiseFrame);
     /* DLSS upscaling a final render: every sample of a frame at one sub-pixel offset, which
      * moves from frame to frame (Halton, 8 x factor^2 phases as NVIDIA advises) so DLSS gathers
      * the detail of the full resolution over the sequence. From the frame number, so a frame
@@ -606,7 +644,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       const bool jitter = dlssFinal && factor != 1.0f;
       if (jitter) {
         const int64_t phases = int64_t(std::ceil(8.0f * factor * factor));
-        const int frame = integrator->denoise_frame == INT_MIN ? 0 : integrator->denoise_frame;
+        const int frame = _renderParam->temporalDenoiseFrame == INT_MIN ?
+                              0 :
+                              int(_renderParam->temporalDenoiseFrame);
         /* Same convention as the viewport's: the pixel centre is at +0.5. */
         const float2 offset = HaltonPoint(unsigned(1 + (frame % phases + phases) % phases)) -
                               make_float2(0.5f, 0.5f);
@@ -684,6 +724,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
                                       _renderParam->ClearLightMixScene())
     {
       renderDelegate->ResyncLights();
+      _renderParam->ResyncWorldMaterials();
     }
 
     // Reset session if the session, scene, camera or AOV bindings changed. The session thread may
@@ -708,9 +749,16 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     }
     /* The light mix on or off also from the Cycles Light Mixer panel, which bumps no settings
      * version. */
-    const bool reset = needReset || sceneChanged ||
-                       settingsVersion != _lastSettingsVersion || displayChanged ||
-                       framing.dataWindow != _lastDataWindow || lightMixChanged;
+    bool reset = needReset || sceneChanged || settingsVersion != _lastSettingsVersion ||
+                 displayChanged || framing.dataWindow != _lastDataWindow || lightMixChanged;
+    if (syncReset && !reset) {
+      /* The session thread already renders the synced scene: the steps of a reset below that
+       * follow a sync, which reset once more only when culling or the headlight change objects. */
+      _renderParam->CullObjects(scene);
+      _renderParam->UpdateHeadlight(scene);
+      _renderParam->LightMixSceneRendered();
+      reset = scene->need_reset();
+    }
     if (reset) {
       static const bool debugRestart = TfGetenvBool("HD_CYCLES_DEBUG_RESTART", false);
       if (debugRestart) {
@@ -719,6 +767,14 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       }
       _lastSettingsVersion = settingsVersion;
       _lastDataWindow = framing.dataWindow;
+
+      /* HD_CYCLES_TIMING_LOCK: how long the render went on after a sync changed the scene. */
+      static const bool timeLock = TfGetenvBool("HD_CYCLES_TIMING_LOCK", false);
+      if (timeLock && _renderParam->sceneChangedTime != 0.0) {
+        printf("hdCycles timing: reset %.3f ms after the sync changed the scene\n",
+               (time_dt() - _renderParam->sceneChangedTime) * 1000.0);
+      }
+      _renderParam->sceneChangedTime = 0.0;
 
       /* Simplify's Camera and Distance Culling for this camera, again after every sync, which
        * may move objects or change their visibility. Culling only changes when the camera, the
@@ -761,6 +817,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         _renderParam->UpdateCheckpoint(renderDelegate->GetCheckpointSettings());
       }
       session->reset(session->params, buffer_params);
+      if (_renderParam->IsViewport()) {
+        _renderParam->syncResetBuffer = buffer_params;
+      }
       // Background sessions do not restart the clock at a reset (total time per husk frame)
       if (session->params.background) {
         session->progress.set_start_time();

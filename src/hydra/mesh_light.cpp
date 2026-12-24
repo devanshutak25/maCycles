@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/mesh_light.h"
+#include "hydra/color_space.h"
+#include "hydra/light.h"
 #include "hydra/material.h"
 #include "hydra/session.h"
+#include "hydra/triangulate.h"
 #include "hydra/util.h"
 #include "kernel/types.h"
 #include "scene/geometry.h"
@@ -40,8 +43,6 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
     ((childName, "__cyclesGeometryLight"))
     (noMaterialResponse)
-    ((lightgroup, "inputs:cycles:light:lightgroup"))
-    ((karmaLpeTag, "inputs:karma:light:lpetag"))
     ((useMis, "inputs:cycles:light:use_mis"))
     (kma)
     (KMAskyDomeLight)
@@ -200,13 +201,30 @@ float WorldArea(const Geometry *geom, const Transform &tfm, const HdContainerDat
     return 0.5f * len(cross(point(b) - pa, point(c) - pa));
   };
   float area = 0.0f;
+  /* Hole faces and the faces of the control cage are not triangles yet. */
+  const auto addPolygon = [&](const int *corners, const int count) {
+    if (std::any_of(
+            corners, corners + count, [&](const int i) { return i < 0 || size_t(i) >= numVerts; }))
+    {
+      return;
+    }
+    const std::vector<int> triangles = triangulate_polygon(verts, corners, count);
+    for (size_t i = 0; i < triangles.size(); i += 3) {
+      area += triangleArea(
+          corners[triangles[i]], corners[triangles[i + 1]], corners[triangles[i + 2]]);
+    }
+    if (triangles.empty()) {
+      for (int c = 2; c < count; ++c) {
+        area += triangleArea(corners[0], corners[c - 1], corners[c]);
+      }
+    }
+  };
   if (!subdivision) {
     const array<int> &triangles = mesh->get_triangles();
     for (size_t i = 0; i + 2 < triangles.size(); i += 3) {
       area += triangleArea(triangles[i], triangles[i + 1], triangles[i + 2]);
     }
-    /* The triangulation left the hole faces out: add them, a fan per face (the points are the
-     * mesh vertices). */
+    /* The triangulation left the hole faces out: add them (the points are the mesh vertices). */
     const HdMeshTopologySchema topo = HdMeshSchema::GetFromParent(primDs).GetTopology();
     const auto holesDs = topo.GetHoleIndices();
     const VtIntArray holes = holesDs ? holesDs->GetTypedValue(0.0f) : VtIntArray();
@@ -226,22 +244,16 @@ float WorldArea(const Geometry *geom, const Transform &tfm, const HdContainerDat
       if (f < 0 || size_t(f) >= counts.size()) {
         continue;
       }
-      for (size_t c = start[f] + 2; c < start[f + 1]; ++c) {
-        area += triangleArea(indices[start[f]], indices[c - 1], indices[c]);
-      }
+      addPolygon(indices.cdata() + start[f], std::max(0, counts[f]));
     }
     return area;
   }
-  /* The control cage of subdivision meshes, a fan per face. Hole faces count too: Karma
-   * normalizes by the area with the holes, so a hole does not brighten the rest of the light. */
+  /* The control cage of subdivision meshes. Hole faces count too: Karma normalizes by
+   * the area with the holes, so a hole does not brighten the rest of the light. */
   const array<int> &corners = mesh->get_subd_face_corners();
   for (size_t f = 0; f < mesh->get_num_subd_faces(); ++f) {
     const Mesh::SubdFace face = mesh->get_subd_face(f);
-    for (int c = 2; c < face.num_corners; ++c) {
-      area += triangleArea(corners[face.start_corner],
-                           corners[face.start_corner + c - 1],
-                           corners[face.start_corner + c]);
-    }
+    addPolygon(corners.data() + face.start_corner, face.num_corners);
   }
   return area;
 }
@@ -406,17 +418,18 @@ bool HdCyclesGeometryLight::Sync(HdCyclesSession *session,
                                  const SdfPath &id,
                                  const HdContainerDataSourceHandle &primDs,
                                  Geometry *geom,
-                                 const std::vector<Object *> &instances)
+                                 const std::vector<Object *> &instances,
+                                 const HdCyclesObjectSettings &settings)
 {
   /* The child light also has the light link categories (HdCyclesGeometryLightSceneIndex). */
   HdContainerDataSourceHandle lightDs = LightContainer(primDs);
   if (lightDs) {
+    const HdContainerDataSourceHandle childPrimDs =
+        GetPrim(sceneDelegate, id.AppendChild(_tokens->childName)).dataSource;
     if (HdContainerDataSourceHandle childDs =
-            HdLightSchema::GetFromParent(
-                GetPrim(sceneDelegate, id.AppendChild(_tokens->childName)).dataSource)
-                .GetContainer())
+            HdLightSchema::GetFromParent(childPrimDs).GetContainer())
     {
-      lightDs = std::move(childDs);
+      lightDs = SceneLinearLight(childPrimDs, childDs);
     }
   }
 
@@ -443,16 +456,14 @@ bool HdCyclesGeometryLight::Sync(HdCyclesSession *session,
       session->SetLightLinks(id.GetString(), TfToken(), TfToken());
     }
   }
+  /* Light filters like a cylinder light's, in the emission shader. */
+  HdCyclesLightFilters filters;
   if (isLight) {
     session->SetLightLinks(id.GetString(),
                            GetTypedValue<TfToken>(lightDs, HdTokens->lightLink, TfToken()),
                            GetTypedValue<TfToken>(lightDs, HdTokens->shadowLink, TfToken()));
-    if (!_warnedFilters && !LightFilterPaths(lightDs).empty()) {
-      _warnedFilters = true;
-      TF_WARN("Geometry light %s: light filters of geometry lights are not supported, ignored",
-              id.GetText());
-    }
   }
+  filters.Sync(session, sceneDelegate, id, HdPrimTypeTokens->meshLight, lightDs);
 
   /* The materials of the geometry, as set before the light shader replaced them. */
   array<Node *> shaders = geom->get_used_shaders();
@@ -473,13 +484,17 @@ bool HdCyclesGeometryLight::Sync(HdCyclesSession *session,
   const TfToken mode = GetTypedValue<TfToken>(lightDs, HdTokens->materialSyncMode, TfToken());
   const bool emit = isLight && !geom->is_volume() &&
                     (mode == _tokens->noMaterialResponse || !hasMaterial);
+  if (!emit && !filters.IsEmpty() && !_warnedFilters) {
+    _warnedFilters = true;
+    TF_WARN(
+        "Geometry light %s: light filters apply only when the light emits instead of the "
+        "material (Material Sync Mode No Material Response), ignored",
+        id.GetText());
+  }
 
   if (emit) {
     /* Radiance like the other USD lights. */
-    const GfVec3f color = GetTypedValue<GfVec3f>(lightDs, HdLightTokens->color, GfVec3f(1.0f));
-    float3 strength = make_float3(color[0], color[1], color[2]) *
-                      exp2f(GetTypedValue<float>(lightDs, HdLightTokens->exposure, 0.0f)) *
-                      GetTypedValue<float>(lightDs, HdLightTokens->intensity, 1.0f);
+    float3 strength = LightRadiance(lightDs, scene);
     if (GetTypedValue<bool>(lightDs, HdLightTokens->normalize, false)) {
       /* shortcut: all instances are normalized by the area of the first one (the shader is
        * shared), give scaled instances shaders of their own if needed. Curves and points are not
@@ -494,40 +509,34 @@ bool HdCyclesGeometryLight::Sync(HdCyclesSession *session,
         strength /= area;
       }
     }
-    const float temperature =
-        GetTypedValue<bool>(lightDs, HdLightTokens->enableColorTemperature, false) ?
-            GetTypedValue<float>(lightDs, HdLightTokens->colorTemperature, 6500.0f) :
-            0.0f;
+    /* After the normalization, unlike the other lights: as Karma does for geometry lights. */
+    strength = filters.ApplyColor(strength);
     const bool useMis = GetTypedValue<bool>(lightDs, _tokens->useMis, true);
-    const float key[5] = {strength.x, strength.y, strength.z, temperature, useMis ? 1.0f : 0.0f};
+    const float key[4] = {strength.x, strength.y, strength.z, useMis ? 1.0f : 0.0f};
 
     if (!_shader) {
       _shader = scene->create_node<Shader>();
       _shader->name = id.GetString();
     }
+    /* shortcut: a light with filters rebuilds its shader on every sync (filters have no key). */
     if (!std::equal(std::begin(key), std::end(key), std::begin(_key)) ||
-        _aovs != session->GetPrimvarAovs())
+        _aovs != session->GetPrimvarAovs() || _aovPasses != session->GetAovPassLayout() ||
+        !filters.IsEmpty() || _hadFilters)
     {
+      _hadFilters = !filters.IsEmpty();
       std::copy(std::begin(key), std::end(key), std::begin(_key));
       _aovs = session->GetPrimvarAovs();
+      _aovPasses = session->GetAovPassLayout();
       unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
       EmissionNode *emission = graph->create_node<EmissionNode>();
       emission->set_color(strength);
       emission->set_strength(1.0f);
-      if (temperature > 0.0f) {
-        /* Color Temperature multiplies the color, like the other lights. */
-        BlackbodyNode *blackbody = graph->create_node<BlackbodyNode>();
-        blackbody->set_temperature(temperature);
-        VectorMathNode *multiply = graph->create_node<VectorMathNode>();
-        multiply->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
-        multiply->set_vector2(strength);
-        graph->connect(blackbody->output("Color"), multiply->input("Vector1"));
-        graph->connect(multiply->output("Vector"), emission->input("Color"));
-      }
+      filters.BuildNodes(graph.get(), emission, lightDs);
       graph->connect(emission->output("Emission"), graph->output()->input("Surface"));
-      /* The ID, primvar and geometry AOVs, like every material writes them. */
-      HdCyclesMaterial::AddIdAOVs(graph.get());
-      HdCyclesMaterial::AddPrimvarAOVs(graph.get(), _aovs);
+      HdCyclesMaterial::FinishGraph(graph.get(),
+                                    *session,
+                                    HdCyclesMaterial::GraphRole::SURFACE_WITHOUT_OUTLINE,
+                                    KarmaFakeCaustics());
       _shader->set_emission_sampling_method(useMis ? EMISSION_SAMPLING_AUTO :
                                                      EMISSION_SAMPLING_NONE);
       _shader->set_graph(std::move(graph));
@@ -550,26 +559,19 @@ bool HdCyclesGeometryLight::Sync(HdCyclesSession *session,
   }
 
   /* The light's light group (Cycles tab of the light) over the object's; Karma's LPE tag of the
-   * light only when the object has no Cycles light group (a Cycles group beats a Karma tag). */
-  std::string lightgroup = isLight ? GetTypedValue<std::string>(
-                                         lightDs, _tokens->lightgroup, std::string()) :
-                                     std::string();
-  if (isLight && lightgroup.empty()) {
-    const VtValue objectGroup = ReadPrimvar(HdPrimvarsSchema::GetFromParent(primDs),
-                                            TfToken("cycles:object:lightgroup"));
-    const std::string group = objectGroup.IsHolding<VtStringArray>() &&
-                                      !objectGroup.UncheckedGet<VtStringArray>().empty() ?
-                                  objectGroup.UncheckedGet<VtStringArray>()[0] :
-                                  VtValue::Cast<std::string>(objectGroup).GetWithDefault(
-                                      std::string());
-    if (group.empty()) {
-      lightgroup = GetKarmaLightValue<std::string>(lightDs, _tokens->karmaLpeTag, std::string());
-    }
-  }
+   * light only when the object or the instance has no Cycles light group (a Cycles group beats a
+   * Karma tag). An empty group is none here, unlike on other objects. */
+  static const TfToken objectGroup("cycles:object:lightgroup");
+  bool useTag = false;
+  const std::string lightgroup = isLight ? LightGroupName(lightDs, &useTag) : std::string();
   const bool restoreObjectSettings = lightgroup.empty() && _lightGroup;
   if (!lightgroup.empty()) {
-    for (Object *instance : instances) {
-      instance->set_lightgroup(ustring(lightgroup));
+    for (size_t i = 0; i < instances.size(); ++i) {
+      const std::string group = useTag ?
+                                    VtValue::Cast<std::string>(settings.GetCycles(objectGroup, i))
+                                        .GetWithDefault(std::string()) :
+                                    std::string();
+      instances[i]->set_lightgroup(ustring(group.empty() ? lightgroup : group));
     }
   }
   _lightGroup = !lightgroup.empty();
@@ -585,6 +587,9 @@ void HdCyclesGeometryLight::Finalize(HdCyclesSession *session, const bool keepNo
   }
   if (_shader && !keepNodes) {
     session->DeleteNode(_shader);
+    /* Cycles keeps deleted shaders: without its name, FindMaterialShader() does not find it for a
+     * material created later at this path (as in HdCyclesMaterial::Finalize). */
+    _shader->name = ustring();
   }
   _shader = nullptr;
   _materialShaders.clear();

@@ -23,6 +23,7 @@
 #include <vector>
 
 PXR_NAMESPACE_OPEN_SCOPE
+class HdRenderIndex;
 class HdSceneDelegate;
 class SdfPath;
 class TfToken;
@@ -98,6 +99,9 @@ T GetKarmaLightValue(const PXR_NS::HdContainerDataSourceHandle &light,
   return GetTypedValue<T>(light, old, GetTypedValue<T>(light, name, fallback));
 }
 
+/* Whether the value changes over these motion times. Not without a value or times. */
+bool MovesOver(const PXR_NS::HdSampledDataSourceHandle &ds, const std::vector<float> &times);
+
 /* Sample a typed data source over the shutter into `out`. */
 template<typename T, unsigned int Capacity>
 void SampleTyped(const typename PXR_NS::HdTypedSampledDataSource<T>::Handle &ds,
@@ -124,6 +128,10 @@ void SampleTyped(const typename PXR_NS::HdTypedSampledDataSource<T>::Handle &ds,
     out->values[i] = ds->GetTypedValue(times[i]);
   }
 }
+
+/* Frames per second of the scene globals (Houdini's frame rate or the stage's time codes per
+ * second), which velocities and ages in seconds use. 24 when missing or not positive. */
+double GetFrameRate(const PXR_NS::HdRenderIndex &renderIndex);
 
 /* Read a primvar's value at shutter offset 0. */
 PXR_NS::VtValue ReadPrimvar(const PXR_NS::HdPrimvarsSchema &primvars, const PXR_NS::TfToken &name);
@@ -225,10 +233,23 @@ void ApplyPrimvars(CCL_NS::AttributeSet &attributes,
 float HdCyclesLightMultiplier(const PXR_NS::HdContainerDataSourceHandle &light,
                               const PXR_NS::TfToken &name);
 
-/* Ray visibility of a light from USD's diffuse and specular multipliers: a multiplier of 0 turns
- * off the diffuse or glossy rays. Used by cylinder lights (emissive meshes, no multipliers);
- * Cycles lights also scale by other values (HdCyclesLight::Sync). */
-unsigned int LightMultiplierVisibility(const PXR_NS::HdContainerDataSourceHandle &light);
+/* Radiance of a light before its filters, its size and its shape: color times 2^exposure times
+ * intensity. With `temperature`, also times the color temperature, for lights that have no
+ * Blackbody node for it. The defaults for a null container. Called with the scene locked. */
+CCL_NS::float3 LightRadiance(const PXR_NS::HdContainerDataSourceHandle &light,
+                             CCL_NS::Scene *scene,
+                             bool temperature = true);
+
+/* Ray visibility of a light: Cycles' ray settings of the light ("inputs:cycles:light:visible_*"),
+ * else Karma's light Contributions for diffuse, glossy, transmission and volume scatter rays, and
+ * for the camera USD's visibleInPrimaryRay, then Karma's Render Light Geometry, then `camera`. */
+unsigned int LightRayVisibility(const PXR_NS::HdContainerDataSourceHandle &light,
+                                bool camera = false);
+
+/* The Cycles light group of a light, else Karma's LPE tag (`isTag` true, also when that is empty):
+ * light path expressions name tags as light groups. */
+std::string LightGroupName(const PXR_NS::HdContainerDataSourceHandle &light,
+                           bool *isTag = nullptr);
 
 /* Shadow color of a light for the kernel (Object Shadow Color) from UsdLux shadow:color, black
  * being a regular shadow. With shadow:enable off: white, which is exactly no shadow (also with
@@ -260,11 +281,9 @@ inline int KarmaDielectricPriority(const int priority)
   return std::max(1, 1000 - priority);
 }
 
-/* Cycles color space of an image from its USD color space (colorSpace metadata, UsdUVTexture's
- * sourceColorSpace): empty and "auto" are automatic detection, which reads 8-bit images as sRGB,
- * "sRGB" is also automatic for byte images and Cycles' builtin sRGB for float images, "raw" is
- * data, other names are OCIO color spaces. */
-CCL_NS::ustring UsdImageColorSpace(const std::string &colorSpace);
+/* The .rat file or op: path that ResolveImageFile() made `filename` from, else `filename`: file
+ * rules and formats go by the name in the scene. */
+std::string ImageFileSource(const std::string &filename);
 
 /* Karma's Velocity Blur (karma:object:vblur, karma:object:instance_vblur): 0 none, 1 velocity,
  * 2 acceleration blur, from the menu index (geometry settings) or its label (render settings);
@@ -301,21 +320,18 @@ float KarmaWidthScale(const PXR_NS::HdPrimvarsSchema &primvars);
  * without a Cycles counterpart, when it is not at Karma's default: Cull Backface
  * (karma:object:cull_backface). Thinwall at Refract Limit
  * (karma:object:thinwallatrefractlimit) warns when authored on a prim, Cycles' being a render
- * setting. Other settings are ignored. */
-void WarnUnsupportedKarmaSetting(const PXR_NS::TfToken &name,
+ * setting. Other settings are ignored. Returns whether the value is such a setting. */
+bool WarnUnsupportedKarmaSetting(const PXR_NS::TfToken &name,
                                  const PXR_NS::VtValue &value,
                                  const PXR_NS::SdfPath &id = PXR_NS::SdfPath());
+/* The settings it warns about, which change no object. */
+bool IsUnsupportedKarmaSetting(const PXR_NS::TfToken &name);
 
 /* Cycles trace set bits (Object::trace_set_membership, trace_set_mask of the AO, Bevel and Raycast
  * nodes) of Karma trace set names: a string, token or array of them, each a list separated by
  * spaces or commas. Each new name takes the next bit, "*" and no name are 0 (no set). Past 31
  * names the others are ignored, warned once. */
 unsigned int KarmaTraceSetBits(const PXR_NS::VtValue &names);
-
-/* Diffuse, glossy, transmission and volume scatter ray visibility of a light from Karma's light
- * Contributions ("inputs:karma:light:contribs", components diffuse, reflect, coat, refract,
- * volume, sss in a Render Visibility pattern). All of them when it is not authored. */
-unsigned int KarmaLightContributions(const PXR_NS::HdContainerDataSourceHandle &light);
 
 /* A file inside a USDZ package (the resolved path of a packaged texture or IES profile,
  * "scene.usdz[maps/a.exr]"), which OpenImageIO cannot open: the file read through the asset
@@ -324,5 +340,9 @@ unsigned int KarmaLightContributions(const PXR_NS::HdContainerDataSourceHandle &
  * pattern of the copies. Other file names, and files that fail to read, are returned as they
  * are. Thread safe. */
 std::string ResolvePackagedFile(const std::string &filename);
+
+/* An image file as OpenImageIO can open it: ResolvePackagedFile(), then ResolveHoudiniImage()
+ * (houdini_image.h) in builds with Houdini's image library. Thread safe. */
+std::string ResolveImageFile(const std::string &filename);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

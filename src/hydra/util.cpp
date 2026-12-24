@@ -4,14 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/util.h"
+#ifdef WITH_HOUDINI_IMAGES
+#  include "hydra/houdini_image.h"
+#endif
 #include "hydra/material.h"
 #include "hydra/maya_scene_index.h"
 #include "hydra/si_observer.h"
+#include "kernel/svm/math_util.h"
 #include "kernel/types.h"
 #include "scene/attribute.h"
 #include "scene/geometry.h"
 #include "scene/object.h"
-#include "util/colorspace.h"
+#include "scene/scene.h"
+#include "scene/shader.h"
 #include "util/md5.h"
 
 #include <pxr/base/arch/fileSystem.h>
@@ -28,6 +33,7 @@
 #include <pxr/imaging/hd/primvarSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
+#include <pxr/imaging/hd/sceneGlobalsSchema.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/usd/ar/asset.h>
 #include <pxr/usd/ar/packageUtils.h>
@@ -40,7 +46,6 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -69,6 +74,22 @@ HdSceneIndexPrim GetPrim(HdSceneDelegate *delegate, const SdfPath &id)
     return {};
   }
   return si->GetPrim(id);
+}
+
+bool MovesOver(const HdSampledDataSourceHandle &ds, const std::vector<float> &times)
+{
+  std::vector<float> sampleTimes;
+  return ds && !times.empty() &&
+         ds->GetContributingSampleTimesForInterval(times.front(), times.back(), &sampleTimes);
+}
+
+double GetFrameRate(const HdRenderIndex &renderIndex)
+{
+  const HdDoubleDataSourceHandle ds = HdSceneGlobalsSchema::GetFromSceneIndex(
+                                          renderIndex.GetTerminalSceneIndex())
+                                          .GetTimeCodesPerSecond();
+  const double fps = ds ? ds->GetTypedValue(0.0f) : 0.0;
+  return fps > 0.0 ? fps : 24.0;
 }
 
 VtValue ReadPrimvar(const HdPrimvarsSchema &primvars, const TfToken &name)
@@ -550,16 +571,22 @@ float HdCyclesLightMultiplier(const HdContainerDataSourceHandle &light, const Tf
   return GetTypedValue<float>(light, name, 1.0f);
 }
 
-unsigned int LightMultiplierVisibility(const HdContainerDataSourceHandle &light)
+float3 LightRadiance(const HdContainerDataSourceHandle &light,
+                     Scene *scene,
+                     const bool temperature)
 {
-  unsigned int visibility = PATH_RAY_VISIBILITY_ALL;
-  if (HdCyclesLightMultiplier(light, HdLightTokens->diffuse) == 0.0f) {
-    visibility &= ~PATH_RAY_VISIBILITY_DIFFUSE;
+  const GfVec3f color = GetTypedValue<GfVec3f>(light, HdLightTokens->color, GfVec3f(1.0f));
+  float3 radiance = make_float3(color[0], color[1], color[2]);
+  radiance *= exp2f(GetTypedValue<float>(light, HdLightTokens->exposure, 0.0f));
+  radiance *= GetTypedValue<float>(light, HdLightTokens->intensity, 1.0f);
+  if (temperature && GetTypedValue<bool>(light, HdLightTokens->enableColorTemperature, false)) {
+    const float kelvin = GetTypedValue<float>(light, HdLightTokens->colorTemperature, 6500.0f);
+    /* As BlackbodyNode::constant_fold. */
+    radiance *= max(
+        scene->shader_manager->rec709_to_scene_linear(svm_math_blackbody_color_rec709(kelvin)),
+        zero_float3());
   }
-  if (HdCyclesLightMultiplier(light, HdLightTokens->specular) == 0.0f) {
-    visibility &= ~PATH_RAY_VISIBILITY_GLOSSY;
-  }
-  return visibility;
+  return radiance;
 }
 
 float3 LightShadowColor(const HdContainerDataSourceHandle &light,
@@ -644,57 +671,6 @@ static bool KarmaRayVisible(const std::string &pattern, const std::string &ray)
     start = bar + 1;
   }
   return false;
-}
-
-ustring UsdImageColorSpace(const std::string &colorSpace)
-{
-  if (colorSpace.empty() || colorSpace == "auto") {
-    return u_colorspace_auto;
-  }
-  /* Cycles' builtin sRGB transform (__builtin_srgb, not an OCIO color space) for float images,
-   * which automatic detection reads as linear. Byte images keep automatic detection. */
-  if (colorSpace == "sRGB") {
-    return u_colorspace_srgb_float;
-  }
-  if (colorSpace == "raw" || colorSpace == "identity") {
-    return u_colorspace_data;
-  }
-  /* USD's standard names (UsdColorSpaceAPI): aliases in Houdini's configurations, Cycles' own
-   * spaces in configurations without them (else OpenColorIO reads them as scene linear). */
-  if (!ColorSpaceManager::colorspace_exists(colorSpace.c_str())) {
-    if (colorSpace == "srgb_rec709_scene") {
-      return u_colorspace_srgb;
-    }
-    if (colorSpace == "unknown") {
-      return u_colorspace_auto;
-    }
-    if (colorSpace == "lin_rec709_scene") {
-      /* No conversion: right only when scene linear is Rec.709. */
-      if (std::string(ColorSpaceManager::get_scene_linear_interop_id()) != colorSpace) {
-        static std::once_flag warned;
-        std::call_once(warned, [] {
-          TF_WARN("Image color space lin_rec709_scene is not in the OpenColorIO configuration, "
-                  "whose scene linear is not Rec.709: read as scene linear");
-        });
-      }
-      return u_colorspace_scene_linear;
-    }
-    if (colorSpace == "lin_ap1_scene" && ColorSpaceManager::colorspace_exists("ACEScg")) {
-      return ustring("ACEScg");
-    }
-    /* The other standard names (lin_ap0_scene, g22_rec709_scene, ...), once per name. */
-    if (colorSpace.size() > 6 && colorSpace.compare(colorSpace.size() - 6, 6, "_scene") == 0) {
-      static std::mutex mutex;
-      static std::set<std::string> warned;
-      const std::lock_guard lock(mutex);
-      if (warned.insert(colorSpace).second) {
-        TF_WARN("Image color space %s is not in the OpenColorIO configuration: read as scene "
-                "linear",
-                colorSpace.c_str());
-      }
-    }
-  }
-  return ustring(colorSpace);
 }
 
 unsigned int KarmaRenderVisibility(const std::string &pattern)
@@ -793,21 +769,39 @@ float KarmaWidthScale(const HdPrimvarsSchema &primvars)
       VtValue::Cast<float>(ReadPrimvar(primvars, widthScale)).GetWithDefault(1.0f), 0.0f);
 }
 
-void WarnUnsupportedKarmaSetting(const TfToken &name, const VtValue &value, const SdfPath &id)
+static const TfToken &KarmaCullBackface()
 {
-  static const TfToken cullBackface("karma:object:cull_backface");
-  static const TfToken thinWall("karma:object:thinwallatrefractlimit");
-  if (name == cullBackface &&
-           KarmaMenuIndex(value, {"Off", "Cull Backface", "Cull Frontface"}) > 0)
+  static const TfToken name("karma:object:cull_backface");
+  return name;
+}
+
+static const TfToken &KarmaThinWallAtLimit()
+{
+  static const TfToken name("karma:object:thinwallatrefractlimit");
+  return name;
+}
+
+bool IsUnsupportedKarmaSetting(const TfToken &name)
+{
+  return name == KarmaCullBackface() || name == KarmaThinWallAtLimit();
+}
+
+bool WarnUnsupportedKarmaSetting(const TfToken &name, const VtValue &value, const SdfPath &id)
+{
+  if (name == KarmaCullBackface() &&
+      KarmaMenuIndex(value, {"Off", "Cull Backface", "Cull Frontface"}) > 0)
   {
     KarmaObjectWarning(id, "cull_backface", "Karma Cull Backface is not supported: ignored");
+    return true;
   }
-  else if (name == thinWall && !value.IsEmpty() && !id.IsEmpty()) {
+  if (name == KarmaThinWallAtLimit() && !value.IsEmpty() && !id.IsEmpty()) {
     KarmaObjectWarning(id,
                        "thinwallatrefractlimit",
                        "Karma Thinwall at Refract Limit per object is not supported: the render "
                        "setting applies to all objects");
+    return true;
   }
+  return false;
 }
 
 unsigned int KarmaTraceSetBits(const VtValue &names)
@@ -856,7 +850,10 @@ unsigned int KarmaTraceSetBits(const VtValue &names)
   return mask;
 }
 
-unsigned int KarmaLightContributions(const HdContainerDataSourceHandle &light)
+/* Diffuse, glossy, transmission and volume scatter ray visibility of a light from Karma's light
+ * Contributions ("inputs:karma:light:contribs", components diffuse, reflect, coat, refract,
+ * volume, sss in a Render Visibility pattern). All of them when it is not authored. */
+static unsigned int KarmaLightContributions(const HdContainerDataSourceHandle &light)
 {
   static const TfToken contribs("inputs:karma:light:contribs");
   const std::string pattern = GetKarmaLightValue<std::string>(light, contribs, "*");
@@ -875,6 +872,48 @@ unsigned int KarmaLightContributions(const HdContainerDataSourceHandle &light)
     }
   }
   return visibility;
+}
+
+unsigned int LightRayVisibility(const HdContainerDataSourceHandle &light, const bool camera)
+{
+  static const std::pair<TfToken, unsigned int> rays[] = {
+      {TfToken("inputs:cycles:light:visible_diffuse"), PATH_RAY_VISIBILITY_DIFFUSE},
+      {TfToken("inputs:cycles:light:visible_glossy"), PATH_RAY_VISIBILITY_GLOSSY},
+      {TfToken("inputs:cycles:light:visible_transmission"), PATH_RAY_VISIBILITY_TRANSMIT},
+      {TfToken("inputs:cycles:light:visible_volume_scatter"), PATH_RAY_VISIBILITY_VOLUME_SCATTER},
+  };
+  static const TfToken visibleCamera("inputs:cycles:light:visible_camera");
+  static const TfToken visibleInPrimaryRay("visibleInPrimaryRay");
+  static const TfToken renderLightGeo("inputs:karma:light:renderlightgeo");
+
+  unsigned int visibility = PATH_RAY_VISIBILITY_ALL;
+  if (!GetTypedValue<bool>(
+          light,
+          visibleCamera,
+          GetTypedValue<bool>(light,
+                              visibleInPrimaryRay,
+                              GetKarmaLightValue<bool>(light, renderLightGeo, camera))))
+  {
+    visibility &= ~PATH_RAY_VISIBILITY_CAMERA;
+  }
+  const unsigned int karmaRays = KarmaLightContributions(light);
+  for (const auto &[token, ray] : rays) {
+    if (!GetTypedValue<bool>(light, token, (karmaRays & ray) != 0)) {
+      visibility &= ~ray;
+    }
+  }
+  return visibility;
+}
+
+std::string LightGroupName(const HdContainerDataSourceHandle &light, bool *isTag)
+{
+  static const TfToken lightgroup("inputs:cycles:light:lightgroup");
+  static const TfToken lpeTag("inputs:karma:light:lpetag");
+  const std::string group = GetTypedValue<std::string>(light, lightgroup, "");
+  if (isTag) {
+    *isTag = group.empty();
+  }
+  return group.empty() ? GetKarmaLightValue<std::string>(light, lpeTag, "") : group;
 }
 
 /* Write the packaged file at path to destination, unless it is there already. Other threads and
@@ -916,7 +955,7 @@ static bool ExtractPackagedFile(const std::string &path, const std::filesystem::
  * handles these files like any other (color space, UDIM tiles, texture cache, IES and gobo files
  * read by name), and houdini_image.cpp converts the .rat files of a package the same way (from
  * the copy, to its own hdCycles_houdini_images directory). Reload Textures reaches this through
- * HdCyclesMaterial::SetUdimTiles on every shader, so a changed package is copied again there. */
+ * HdCyclesMaterial::ResolveTextures on every shader, which copies a changed package again. */
 std::string ResolvePackagedFile(const std::string &filename)
 {
   /* Source of each copy, so that resolving a copy again (Reload Textures) copies a changed
@@ -996,6 +1035,25 @@ std::string ResolvePackagedFile(const std::string &filename)
   }
   sources[resolved] = source;
   return resolved;
+}
+
+std::string ResolveImageFile(const std::string &filename)
+{
+  const std::string file = ResolvePackagedFile(filename);
+#ifdef WITH_HOUDINI_IMAGES
+  return HdCycles::ResolveHoudiniImage(file);
+#else
+  return file;
+#endif
+}
+
+std::string ImageFileSource(const std::string &filename)
+{
+#ifdef WITH_HOUDINI_IMAGES
+  return HdCycles::HoudiniImageSource(filename);
+#else
+  return filename;
+#endif
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

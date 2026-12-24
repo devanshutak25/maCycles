@@ -30,11 +30,23 @@ set(SRC
   integrator_adaptive_sampling_test.cpp
   integrator_render_scheduler_test.cpp
   integrator_tile_test.cpp
+  device_cuda_kernel_test.cpp
+  device_gpu_memory_test.cpp
+  device_multi_test.cpp
+  hydra_deep_samples_test.cpp
+  hydra_int_pixel_test.cpp
+  hydra_mesh_attributes_test.cpp
+  hydra_triangulate_test.cpp
   kernel_camera_projection_test.cpp
+  kernel_light_candidate_test.cpp
+  kernel_microfacet_glint_test.cpp
   kernel_shadow_catcher_split_test.cpp
   render_graph_finalize_test.cpp
+  scene_light_emission_test.cpp
+  scene_light_tree_test.cpp
   scene_mesh_test.cpp
   session_buffers_test.cpp
+  session_tile_test.cpp
   util_aligned_malloc_test.cpp
   util_boundbox_test.cpp
   util_cache_limiter_test.cpp

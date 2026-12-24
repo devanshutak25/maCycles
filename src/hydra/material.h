@@ -23,7 +23,7 @@
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 class HdCyclesSession;
-struct OutlineSettings;
+struct KarmaFakeCaustics;
 
 /* A material translation warning (MaterialX, Karma, UsdPreviewSurface, light filters, value
  * conversions): TF_WARN and the Cycles log (which husk prints), once per key (the message by
@@ -74,26 +74,30 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
     return _shader;
   }
 
-  // Write primvars to AOVs, given as (pass name, primvar name)
-  /* AOV outputs of the instanceId and primId object attributes, which every shader writes. */
-  static void AddIdAOVs(CCL_NS::ShaderGraph *graph);
+  /* What a finished graph is used for, which decides its steps. */
+  enum class GraphRole {
+    SURFACE,
+    /* Shaders of lights and relit splats. */
+    SURFACE_WITHOUT_OUTLINE,
+    /* The world: only its files and AOVs, without geometry values. */
+    WORLD,
+  };
+
+  /* Everything a translated graph still needs before Shader::set_graph(): the files of its
+   * textures, the ID and primvar AOVs, fake caustics (`fakeCaustics`: the material's properties)
+   * and outlines of the render settings. Once per graph, which was not compiled yet, with the
+   * scene locked. A shader that is not rebuilt in every sync must be built again when
+   * HdCyclesSession::GetPrimvarAovs() or GetAovPassLayout() change. */
+  static void FinishGraph(CCL_NS::ShaderGraph *graph,
+                          const HdCyclesSession &session,
+                          GraphRole role,
+                          const KarmaFakeCaustics &fakeCaustics);
 
   /* AOV output of Karma's AOV `name` (kma_aov), or nothing when the graph writes it already. */
   static CCL_NS::ShaderNode *AddKarmaAOV(CCL_NS::ShaderGraph *graph, const std::string &name);
 
-  /* The primvar can also be a Karma geometry value (IsGeometryAOV), computed by shader nodes.
-   * World graphs get none of those: background pixels would get the camera ray's values, Karma
-   * writes 0 there. */
-  static void AddPrimvarAOVs(CCL_NS::ShaderGraph *graph,
-                             const std::vector<std::pair<std::string, std::string>> &aovs,
-                             bool world = false);
-
-  /* Outlines on every surface (rm40 M2): an Outline node expanded into the graph, its line in
-   * the outline AOVs and, unless only for the AOVs, over the surface as an emission of the line
-   * color. Not for world and light materials. */
-  static void AddOutline(CCL_NS::ShaderGraph *graph,
-                         const OutlineSettings &settings,
-                         const CCL_NS::Scene *scene);
+  /* The Cycles pass of a primvar AOV: not the AOV name, which a shader AOV can have too. */
+  static std::string GetPrimvarPassName(const std::string &aovName);
 
   /* Karma's ray:hitNg, ray:hitP_camera, ... render var sources, which shaders can compute. */
   static bool IsGeometryAOV(const std::string &sourceName);
@@ -107,8 +111,10 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   /* Corner attribute of meshes with Karma's ray:hituv face parameters. */
   static constexpr const char *kHitUvAttribute = "hdcycles:hituv";
 
-  // Tiles of the image textures with "<UDIM>" in the file name, found on disk
-  static void SetUdimTiles(CCL_NS::ShaderGraph *graph);
+  /* Files of the image and IES nodes as Cycles can open them (files inside USDZ packages,
+   * Houdini's .rat and op: images), and the tiles of <UDIM> and <UVTILE> names, found on disk. Can
+   * run again on the same graph, which reads changed files again (Reload Textures). */
+  static void ResolveTextures(CCL_NS::ShaderGraph *graph);
 
  private:
   struct NodeDesc {

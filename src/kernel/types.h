@@ -192,6 +192,12 @@ enum PathRayVisibilityFlag : uint32_t {
    * NOTE: SHADOW_CATCHER and OSL macros below assume there are no more than 16 visibility bits. */
   PATH_RAY_VISIBILITY_OBJECT_ALL = (PATH_RAY_VISIBILITY_ALL | PATH_RAY_VISIBILITY_RAYCAST),
 
+  /* Rays that composite the depth-peeled Gaussian splats (KernelBVH::gsplat_peel_visibility).
+   * Camera rays and the reflections and refractions of the splats look the same. Diffuse rays stay
+   * stochastic, their blur hides the difference. */
+  PATH_RAY_VISIBILITY_GSPLAT_PEEL = (PATH_RAY_VISIBILITY_CAMERA | PATH_RAY_VISIBILITY_GLOSSY |
+                                     PATH_RAY_VISIBILITY_TRANSMIT),
+
   /* Scene intersection only: hit the depth-peeled Gaussian splats like other splats (a ray inside a
    * volume, whose attenuation the peeled emission would miss). */
   PATH_RAY_VISIBILITY_GSPLAT_NO_PEEL = (1U << 14U),
@@ -475,6 +481,11 @@ enum PassType {
    * bounces after the camera ray (KERNEL_FEATURE_RAY_COUNT). */
   PASS_RAY_COUNT,
   PASS_INDIRECT_RAY_COUNT,
+  /* hdCycles: Cryptomatte of what is seen through refractive and transparent surfaces, with the
+   * slots of PASS_CRYPTOMATTE, divided by the per-pixel sum of the sample weights
+   * (film/cryptomatte_refract.h). */
+  PASS_CRYPTOMATTE_REFRACT,
+  PASS_CRYPTOMATTE_REFRACT_WEIGHT,
   PASS_CATEGORY_DATA_END = 63,
 
   /* Denoising passes */
@@ -486,6 +497,9 @@ enum PassType {
   PASS_DENOISING_BACKWARD_MOTION,
   PASS_DENOISING_SPECULAR_MOTION,
   PASS_DENOISING_SPECULAR_HIT_DISTANCE,
+  /* hdCycles: internal, the light candidates cache (film/light_cache.h). Here because the data
+   * passes are full; nothing reads its bit of denoising_pass_flag. */
+  PASS_LIGHT_CACHE,
   PASS_CATEGORY_DENOISING_END = 95,
 
   PASS_BAKE_PRIMITIVE,
@@ -566,6 +580,11 @@ enum CryptomatteType {
   CRYPT_MATERIAL = (1 << 1),
   CRYPT_ASSET = (1 << 2),
   CRYPT_ACCURATE = (1 << 3),
+  /* hdCycles: options of the refracted Cryptomatte, in KernelFilm::cryptomatte_refract_passes.
+   * External reflections of pass-through surfaces pass too; every sample weighs 1 instead of the
+   * luminance of its throughput. */
+  CRYPT_REFRACT_REFLECT = (1 << 4),
+  CRYPT_REFRACT_FLAT_WEIGHT = (1 << 5),
 };
 
 struct BsdfEval {
@@ -1706,9 +1725,9 @@ struct KernelObject {
   /* Shadow color of a light or geometry light object, black is a regular shadow. */
   float shadow_color[3];
 
-  /* The object's first row and the index of its first record in the objects table. Embree
-   * attaches the object's geometry at ID 2 * first_class, so the IDs stay dense with instance
-   * arrays; a hit maps back to the row with first_row. */
+  /* The object's first row and the index of its first record in the object_records table.
+   * Embree attaches the object's geometry at ID 2 * first_class, so the IDs stay dense with
+   * instance arrays; a hit maps back to the row with first_row. */
   int first_row;
   int first_class;
 };
@@ -1720,7 +1739,7 @@ struct KernelObjectRow {
   Transform tfm;
   Transform itfm;
 
-  /* Index of the row's KernelObject in the objects table. */
+  /* Index of the row's KernelObject in the object_records table. */
   uint klass;
   float random_number;
   /* Offset into object_motion; the step count is KernelObject::num_tfm_steps. */
@@ -1737,7 +1756,7 @@ static_assert_align(KernelObjectRow, 16);
 /* Kernel object accessors, by kernel object id (row). `kernel_object_row()` reads the row record,
  * `kernel_object()` the object record of the row (shared by the rows of an instance array). */
 #define kernel_object_row(object) kernel_data_fetch(object_rows, (object))
-#define kernel_object(object) kernel_data_fetch(objects, kernel_object_row(object).klass)
+#define kernel_object(object) kernel_data_fetch(object_records, kernel_object_row(object).klass)
 
 struct KernelCurve {
   int shader_id;
@@ -1789,6 +1808,9 @@ struct KernelSunLight {
   float eval_fac;
   float pad[3];
 };
+
+/* Cells per side of the light candidates' emission grid of an area light. */
+#define LIGHT_EMISSION_GRID 8
 
 struct KernelLight {
   int type;
@@ -1954,7 +1976,8 @@ struct KernelShader {
   int flags;
   int pass_id;
   int volume_stack_priority;
-  int pad3;
+  /* Refracted Cryptomatte passes through this shader's transmission and transparency. */
+  int cryptomatte_pass_through;
 };
 static_assert_align(KernelShader, 16);
 
@@ -2104,6 +2127,8 @@ enum DeviceKernel : int {
 
   DEVICE_KERNEL_VOLUME_GUIDING_FILTER_X,
   DEVICE_KERNEL_VOLUME_GUIDING_FILTER_Y,
+
+  DEVICE_KERNEL_LIGHT_CACHE_FOLD,
 
   DEVICE_KERNEL_CRYPTOMATTE_POSTPROCESS,
 

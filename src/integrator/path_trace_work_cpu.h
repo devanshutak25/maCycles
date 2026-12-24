@@ -53,6 +53,7 @@ class PathTraceWorkCPU : public PathTraceWork {
   int adaptive_sampling_converge_filter_count_active(const float threshold, bool reset) override;
   void cryptomatte_postproces() override;
   void denoise_volume_guiding_buffers() override;
+  void light_cache_fold() override;
 
 #if defined(WITH_PATH_GUIDING)
   /* Initializes the per-thread guiding kernel data. The function sets the pointers to the
@@ -61,6 +62,7 @@ class PathTraceWorkCPU : public PathTraceWork {
    * VolumeSamplingDistribution). */
   void guiding_init_kernel_globals(void *guiding_field,
                                    void *sample_data_storage,
+                                   void *image_buffer,
                                    const bool train) override;
 
   /* Pushes the collected training data/samples of a path to the global sample storage.

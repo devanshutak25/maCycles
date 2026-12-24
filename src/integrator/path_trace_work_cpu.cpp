@@ -330,6 +330,26 @@ void PathTraceWorkCPU::cryptomatte_postproces()
   });
 }
 
+void PathTraceWorkCPU::light_cache_fold()
+{
+  const int full_x = effective_buffer_params_.full_x;
+  const int full_y = effective_buffer_params_.full_y;
+  const int width = effective_buffer_params_.width;
+  const int height = effective_buffer_params_.height;
+  const int offset = effective_buffer_params_.offset;
+  const int stride = effective_buffer_params_.stride;
+
+  float *render_buffer = buffers_->buffer.data();
+
+  tbb::task_arena local_arena = local_tbb_arena_create(device_);
+  local_arena.execute([&]() {
+    parallel_for(full_y, full_y + height, [&](int y) {
+      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
+      kernels_.light_cache_fold(kernel_globals, render_buffer, y, full_x, width, offset, stride);
+    });
+  });
+}
+
 void PathTraceWorkCPU::denoise_volume_guiding_buffers()
 {
   const int min_x = effective_buffer_params_.full_x;
@@ -374,6 +394,7 @@ void PathTraceWorkCPU::denoise_volume_guiding_buffers()
  * rendering. May be we find a way to call it only once per rendering. */
 void PathTraceWorkCPU::guiding_init_kernel_globals(void *guiding_field,
                                                    void *sample_data_storage,
+                                                   void *image_buffer,
                                                    const bool train)
 {
   /* Linking the global guiding structures (e.g., Field and SampleStorage) to the per-thread
@@ -399,6 +420,13 @@ void PathTraceWorkCPU::guiding_init_kernel_globals(void *guiding_field,
       kg.opgl_volume_sampling_distribution = make_unique<openpgl::cpp::VolumeSamplingDistribution>(
           field);
     }
+#  endif
+
+#  if defined(WITH_GUIDED_RUSSIAN_ROULETTE)
+    kg.opgl_image_buffer = (const openpgl::cpp::util::ImageSpaceGuidingBuffer *)image_buffer;
+    kg.opgl_image_buffer_width = buffers_->params.width;
+#  else
+    (void)image_buffer;
 #  endif
 
     /* Reserve storage for training. */
@@ -463,6 +491,14 @@ void PathTraceWorkCPU::guiding_push_sample_data_to_global_storage(ThreadKernelGl
   size_t num_samples = 0;
   const openpgl::cpp::SampleData *samples = kg->opgl_path_segment_storage->GetSamples(num_samples);
   kg->opgl_sample_data_storage->AddSamples(samples, num_samples);
+#    ifdef OPENPGL_RADIANCE_CACHES
+  /* The radiance caches are Monte-Carlo estimates, so they need the paths that found no light as
+   * well. */
+  size_t num_zero_value_samples = 0;
+  const openpgl::cpp::ZeroValueSampleData *zero_value_samples =
+      kg->opgl_path_segment_storage->GetZeroValueSamples(num_zero_value_samples);
+  kg->opgl_sample_data_storage->AddZeroValueSamples(zero_value_samples, num_zero_value_samples);
+#    endif
 #  endif
 
   /* Clear storage for the current path, to be ready for the next path. */

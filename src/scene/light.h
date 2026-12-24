@@ -11,6 +11,7 @@
 #include "scene/geometry.h"
 
 #include "util/ies.h"
+#include "util/map.h"
 #include "util/thread.h"
 #include "util/types.h"
 #include "util/unique_ptr.h"
@@ -216,6 +217,11 @@ class LightManager {
   /* Need to update background (including multiple importance map) */
   bool need_update_background;
 
+  /* The next update evaluates the emission estimates of textured mesh lights again. Set by
+   * Scene::device_update for a change of what they depend on; an update that only changes lights
+   * keeps them. */
+  bool need_update_triangle_emission = true;
+
   LightManager();
   ~LightManager();
 
@@ -237,6 +243,10 @@ class LightManager {
   /* Check whether there is a background light. */
   bool has_background_light(Scene *scene);
 
+  /* The light tree's emission estimate of a triangle of a mesh light with textured emission, or
+   * -1 for the estimate of its shader. */
+  float get_triangle_emission(const Mesh *mesh, const int prim) const;
+
  protected:
   /* Optimization: disable light which is either unsupported or
    * which doesn't contribute to the scene or which is only used for MIS
@@ -247,6 +257,10 @@ class LightManager {
   void count_lights(KernelIntegrator *kintegrator, const Scene *scene);
 
   void device_update_lights(DeviceScene *dscene, Scene *scene);
+  void device_update_light_emission(Device *device,
+                                    DeviceScene *dscene,
+                                    Scene *scene,
+                                    Progress &progress);
   void device_update_distribution(Device *device,
                                   DeviceScene *dscene,
                                   Scene *scene,
@@ -265,6 +279,10 @@ class LightManager {
                                 Scene *scene,
                                 Progress &progress);
   void device_update_ies(DeviceScene *dscene);
+  void device_update_triangle_emission(Device *device,
+                                       DeviceScene *dscene,
+                                       Scene *scene,
+                                       Progress &progress);
 
   struct IESSlot {
     IESFile ies;
@@ -280,6 +298,9 @@ class LightManager {
 
   /* Parallel sync can set this from multiple threads. */
   std::atomic<uint32_t> update_flags;
+
+  /* Per mesh with textured emission, the emission estimate of each triangle (-1 for none). */
+  unordered_map<const Mesh *, vector<float>> triangle_emission;
 
   /* State kept between light tree builds. */
   unique_ptr<LightTreeState> light_tree_state;

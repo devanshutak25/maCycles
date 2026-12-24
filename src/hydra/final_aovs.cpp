@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/final_aovs.h"
+#include "hydra/session.h"
 
 #include "scene/background.h"
 #include "scene/film.h"
@@ -304,8 +305,7 @@ HdRenderPassAovBindingVector AddFinalAovBindings(const HdRenderPassAovBindingVec
 void FinishFinalAovs(
     const HdCyclesSession *session,
     Scene *scene,
-    const unsigned int version,
-    std::unordered_map<TfToken, std::string, TfToken::HashFunctor> &passNames)
+    const unsigned int version)
 {
   const std::lock_guard<std::mutex> lock(store.mutex);
   if (version == 0) {
@@ -328,9 +328,9 @@ void FinishFinalAovs(
     }
     return nullptr;
   };
-  const auto passName = [&passNames](const std::string &name) {
-    const auto it = passNames.find(TfToken(name));
-    return it != passNames.end() ? it->second : name;
+  const auto passName = [session](const std::string &name) {
+    const std::string &pass = session->GetAovSource(TfToken(name)).pass;
+    return pass.empty() ? name : pass;
   };
 
   for (const std::string &name : ExpandNames(scene, version)) {

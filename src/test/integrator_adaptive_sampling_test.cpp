@@ -101,4 +101,53 @@ TEST(AdaptiveSampling, need_filter)
   EXPECT_EQ(actual_samples_to_filter, expected_samples_to_filter);
 }
 
+TEST(AdaptiveSampling, denoised_error)
+{
+  /* 80 x 25 blocks of 8 x 8 pixels: the 99.9th percentile is the second largest block error. */
+  const int width = 640;
+  const int height = 200;
+  vector<float> half_a(width * height * 4, 0.5f);
+  vector<float> half_b(width * height * 4, 0.5f);
+
+  /* Equal halves have no error. */
+  EXPECT_EQ(adaptive_sampling_denoised_error(half_a.data(), half_b.data(), width, height), 0.0f);
+
+  /* Half the difference of the halves over the intensity (sum of RGB 1.5, above 1). */
+  for (int i = 0; i < width * height; i++) {
+    for (int c = 0; c < 3; c++) {
+      half_a[i * 4 + c] = 0.51f;
+      half_b[i * 4 + c] = 0.49f;
+    }
+  }
+  const float expected = 0.03f / (0.0001f + 1.5f);
+  EXPECT_NEAR(adaptive_sampling_denoised_error(half_a.data(), half_b.data(), width, height),
+              expected,
+              1e-5f);
+
+  /* One noisy block is ignored by the percentile, two are not. */
+  const auto set_block_noisy = [&](const int block_x) {
+    for (int y = 0; y < 8; y++) {
+      for (int x = block_x * 8; x < block_x * 8 + 8; x++) {
+        half_a[(y * width + x) * 4] = 1.5f;
+      }
+    }
+  };
+  set_block_noisy(0);
+  EXPECT_NEAR(adaptive_sampling_denoised_error(half_a.data(), half_b.data(), width, height),
+              expected,
+              1e-5f);
+  set_block_noisy(1);
+  vector<float> block_errors;
+  EXPECT_GT(
+      adaptive_sampling_denoised_error(half_a.data(), half_b.data(), width, height, &block_errors),
+      10.0f * expected);
+
+  /* The error of each block, row by row. */
+  ASSERT_EQ(block_errors.size(), 80 * 25);
+  EXPECT_GT(block_errors[0], 10.0f * expected);
+  EXPECT_GT(block_errors[1], 10.0f * expected);
+  EXPECT_NEAR(block_errors[2], expected, 1e-5f);
+  EXPECT_NEAR(block_errors[80], expected, 1e-5f);
+}
+
 CCL_NAMESPACE_END

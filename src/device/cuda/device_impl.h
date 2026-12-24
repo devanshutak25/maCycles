@@ -9,6 +9,9 @@
 #  include "device/cuda/util.h"
 #  include "device/device.h"
 
+#  include "util/thread.h"
+#  include "util/unique_ptr.h"
+
 #  ifdef WITH_CUDA_DYNLOAD
 #    include "cuew.h"
 #  else
@@ -38,6 +41,12 @@ class CUDADevice : public GPUDevice {
 
   CUDADeviceKernels kernels;
 
+  /* The precompiled kernel, read and decompressed while the context is made (about 40 ms), for
+   * load_kernels(). */
+  string kernel_prefetch_path;
+  string kernel_prefetch_data;
+  unique_ptr<thread> kernel_prefetch_thread;
+
   static bool have_precompiled_kernels();
 
   BVHLayoutMask get_bvh_layout_mask(uint64_t kernel_features) const override;
@@ -52,7 +61,14 @@ class CUDADevice : public GPUDevice {
 
   bool check_peer_access(Device *peer_device) override;
 
-  bool use_adaptive_compilation();
+  static bool use_adaptive_compilation();
+
+  /* Path of the kernel in the install that a GPU of this compute capability loads, empty if there
+   * is none. */
+  static string find_precompiled_kernel(const char *name, const int major, const int minor);
+
+  /* Whether load_kernels() can find or compile a kernel for this compute capability. */
+  static bool has_kernel(const int major, const int minor);
 
   string compile_kernel_get_common_cflags(uint64_t kernel_features);
 

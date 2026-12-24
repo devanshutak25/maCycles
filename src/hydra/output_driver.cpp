@@ -7,6 +7,7 @@
 #include "hydra/bake.h"
 #include "hydra/deep_output.h"
 #include "hydra/final_aovs.h"
+#include "hydra/int_pixel.h"
 #include "hydra/render_buffer.h"
 #include "hydra/session.h"
 #include "integrator/path_trace_tile.h"
@@ -15,42 +16,88 @@
 #include "scene/pass.h"
 #include "scene/scene.h"
 #include "session/session.h"
+#include "util/log.h"
+#include "util/tbb.h"
 #include "util/time.h"
+#include "util/windows.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <mutex>
+
+#ifndef _WIN32
+#  include <unistd.h>
+#endif
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 namespace {
+
+/* A deep EXR that could not be written fails the husk job, but only once husk saved the flat
+ * products: a delegate abort (huskErrorStatus) would stop it before the save, and the stats after
+ * the last frame do not change its exit code. So the process exit code changes when this library
+ * unloads, at the end of the process, which a fast exit (husk --fast-exit 1) also reaches.
+ * shortcut: assumes the library is not unloaded before the process ends, as Hydra plugins are. */
+class DeepOutputFailure {
+ public:
+  void set(const std::string &error)
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (error_.empty()) {
+      error_ = error;
+    }
+  }
+
+  ~DeepOutputFailure()
+  {
+    if (error_.empty()) {
+      return;
+    }
+    fprintf(stderr, "Cycles: exit code 1, %s\n", error_.c_str());
+    fflush(nullptr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 1);
+#else
+    _exit(1);
+#endif
+  }
+
+ private:
+  std::mutex mutex_;
+  std::string error_;
+};
+
+DeepOutputFailure deep_output_failure;
 
 /* Cycles writes the distance along the camera axis (1e10 for background), which is the viewport's
  * "linear" depth style (UsdRenderers.json), Karma's: Houdini projects it with its own (also
  * reverse-Z) projection for the composite, tumble pivot and picking. Background is 0 there. */
 void convert_depth(float *depth, const size_t num_pixels, const GfMatrix4d &projection)
 {
+  /* In parallel: a 2K depth AOV took about 2 ms of each viewport update on one thread. */
+  parallel_for(blocked_range<size_t>(0, num_pixels), [&](const blocked_range<size_t> &range) {
+    for (size_t i = range.begin(); i < range.end(); ++i) {
 #ifdef WITH_HYDRA_MAYA
-  /* mayaHydra composites with window depth (0..1, like an OpenGL depth buffer): linear depth
-   * drew Maya's grid and wireframes over the render. */
-  for (size_t i = 0; i < num_pixels; ++i) {
-    if (depth[i] >= 1e9f) {
-      depth[i] = 1.0f;
-      continue;
-    }
-    // Point on the view axis at that distance (camera looks down -Z)
-    const double z = -depth[i];
-    const double clip_z = z * projection[2][2] + projection[3][2];
-    const double clip_w = z * projection[2][3] + projection[3][3];
-    const double ndc_z = clip_w != 0.0 ? clip_z / clip_w : 1.0;
-    depth[i] = float(std::clamp(ndc_z * 0.5 + 0.5, 0.0, 1.0));
-  }
+      /* mayaHydra composites with window depth (0..1, like an OpenGL depth buffer): linear depth
+       * drew Maya's grid and wireframes over the render. */
+      if (depth[i] >= 1e9f) {
+        depth[i] = 1.0f;
+        continue;
+      }
+      // Point on the view axis at that distance (camera looks down -Z)
+      const double z = -depth[i];
+      const double clip_z = z * projection[2][2] + projection[3][2];
+      const double clip_w = z * projection[2][3] + projection[3][3];
+      const double ndc_z = clip_w != 0.0 ? clip_z / clip_w : 1.0;
+      depth[i] = float(std::clamp(ndc_z * 0.5 + 0.5, 0.0, 1.0));
 #else
-  (void)projection;
-  for (size_t i = 0; i < num_pixels; ++i) {
-    if (depth[i] >= 1e9f) {
-      depth[i] = 0.0f;
-    }
-  }
+      (void)projection;
+      if (depth[i] >= 1e9f) {
+        depth[i] = 0.0f;
+      }
 #endif
+    }
+  });
 }
 
 /* The light mix: combined + sum (w_i - 1) * group_i into `out`, in the color channels (alpha
@@ -242,12 +289,10 @@ size_t pass_read_channels(const Pass *pass, const size_t channels)
   if (!pass) {
     return channels;
   }
-  const PassType type = pass->get_type();
-  if (type == PASS_MOTION || type == PASS_CRYPTOMATTE || type == PASS_DEEP) {
-    return 4;
-  }
-  const bool scalar = pass->get_info().num_components == 1 && !is_volume_guiding_pass(type);
-  return scalar ? channels : std::max<size_t>(channels, 3);
+  const size_t minChannels = PathTraceTile::get_min_channels(pass->get_type());
+  /* The accessor fills up the channels of a scalar pass from 3 on. In 2 the second one is 0, as in
+   * Karma: WritePixels() adds it. */
+  return minChannels == 1 && channels == 2 ? 1 : std::max(channels, minChannels);
 }
 
 }  // namespace
@@ -263,9 +308,17 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
   const unsigned int resets = _renderParam->GetConvergedResets();
   update_render_buffers(tile, true);
 
+  /* An error of the last work, like a failed denoiser. The session reports it only after this
+   * write: too late for the checkpoint, and for husk, which may save the frame before that. */
+  Session *const session = _renderParam->session;
+  if (session->device->have_error()) {
+    session->progress.set_error(session->device->error_message());
+  }
+
   // A finished final render writes its deep product, a canceled one does not
   const HdCyclesSession::DeepOutput deep = _renderParam->GetDeepOutput();
   const int deepSlots = _renderParam->GetDeepSlots();
+  bool deepFailed = false;
   if (deepSlots > 0 && !deep.path.empty() &&
       !_renderParam->session->progress.get_cancel() &&
       !_renderParam->session->progress.get_error())
@@ -273,17 +326,24 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
     /* The tile's place in the camera's raster, as for add_near_clip. */
     const HdCyclesSession::RenderWindow window = _renderParam->GetRenderWindow();
     const bool hasWindow = window.size.x > 0 && window.size.y > 0;
-    WriteDeepOutput(tile,
-                    deepSlots,
-                    _renderParam->GetDeepSampleCountPass(),
-                    _renderParam->GetDeepBeautyPass(),
-                    _renderParam->session->scene->film->get_exposure(),
-                    hasWindow ? window.offset + tile.offset : tile.offset,
-                    hasWindow ? window.size : tile.full_size,
-                    deep.colorOpacity,
-                    deep.sourceColorSpace,
-                    deep.outputColorSpace,
-                    deep.path);
+    if (!WriteDeepOutput(tile,
+                         deepSlots,
+                         _renderParam->GetDeepSampleCountPass(),
+                         _renderParam->GetDeepBeautyPass(),
+                         _renderParam->session->scene->film->get_exposure(),
+                         hasWindow ? window.offset + tile.offset : tile.offset,
+                         hasWindow ? window.size : tile.full_size,
+                         deep.colorOpacity,
+                         deep.sourceColorSpace,
+                         deep.outputColorSpace,
+                         deep.path))
+    {
+      /* husk saves the flat products of the frame first. The checkpoint stays for a retry. */
+      const std::string error = "deep output " + deep.path + " could not be written";
+      LOG_ERROR << "Cycles: " << error << ", the job fails at its end";
+      deep_output_failure.set(error);
+      deepFailed = true;
+    }
   }
 
   // Update convergence state of all render buffers, unless the render pass reset meanwhile
@@ -292,6 +352,7 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
   // A finished render no longer needs its checkpoint; a canceled one writes its tile too
   if (!_renderParam->session->progress.get_cancel() &&
       !_renderParam->session->progress.get_error() &&
+      !deepFailed &&
       _renderParam->GetConvergedResets() == resets)
   {
     _renderParam->RemoveCheckpoint();
@@ -311,16 +372,11 @@ void HdCyclesOutputDriver::convert_units(const HdRenderPassAovBinding &aovBindin
             HdCyclesSession::GetAovSourceName(aovBinding) == kKarmaObjectId) &&
            aovBinding.renderBuffer && aovBinding.renderBuffer->GetFormat() != HdFormatInt32)
   {
-    /* The Karma LOP writes them to float images (dataType int, format float): the ID itself and
-     * -1 for the background, as integer buffers get it (IdConversion). */
-    for (size_t i = 0; i < num_pixels * channels; ++i) {
-      data[i] = std::round(data[i]) - 1.0f;
-    }
+    /* -1 for the background, as integer buffers get it (IdConversion). */
+    karma_ids_from_pass(data, num_pixels, channels, -1.0f);
   }
   else if (HdCyclesSession::GetAovSourceName(aovBinding) == kKarmaElement) {
-    for (size_t i = 0; i < num_pixels * channels; ++i) {
-      data[i] = std::max(std::round(data[i]) - 1.0f, 0.0f);
-    }
+    karma_ids_from_pass(data, num_pixels, channels, 0.0f);
   }
   else if (HdCyclesSession::GetAovSourceName(aovBinding) == kHitDist) {
     add_near_clip(data,
@@ -382,7 +438,7 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
 {
   // The bound render buffers stay alive and bound while this writes them
   const auto bindingsLock = _renderParam->LockAovBindings();
-  std::vector<float> pixels;
+  std::vector<float> &pixels = _pixels;
 
   // The render report's time to first pixel
   double totalTime;
@@ -469,7 +525,7 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
                                   source == "Nt" ? BakeNormalSpace::TangentSigned :
                                                    setting;
     Scene *const scene = _renderParam->session->scene.get();
-    const string passName = _renderParam->GetPassName(aovBinding.aovName);
+    const string &passName = _renderParam->GetAovSource(aovBinding.aovName).pass;
     for (const Pass *pass : scene->passes) {
       if (pass->get_type() == PASS_NORMAL && pass->get_name() == passName) {
         const std::lock_guard<std::mutex> lock(_bakeMeshMutex);
@@ -553,24 +609,46 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
     /* Houdini maps it on every redraw: the shown AOV, depth and the picking IDs. */
     bool drawn;
   };
+  const auto skipped = [&](const HdRenderPassAovBinding &aovBinding) {
+    const bool drawnWith = (domeColor || batch) && (&aovBinding == &aovBindings.front() ||
+                                                    aovBinding.aovName == HdAovTokens->depth);
+    return aovBinding == displayAovBinding ? skipDisplayAov : (skipOtherAovs && !drawnWith);
+  };
+  /* An update of a running viewport render that reads only color and depth reads these two
+   * passes on the GPU and copies only them, not the whole render buffers (2K: 135 MB, about
+   * 10 ms). Other AOVs, the light mix and baking read the copied render buffers. */
+  bool readOnDevice = pathTraceTile && !final && !batch && !lightMix && bake.object.empty();
+  for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
+    if (readOnDevice && aovBinding.renderBuffer && !skipped(aovBinding)) {
+      const HdCyclesSession::AovSource &aovSource = _renderParam->GetAovSource(aovBinding.aovName);
+      readOnDevice = (aovBinding.aovName == HdAovTokens->color ||
+                      aovBinding.aovName == HdAovTokens->depth) &&
+                     !HdCyclesSession::IsPerSampleAov(
+                         HdCyclesSession::GetAovSourceName(aovBinding)) &&
+                     aovSource.unoccluded.empty() && aovSource.holdoutCoverage.empty();
+    }
+  }
+  /* Several devices and the CPU read the copied render buffers. */
+  if (pathTraceTile) {
+    readOnDevice = pathTraceTile->set_read_on_device(readOnDevice);
+  }
+
   std::vector<AovRead> reads;
   reads.reserve(aovBindings.size());
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
-      const bool drawnWith = (domeColor || batch) && (&aovBinding == &aovBindings.front() ||
-                                                      aovBinding.aovName == HdAovTokens->depth);
-      if (aovBinding == displayAovBinding ? skipDisplayAov : (skipOtherAovs && !drawnWith)) {
+      if (skipped(aovBinding)) {
         continue;
       }
-      /* A render var whose light path expression the engine cannot write has no pass: it stays
-       * black (HdCyclesSession::SyncAovBindings warned). */
-      const string passName = _renderParam->GetPassName(aovBinding.aovName);
+      /* A render var SyncAovBindings made no pass for, such as one whose light path expression the
+       * engine cannot write: it stays black (HdCyclesSession::SyncAovBindings warned). */
+      const string &passName = _renderParam->GetAovSource(aovBinding.aovName).pass;
       if (passName.empty()) {
         continue;
       }
       /* The device to host copy (OptiX: the whole render buffer) before the first buffer lock:
        * Houdini's Map() of the drawn AOVs waits for these locks. */
-      if (pathTraceTile) {
+      if (pathTraceTile && !readOnDevice) {
         pathTraceTile->copy_from_device();
       }
       /* Hydra must not resize the buffer between the size check and the write. LockData() is a
@@ -595,16 +673,17 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
       const size_t channels = pass_read_channels(pass, bufferChannels);
       const TfToken source = HdCyclesSession::GetAovSourceName(aovBinding);
       const bool motionVector = source == kMotionVector;
-      // Integer buffers hold IDs (Hydra's primId/instanceId/elementId, Karma's primid)
-      const bool isId = format == HdFormatInt32 && source != kPixelSamples &&
-                        source != kKarmaElement;
-      /* The bake margin and shifts would average or offset IDs, also in float images (husk's
-       * Hydra IDs are Float32, HdCyclesRenderBuffer::Allocate). */
-      const bool holdsIds = isId || source == kKarmaElement || source == kKarmaPrimId ||
-                            source == kKarmaObjectId || source == HdAovTokens->primId ||
-                            source == HdAovTokens->instanceId ||
-                            source == HdAovTokens->elementId || passType == PASS_OBJECT_ID ||
-                            passType == PASS_MATERIAL_ID;
+      const bool karmaId = source == kKarmaPrimId || source == kKarmaObjectId;
+      const bool hydraId = source == HdAovTokens->primId || source == HdAovTokens->instanceId ||
+                           source == HdAovTokens->elementId;
+      /* Passes hold an ID as ID + 1, 0 for none. Integer buffers get the ID itself and -1, for
+       * the selection in the viewport and in Karma's IDs. Hydra's IDs in husk's images stay as
+       * in its float images. */
+      const bool isId = format == HdFormatInt32 &&
+                        (karmaId || (hydraId && _renderParam->IsViewport()));
+      /* The bake margin and shifts would average or offset IDs, also in float images. */
+      const bool holdsIds = karmaId || hydraId || source == kKarmaElement ||
+                            passType == PASS_OBJECT_ID || passType == PASS_MATERIAL_ID;
       // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
       const bool direct = channels == bufferChannels && !motionVector && offset.x == 0 &&
                           offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
@@ -619,7 +698,7 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
                        motionVector,
                        isId,
                        holdsIds,
-                       passType == PASS_CRYPTOMATTE,
+                       passType == PASS_CRYPTOMATTE || passType == PASS_CRYPTOMATTE_REFRACT,
                        direct,
                        direct ? static_cast<float *>(renderBuffer->Map()) : nullptr,
                        &aovBinding == &aovBindings.front() || aovBinding == displayAovBinding ||
@@ -681,12 +760,20 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
       const bool holdsIds = read.holdsIds;
       const bool direct = read.direct;
       float *data = read.data;
+      /* Read on the GPU: the pixels stay where the device copied them to, until the next read. */
+      bool readFromDevice = false;
       if (!direct) {
-        pixels.resize(channels * tile.size.x * tile.size.y);
-        data = pixels.data();
+        data = readOnDevice ? pathTraceTile->get_pass_pixels_on_device(passName, int(channels)) :
+                              nullptr;
+        readFromDevice = data != nullptr;
+        if (!readFromDevice) {
+          pixels.resize(channels * tile.size.x * tile.size.y);
+          data = pixels.data();
+        }
       }
-      if (!(pathTraceTile && direct ? readDirect[readIndex] :
-                                      tile.get_pass_pixels(passName, channels, data)))
+      if (!(readFromDevice ||
+            (pathTraceTile && direct ? readDirect[readIndex] :
+                                       tile.get_pass_pixels(passName, channels, data))))
       {
         if (direct) {
           renderBuffer->Unmap();
@@ -704,21 +791,20 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
                            size_t(tile.size.x) * tile.size.y,
                            channels);
       }
-      const string unoccludedPass = _renderParam->GetLpeShadowUnoccludedPass(aovBinding.aovName);
-      if (!unoccludedPass.empty()) {
+      const HdCyclesSession::AovSource &aovSource = _renderParam->GetAovSource(aovBinding.aovName);
+      if (!aovSource.unoccluded.empty()) {
         std::vector<float> unoccluded(channels * tile.size.x * tile.size.y);
-        if (tile.get_pass_pixels(unoccludedPass, channels, unoccluded.data())) {
+        if (tile.get_pass_pixels(aovSource.unoccluded, channels, unoccluded.data())) {
           convert_lpe_shadow(data, unoccluded.data(), tile.size.x * tile.size.y, channels);
         }
       }
-      const string coveragePass = _renderParam->GetLpeHoldoutCoveragePass(aovBinding.aovName);
-      if (!coveragePass.empty() && channels == 4) {
+      if (!aovSource.holdoutCoverage.empty() && channels == 4) {
         std::vector<float> coverage(3 * tile.size.x * tile.size.y);
-        if (tile.get_pass_pixels(coveragePass, 3, coverage.data())) {
+        if (tile.get_pass_pixels(aovSource.holdoutCoverage, 3, coverage.data())) {
           convert_lpe_holdout_alpha(data, coverage.data(), tile.size.x * tile.size.y);
         }
       }
-      if (_renderParam->IsLpeNegated(aovBinding.aovName)) {
+      if (aovSource.negated) {
         convert_lpe_negate(data, tile.size.x * tile.size.y, channels);
       }
       if (motionVector) {
@@ -730,6 +816,17 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
                               camera.shutterClose);
       }
       convert_units(aovBinding, tile, data, tile.size.x * tile.size.y, channels);
+      if (final && read.isCryptomatte && channels == 4) {
+        warn_cryptomatte_refract_full(passName, data, size_t(tile.size.x) * tile.size.y);
+      }
+      const HdFormat format = renderBuffer->GetFormat();
+      if (holdsIds && format >= HdFormatInt32 && format <= HdFormatInt32Vec4) {
+        /* Averaged over the samples, which can leave them just below the ID (large polygon
+         * indices, adaptive sampling). */
+        for (size_t i = 0; i < size_t(tile.size.x) * tile.size.y * channels; ++i) {
+          data[i] = std::round(data[i]);
+        }
+      }
       if (!holdsIds) {
         bakeNormals(aovBinding, data, channels);
         bakeMargin(aovBinding, data, channels, read.isCryptomatte);
@@ -761,6 +858,36 @@ void HdCyclesOutputDriver::update_render_buffers(const Tile &tile, const bool fi
   if (batch && !skipOtherAovs) {
     _aovsUpdateTime = time_dt();
     _aovsUpdateCost = _aovsUpdateTime - updateStart;
+  }
+}
+
+/* The kernel adds the weight of IDs past the last rank to the last rank's ID
+ * (film/cryptomatte_passes.h), so an ID in the last rank of a pixel can mean more IDs than ranks
+ * there. The refracted Cryptomatte sees more objects per pixel (through glass) than the first-hit
+ * one. */
+void HdCyclesOutputDriver::warn_cryptomatte_refract_full(const string &passName,
+                                                         const float *data,
+                                                         const size_t num_pixels) const
+{
+  const int depth = _renderParam->session->scene->film->get_cryptomatte_refract_depth();
+  if (depth == 0 || !string_endswith(passName, string_printf("Refract%02d", depth - 1))) {
+    return;
+  }
+  const string layer = passName.substr(0, passName.size() - 2);
+  for (size_t i = 0; i < num_pixels; i++) {
+    if (data[i * 4 + 3] > 0.0f) {
+      const string message = layer + ": some pixels fill all " + std::to_string(depth * 2) +
+                             " ranks, IDs past them are merged into the last; raise the levels";
+      if (_renderParam->AddMaterialWarning(layer, layer, message)) {
+        TF_WARN("%s", message.c_str());
+        LOG_WARNING << message;
+      }
+      return;
+    }
+  }
+  /* An edit can clear it too. Final renders can have several tiles: one of them warned. */
+  if (!_renderParam->session->params.background) {
+    _renderParam->ClearMaterialWarnings(layer);
   }
 }
 

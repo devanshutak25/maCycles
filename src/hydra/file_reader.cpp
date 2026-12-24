@@ -5,7 +5,9 @@
 #include "hydra/file_reader.h"
 #include "hydra/camera.h"
 #include "hydra/render_delegate.h"
+#include "hydra/resync_scene_index.h"
 #include "hydra/session.h"
+#include "hydra/si_observer.h"
 
 #include "util/log.h"
 #include "util/path.h"
@@ -17,7 +19,9 @@
 #include <pxr/imaging/hd/flatteningSceneIndex.h>
 #include <pxr/imaging/hd/legacyTaskFactory.h>
 #include <pxr/imaging/hd/legacyTaskSchema.h>
+#include <pxr/imaging/hd/materialBindingsSchema.h>
 #include <pxr/imaging/hd/mergingSceneIndex.h>
+#include <pxr/imaging/hd/purposeSchema.h>
 #include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/retainedDataSource.h>
@@ -34,6 +38,8 @@
 #include <pxr/usd/usdGeom/metrics.h>
 #include <pxr/usdImaging/usdImaging/flattenedDataSourceProviders.h>
 #include <pxr/usdImaging/usdImaging/materialBindingsResolvingSceneIndex.h>
+#include <pxr/usdImaging/usdImaging/niPrototypePropagatingSceneIndex.h>
+#include <pxr/usdImaging/usdImaging/piPrototypePropagatingSceneIndex.h>
 #include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -100,13 +106,25 @@ bool HdCyclesFileReader::read(Session *session, const char *filepath, const bool
   stage_si->SetStage(stage);
   /* The start frame like husk: at the default time, time-sampled attributes (Houdini writes the
    * camera transform so) have no value and the camera sits at the origin. */
-  stage_si->SetTime(stage->HasAuthoredTimeCodeRange() ? UsdTimeCode(stage->GetStartTimeCode()) :
-                                                       UsdTimeCode::Default());
+  const UsdTimeCode time = stage->HasAuthoredTimeCodeRange() ?
+                               UsdTimeCode(stage->GetStartTimeCode()) :
+                               UsdTimeCode::Default();
+  stage_si->SetTime(time);
 
   HdSceneIndexBaseRefPtr filtered = stage_si;
   filtered = HdSiExtComputationPrimvarPruningSceneIndex::New(filtered);
+  /* Point instancers and native instances, as UsdImagingCreateSceneIndices does. Without these a
+   * point instancer prototype renders once at its own place and native instances not at all. */
+  filtered = UsdImagingPiPrototypePropagatingSceneIndex::New(filtered);
+  filtered = UsdImagingNiPrototypePropagatingSceneIndex::New(
+      filtered,
+      {HdMaterialBindingsSchema::GetSchemaToken(), HdPurposeSchema::GetSchemaToken()},
+      nullptr);
   filtered = HdFlatteningSceneIndex::New(filtered, UsdImagingFlattenedDataSourceProviders());
   filtered = UsdImagingMaterialBindingsResolvingSceneIndex::New(filtered, nullptr);
+  /* The end of the Cycles chain in hdCycles (plugin.cpp): the scene index observer owns the prim
+   * types renamed there. Without it the observer's geometry finds no observer instancer. */
+  filtered = HdCyclesRetypeSceneIndex::New(HdCyclesResyncSceneIndex::New(filtered));
 
   /* Provide DummyHdTask as a task prim to the scene index. */
   HdRprimCollection collection(HdTokens->geometry, HdReprSelector(HdReprTokens->smoothHull));
@@ -168,11 +186,9 @@ bool HdCyclesFileReader::read(Session *session, const char *filepath, const bool
   /* The render settings camera like husk (the first product's, else the settings'), else the
    * first camera in the stage. */
   if (use_camera) {
-    HdCyclesCamera *camera = nullptr;
+    UsdGeomCamera camera;
     const auto cameraAt = [&](const SdfPath &path) {
-      return path.IsEmpty() ? nullptr :
-                              dynamic_cast<HdCyclesCamera *>(
-                                  render_index->GetSprim(HdPrimTypeTokens->camera, path));
+      return path.IsEmpty() ? UsdGeomCamera() : UsdGeomCamera(stage->GetPrimAtPath(path));
     };
     const auto relTarget = [](const UsdPrim &prim) {
       SdfPathVector targets;
@@ -213,12 +229,26 @@ bool HdCyclesFileReader::read(Session *session, const char *filepath, const bool
         break;
       }
       if (prim.IsA<UsdGeomCamera>()) {
-        camera = cameraAt(prim.GetPath());
+        camera = UsdGeomCamera(prim);
       }
     }
     if (camera) {
-      camera->ApplyCameraSettings(
-          render_delegate.GetRenderParam(), session->scene->camera, camera->GetWindowPolicy());
+      if (const HdCyclesCamera *sprim = dynamic_cast<HdCyclesCamera *>(
+              render_index->GetSprim(HdPrimTypeTokens->camera, camera.GetPath())))
+      {
+        sprim->ApplyCameraSettings(
+            render_delegate.GetRenderParam(), session->scene->camera, sprim->GetWindowPolicy());
+      }
+      else {
+        /* Houdini's USD registers its camera adapter in its own plug-in (hdHoudini), so
+         * UsdImaging makes no camera sprim here: read the prim itself.
+         * shortcut: no Cycles camera settings (panoramas) and no motion blur, upgrade if
+         * the standalone needs them with Houdini's USD. */
+        HdCyclesCamera::ApplyCameraSettings(render_delegate.GetRenderParam(),
+                                            camera.GetCamera(time),
+                                            CameraUtilFit,
+                                            session->scene->camera);
+      }
       return true;
     }
   }

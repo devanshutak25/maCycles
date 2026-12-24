@@ -27,12 +27,17 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
  public:
   /* Per-instance primvar, `width` (1 to 4) floats per instance (0 when not numeric). Object
    * settings ("cycles:object:*") also keep their value of each instance, of any type, in
-   * `elements` (empty where an instance has none). */
+   * `elements` (empty where an instance has none). A `constant` setting keeps one element for
+   * all instances, so it costs no memory per instance. */
   struct Primvar {
     PXR_NS::TfToken name;
     size_t width;
     std::vector<float> values;
     std::vector<PXR_NS::VtValue> elements;
+    bool constant = false;
+
+    /* Element of instance `i`, empty when it has none. */
+    const PXR_NS::VtValue &Element(size_t i) const;
   };
 
   /* Pseudo primvar with the light linking categories (HdsiLightLinkingSceneIndex) of each
@@ -51,8 +56,15 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
             PXR_NS::HdRenderParam *renderParam,
             PXR_NS::HdDirtyBits *dirtyBits) override;
 
+  /* Whether this and all parent instancers are visible. */
+  bool IsVisible() const;
+
+  /* Whether the visibility in the scene index is no longer the one of the last Sync(). */
+  bool IsVisibilityModified() const;
+
   /* Transforms of the instances of a prototype, through all parent instancers: at each of the
    * motion `times` when the instances move over the shutter, else only at the current frame.
+   * No instances when one of these instancers is invisible, unless `evenInvisible`.
    * With `primvars`, also the per-instance primvars of all these instancers, in the same instance
    * order: values only of the names `wanted` accepts (all without it), read from the scene index
    * now, so unused primvars cost no memory. */
@@ -60,7 +72,13 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
       const PXR_NS::SdfPath &prototypeId,
       const std::vector<float> &times,
       std::vector<Primvar> *primvars = nullptr,
-      const std::function<bool(const PXR_NS::TfToken &)> &wanted = nullptr);
+      const std::function<bool(const PXR_NS::TfToken &)> &wanted = nullptr,
+      bool evenInvisible = false);
+
+  /* Values of an object setting for the instances of a prototype, from the nearest instancer that
+   * has it: one value of a constant setting, else one per instance. Empty without any. */
+  std::vector<PXR_NS::VtValue> ReadInstanceSetting(const PXR_NS::SdfPath &prototypeId,
+                                                   const PXR_NS::TfToken &name) const;
 
  private:
   /* Instancer transform and instance transform primvars at one time. */
@@ -73,17 +91,21 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
   };
 
   void SyncPrimvars();
+  bool ReadVisibility() const;
 
   /* The scene index the instancer reads: the render index's, else the observer's. */
   const PXR_NS::HdSceneIndexBase *GetSceneIndex() const;
   /* The instancer `id` of the same owner (render index or observer). */
   HdCyclesInstancer *FindInstancer(const PXR_NS::SdfPath &id) const;
+  /* The instancer that instances this one. */
+  HdCyclesInstancer *FindParentInstancer(const PXR_NS::HdSceneIndexPrim &prim) const;
 
   /* Samples at the motion times when anything moves over the shutter, else at the current
    * frame. Sampled when first needed after a sync, or for other motion times or frame rate. */
   const std::vector<Sample> &GetSamples(const std::vector<float> &times);
 
   const HdCyclesSceneIndexObserver *_observer = nullptr;
+  bool _visible = true;
   std::vector<float> _sampleTimes;
   double _sampleFps = 0.0;
   std::vector<Sample> _samples;

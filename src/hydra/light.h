@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "hydra/light_filter.h"
 #include "hydra/util.h"
 #include "util/transform.h"
 #include "util/types.h"
@@ -17,7 +18,6 @@
 #include <pxr/imaging/hd/light.h>
 #include <pxr/usd/sdf/path.h>
 
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -59,47 +59,6 @@ class HdCyclesLightInstances {
   std::vector<CCL_NS::Light *> _lights;
   PXR_NS::HdChangeTracker *_tracker = nullptr;
 };
-
-/* A Karma light filter of a light (kma_lfilter_gobo, _gel, _barndoor or _blocker,
- * "light:filters"). */
-struct HdCyclesLightFilter {
-  PXR_NS::SdfPath path;
-  PXR_NS::TfToken id;
-  /* Authored values over the schema defaults. */
-  std::map<PXR_NS::TfToken, PXR_NS::VtValue> params;
-  /* Connected inputs: upstream node and output. */
-  std::map<PXR_NS::TfToken, std::pair<PXR_NS::TfToken, PXR_NS::TfToken>> links;
-  /* Material network of the filter and its prim, for the connected inputs. */
-  PXR_NS::HdContainerDataSourceHandle network, primDs;
-  /* A blocker's space: the world transform of the prim its shape is in. */
-  PXR_NS::GfMatrix4d space = PXR_NS::GfMatrix4d(1.0);
-  /* Linked to objects (filterLink): the link category (HdsiLightLinkingSceneIndex, empty for
-   * all objects), its bit of Object::filter_link_bits (LinkLightFilters, -1 for all objects) and
-   * the filter's constant part as a factor of the light (ApplyLightFilterColor). */
-  PXR_NS::TfToken linkCategory;
-  int linkBit = -1;
-  CCL_NS::float3 linkFactor = CCL_NS::one_float3();
-};
-
-/* The gobo, gel, barndoor, blocker and attenuation light filters of a light of type `lightType`,
- * warning once about the rest. */
-std::vector<HdCyclesLightFilter> ReadLightFilters(PXR_NS::HdSceneDelegate *sceneDelegate,
-                                                  const PXR_NS::HdContainerDataSourceHandle &lightDs,
-                                                  const PXR_NS::SdfPath &id,
-                                                  const PXR_NS::TfToken &lightType);
-/* The bits of the light filters linked to objects (HdCyclesSession::SetFilterLinks). */
-void LinkLightFilters(HdCyclesSession *session,
-                      const std::string &light,
-                      std::vector<HdCyclesLightFilter> &filters);
-/* The light color (in USD units) through the constant parts of the light filters not linked to
- * objects; sets the linkFactor of the linked ones. */
-CCL_NS::float3 ApplyLightFilterColor(CCL_NS::float3 light,
-                                     std::vector<HdCyclesLightFilter> &filters);
-/* The gobo, barndoor and blocker filters of a cylinder light (HdCyclesCylinderLight) as nodes
- * that multiply the color of its emission node: as for a light without a cone, along its -Z. */
-void BuildCylinderLightFilterNodes(CCL_NS::ShaderGraph *graph,
-                                   const std::vector<HdCyclesLightFilter> &filters,
-                                   CCL_NS::ShaderNode *emission);
 
 /* Whether a light prim has the values its last sync read. mayaHydra dirties lights that did not
  * change: a selected one, and all of them when a highlight prim is added (light linking). Syncing
@@ -180,13 +139,14 @@ class HdCyclesLight final : public PXR_NS::HdLight {
   PXR_NS::TfToken _lightType;
   // Color times intensity of a dome light, baked into its world shader
   CCL_NS::float3 _domeStrength = CCL_NS::one_float3();
-  // Quick adjustments of a dome light's world (Cycles tab): stops, factor, radians around +Y
-  float _worldExposure = 0.0f;
+  // Quick adjustments of a dome light's world (Cycles tab): factor (its exposure times the weight
+  // of the viewport light mix), factor, radians around +Y
+  float _worldStrength = 1.0f;
   float _worldSaturation = 1.0f;
   float _worldRotation = 0.0f;
   // Color space of the texture:file image (its colorSpace metadata), empty for automatic
   std::string _textureColorSpace;
-  std::vector<HdCyclesLightFilter> _filters;
+  HdCyclesLightFilters _filters;
   Sky _sky;
   /* Dirty bits of syncs skipped while the scene was locked (HdCyclesSession::CanDeferSync), and
    * the time_dt() of the first of them, 0 when none is. */

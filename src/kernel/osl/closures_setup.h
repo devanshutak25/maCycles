@@ -407,7 +407,12 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
 
   if (layer_albedo != nullptr) {
     if (!(sd->runtime_flag & SR_BSDF_HAS_TRANSMISSION)) {
+      /* The lower layers see the untinted albedo, as MaterialX's dielectric_bsdf throughput:
+       * the reflection tint absorbs. Without reflective caustics nothing is reflected. */
+      const Spectrum reflection_tint = fresnel->tint.reflectance;
+      fresnel->tint.reflectance = make_spectrum(float(reflective_caustics));
       *layer_albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);
+      fresnel->tint.reflectance = reflection_tint;
     }
     else {
       *layer_albedo = one_float3();
@@ -620,6 +625,9 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
 
   /* No inside, see dielectric_stack_enter_exit(). */
   sd->medium_ior = 0.0f;
+  if (osl_closure_priority_masked(sd, path_flag, weight, 0.0f, layer_albedo)) {
+    return;
+  }
 
   const bool has_reflection = !is_zero(closure->reflection_tint);
   const bool has_transmission = !is_zero(closure->transmission_tint);
@@ -673,7 +681,7 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
 ccl_device void osl_closure_thin_subsurface_setup(KernelGlobals kg,
                                                   ccl_private ShaderData *sd,
                                                   const PathRayVisibility path_visibility,
-                                                  const uint32_t /*path_flag*/,
+                                                  const uint32_t path_flag,
                                                   const float3 weight,
                                                   const ccl_private ThinSubsurfaceClosure *closure,
                                                   float3 *layer_albedo)
@@ -682,8 +690,12 @@ ccl_device void osl_closure_thin_subsurface_setup(KernelGlobals kg,
 
   /* No inside, see dielectric_stack_enter_exit(). */
   sd->medium_ior = 0.0f;
+  if (osl_closure_priority_masked(sd, path_flag, weight, 0.0f, layer_albedo)) {
+    return;
+  }
 
-  if (osl_closure_skip(kg, path_visibility, LABEL_DIFFUSE)) {
+  /* A black sheet only tells that the surface is thin-walled, see the Principled BSDF. */
+  if (is_zero(closure->color) || osl_closure_skip(kg, path_visibility, LABEL_DIFFUSE)) {
     return;
   }
 
@@ -829,8 +841,14 @@ ccl_device void osl_closure_microfacet_f82_tint_setup(
   fresnel->thin_film.ior = closure->thinfilm_ior;
   fresnel->thin_film.weight = 1.0f;
 
-  bsdf_microfacet_setup_fresnel_f82_tint(
-      kg, bsdf, sd->wi, fresnel, rgb_to_spectrum(closure->f82), preserve_energy);
+  /* "scale": Fresnel scale above 1, clamped after scaling (OpenPBR specular_weight). */
+  bsdf_microfacet_setup_fresnel_f82_tint(kg,
+                                         bsdf,
+                                         sd->wi,
+                                         fresnel,
+                                         rgb_to_spectrum(closure->f82),
+                                         preserve_energy,
+                                         fmaxf(closure->scale, 1.0f));
 }
 
 ccl_device void osl_closure_microfacet_multi_ggx_glass_setup(
@@ -903,6 +921,56 @@ ccl_device void osl_closure_microfacet_multi_ggx_aniso_setup(
   bsdf->T = closure->T;
 
   sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
+  bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(closure->color));
+
+  if (layer_albedo != nullptr) {
+    *layer_albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);
+  }
+}
+
+/* GGX with glints, the closure of the Glint BSDF node. */
+
+ccl_device void osl_closure_microfacet_ggx_glint_setup(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    const PathRayVisibility path_visibility,
+    const uint32_t /*path_flag*/,
+    const float3 weight,
+    const ccl_private MicrofacetGGXGlintClosure *closure,
+    float3 *layer_albedo)
+{
+  osl_zero_albedo(layer_albedo);
+
+  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+    return;
+  }
+
+  ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+      sd, sizeof(MicrofacetBsdf), rgb_to_spectrum(weight));
+  if (!bsdf) {
+    return;
+  }
+  ccl_private MicrofacetGlint *glint = (ccl_private MicrofacetGlint *)closure_alloc_extra(
+      sd, sizeof(MicrofacetGlint));
+  if (!glint) {
+    return;
+  }
+  glint->uv = make_float2(closure->uv.x, closure->uv.y);
+  glint->duv_dx = make_float2(closure->duv_dx.x, closure->duv_dx.y);
+  glint->duv_dy = make_float2(closure->duv_dy.x, closure->duv_dy.y);
+  glint->density = fmaxf(closure->density, 1.0f);
+  glint->cell_size = clamp(closure->cell_size, 1e-3f, 1.0f);
+  glint->randomness = saturatef(closure->randomness);
+
+  bsdf->N = maybe_ensure_valid_specular_reflection(sd, safe_normalize_fallback(closure->N, sd->N));
+  bsdf->alpha_x = closure->alpha_x;
+  bsdf->alpha_y = closure->alpha_y;
+  bsdf->ior = 1.0f;
+  bsdf->retroreflectivity = 0.0f;
+  bsdf->T = closure->T;
+
+  sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf, sd);
+  bsdf_microfacet_glint_setup(bsdf, glint);
   bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(closure->color));
 
   if (layer_albedo != nullptr) {
@@ -989,6 +1057,7 @@ ccl_device void osl_closure_layered_bsdf_setup(KernelGlobals /*kg*/,
                                          rgb_to_spectrum(closure->coat_tint),
                                          closure->coat_scatter,
                                          closure->coat_energy_compensation != 0);
+  bsdf_layered_split_coat(sd, bsdf);
 }
 
 ccl_device void osl_closure_diffuse_toon_setup(KernelGlobals kg,

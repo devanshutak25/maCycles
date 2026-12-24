@@ -41,6 +41,10 @@ class RenderWork {
 
     /* Reset convergency flag when filtering, forcing a re-check of whether pixel did converge. */
     bool reset = false;
+
+    /* Estimate the error of the denoised image and stop when it is below the denoised threshold.
+     */
+    bool denoised_check = false;
   } adaptive_sampling;
 
   struct {
@@ -177,6 +181,11 @@ class RenderScheduler {
    * extra work needs to be scheduled to denoise and write final result. */
   bool done() const;
 
+  /* hdCycles: Time in seconds to keep showing the lower resolution before the full resolution
+   * starts, because the user may still be navigating. Only with a fixed navigation resolution:
+   * otherwise images of both resolutions would alternate in scenes which render fast. */
+  double get_navigation_wait_time() const;
+
   /* Get total number of samples rendered since the last scheduling reset, including all rendered
    * samples across frames with an active real-time denoiser. */
   int get_total_rendered_samples() const;
@@ -208,6 +217,12 @@ class RenderScheduler {
    * the path tracer is to finish the current pixels) then false is returned. */
   bool render_work_reschedule_on_idle(RenderWork &render_work);
 
+  /* Stop path tracing because the denoised image did converge, scheduling its final denoising. */
+  void render_work_reschedule_on_denoised_converge(RenderWork &render_work);
+
+  /* Threshold for the estimated error of the denoised image, zero when not used. */
+  float get_adaptive_denoised_threshold() const;
+
   /* Reschedule work when rendering has been requested to cancel.
    *
    * Will skip all work which is not needed anymore because no more samples will be added (for
@@ -234,6 +249,7 @@ class RenderScheduler {
                              const double time,
                              bool balance_changed);
   void report_volume_guiding_denoise_time(const RenderWork &render_work, const double time);
+  void report_denoised_check_time(const double time);
 
   /* Generate full multi-line report of the rendering process, including rendering parameters,
    * times, and so on. */
@@ -289,6 +305,9 @@ class RenderScheduler {
 
   /* Whether adaptive sampling convergence check and filter is to happen. */
   bool work_need_adaptive_filter() const;
+
+  /* Whether the error of the denoised image is to be estimated. */
+  bool work_need_denoised_check() const;
 
   /* Calculate threshold for adaptive sampling. */
   float work_adaptive_threshold() const;
@@ -390,6 +409,8 @@ class RenderScheduler {
 
   struct {
     bool user_is_navigating = false;
+    /* Point in time of the last reset. */
+    double reset_time = 0.0;
 
     int resolution_divider = 1;
 
@@ -422,6 +443,9 @@ class RenderScheduler {
     /* Threshold for adaptive sampling which will be scheduled to work when not using progressive
      * noise floor. */
     float adaptive_sampling_threshold = 0.0f;
+
+    /* Number of rendered samples from which on the next denoised error check is scheduled. */
+    int next_denoised_check_sample = 0;
 
     bool last_work_tile_was_denoised = false;
     bool tile_result_was_written = false;
@@ -459,6 +483,7 @@ class RenderScheduler {
   TimeWithAverage display_update_time_;
   TimeWithAverage rebalance_time_;
   TimeWithAverage volume_guiding_denoise_time_;
+  TimeWithAverage denoised_check_time_;
 
   /* Whether cryptomatte-related work will be scheduled. */
   bool need_schedule_cryptomatte_ = false;
@@ -506,6 +531,9 @@ class RenderScheduler {
    * information available yet.
    * It is also what defines the upper limit of the automatically calculated resolution divider. */
   int default_start_resolution_divider_ = 1;
+
+  /* Fixed resolution divider during navigation, zero to calculate it from the render time. */
+  int navigation_resolution_divider_ = 0;
 
   /* Initial resolution divider which will be used on render scheduler reset. */
   int start_resolution_divider_ = 0;

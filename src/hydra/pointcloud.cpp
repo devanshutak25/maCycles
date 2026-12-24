@@ -5,6 +5,7 @@
 
 #include "hydra/pointcloud.h"
 #include "hydra/geometry.inl"
+#include "hydra/material.h"
 #include "hydra/util.h"
 #include "scene/pointcloud.h"
 #include "scene/shader_graph.h"
@@ -16,7 +17,6 @@
 
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
-#include <pxr/imaging/hd/sceneGlobalsSchema.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -51,19 +51,6 @@ VtValue ReadSplatPrimvar(const HdPrimvarsSchema &primvars, const TfToken &name, 
                                            primvars.GetPrimvar(name).GetFlattenedPrimvarValue() :
                                            nullptr;
   return ds ? ds->GetValue(time) : VtValue();
-}
-
-bool SplatPrimvarIsAnimated(const HdPrimvarsSchema &primvars,
-                            const TfToken &name,
-                            const std::vector<float> &motionTimes)
-{
-  const HdSampledDataSourceHandle ds = primvars ?
-                                           primvars.GetPrimvar(name).GetFlattenedPrimvarValue() :
-                                           nullptr;
-  std::vector<float> sampleTimes;
-  return !motionTimes.empty() && ds &&
-         ds->GetContributingSampleTimesForInterval(
-             motionTimes.front(), motionTimes.back(), &sampleTimes);
 }
 
 VtVec3fArray ReadSplatFloat3(const HdPrimvarsSchema &primvars,
@@ -263,13 +250,8 @@ void HdCyclesPoints::PopulateLifetime(HdSceneDelegate *sceneDelegate)
    * it stays (remove does nothing without it). */
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
-  /* The Cycles shutter times 0 to 1 are the first and last motion time (frames). With the motion
-   * condition of the positions (SetPositions), which samples from the stage need. */
-  const std::vector<float> times = GetObjectMotionTimes(
-      primvars.GetPrimvar(_gaussianSplats ? _tokens->positions : HdTokens->points)
-          .GetPrimvarValue(),
-      true);
-  if (times.size() < 2 || !_session->session->scene->integrator->get_motion_blur()) {
+  /* The Cycles shutter times 0 to 1 are the first and last motion time (frames). */
+  if (_positionTimes.size() < 2 || !_session->session->scene->integrator->get_motion_blur()) {
     _geom->attributes.remove(ATTR_STD_POINT_LIFETIME);
     return;
   }
@@ -289,20 +271,10 @@ void HdCyclesPoints::PopulateLifetime(HdSceneDelegate *sceneDelegate)
   const VtFloatArray &life = lifeValue.UncheckedGet<VtFloatArray>();
 
   /* Seconds to frames: Houdini's frame rate (houdini:fps) or the stage's, as for velocities. */
-  double fps = 0.0;
-  if (const HdDoubleDataSourceHandle fpsDs =
-          HdSceneGlobalsSchema::GetFromSceneIndex(
-              sceneDelegate->GetRenderIndex().GetTerminalSceneIndex())
-              .GetTimeCodesPerSecond())
-  {
-    fps = fpsDs->GetTypedValue(0.0f);
-  }
-  if (!(fps > 0.0)) {
-    fps = 24.0;
-  }
+  const double fps = GetFrameRate(sceneDelegate->GetRenderIndex());
 
-  const double open = times.front();
-  const double duration = times.back() - times.front();
+  const double open = _positionTimes.front();
+  const double duration = _positionTimes.back() - _positionTimes.front();
   std::vector<float2> lifetime(n);
   bool clipped = false;
   for (size_t i = 0; i < n; ++i) {
@@ -503,7 +475,10 @@ void HdCyclesPoints::UpdateRelightShader(HdSceneDelegate *sceneDelegate)
   const float emission = std::max(
       VtValue::Cast<float>(ReadPrimvar(primvars, _tokens->gsplatEmission)).GetWithDefault(0.0f),
       0.0f);
-  if (relight == _relight && (!relight || emission == _relightEmission)) {
+  if (relight == _relight &&
+      (!relight || (emission == _relightEmission && _relightAovs == _session->GetPrimvarAovs() &&
+                    _relightAovPasses == _session->GetAovPassLayout())))
+  {
     return;
   }
 
@@ -532,6 +507,14 @@ void HdCyclesPoints::UpdateRelightShader(HdSceneDelegate *sceneDelegate)
       surface = add->output("Closure");
     }
     graph->connect(surface, graph->output()->input("Surface"));
+    /* Like every material. The default splat shader writes no AOVs: peeled splats are composited
+     * without evaluating it. */
+    _relightAovs = _session->GetPrimvarAovs();
+    _relightAovPasses = _session->GetAovPassLayout();
+    HdCyclesMaterial::FinishGraph(graph.get(),
+                                  *_session,
+                                  HdCyclesMaterial::GraphRole::SURFACE_WITHOUT_OUTLINE,
+                                  KarmaFakeCaustics());
     _relitShader->set_graph(std::move(graph));
     _relitShader->tag_update(scene);
   }
@@ -572,24 +555,21 @@ void HdCyclesPoints::PopulateGaussianSplats(HdSceneDelegate *sceneDelegate)
 
   /* Motion blur of the scales, orientations and opacities like Karma, at the motion steps of the
    * positions (static positions get steps when only the other splat data are animated). */
-  const std::vector<float> motionTimes = GetObjectMotionTimes(
-      primvars.GetPrimvar(_tokens->positions).GetPrimvarValue(), true); /* As SetPositions. */
-  const bool scalesMotion = SplatPrimvarIsAnimated(primvars, _tokens->scales, motionTimes);
-  const bool orientationsMotion = SplatPrimvarIsAnimated(
-      primvars, _tokens->orientations, motionTimes);
-  const bool opacitiesMotion = SplatPrimvarIsAnimated(primvars, _tokens->opacities, motionTimes);
+  const auto moves = [&](const TfToken &name) {
+    return MovesOver(primvars.GetPrimvar(name).GetFlattenedPrimvarValue(), _positionTimes);
+  };
+  const bool scalesMotion = moves(_tokens->scales);
+  const bool orientationsMotion = moves(_tokens->orientations);
+  const bool opacitiesMotion = moves(_tokens->opacities);
   if (!attr_P->has_motion() && (scalesMotion || orientationsMotion || opacitiesMotion)) {
     _geom->set_use_motion_blur(_session->session->scene->integrator->get_motion_blur());
-    _geom->set_motion_steps(uint(motionTimes.size()));
+    _geom->set_motion_steps(uint(_positionTimes.size()));
     attr_P->add_motion(_geom);
     for (int step = 1; step < attr_P->num_motion_steps(); ++step) {
       std::copy_n(attr_P->data<packed_float3>(), n, attr_P->data_for_write<packed_float3>(step));
     }
   }
-  const int numSteps = attr_P->has_motion() &&
-                               motionTimes.size() == size_t(_geom->get_motion_steps()) ?
-                           int(_geom->get_motion_steps()) :
-                           0;
+  const int numSteps = attr_P->has_motion() ? int(_geom->get_motion_steps()) : 0;
 
   const VtVec3fArray sh = ReadSplatFloat3(primvars,
                                           _tokens->radianceSphericalHarmonicsCoefficients);
@@ -691,7 +671,7 @@ void HdCyclesPoints::PopulateGaussianSplats(HdSceneDelegate *sceneDelegate)
             attr_scale->data_for_write<packed_float3>());
   fillRotation(ReadSplatOrientations(primvars), attr_rotation->data_for_write<Quaternion>());
   for (int step = 0; step < numSteps; ++step) {
-    const float time = motionTimes[step];
+    const float time = _positionTimes[step];
     if (opacitiesMotion) {
       fillBase(
           ReadSplatFloat(primvars, _tokens->opacities, time),

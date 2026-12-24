@@ -184,6 +184,9 @@ class ImageManager {
 
   bool set_animation_frame_update(const int frame);
 
+  /* Read the image files again on the next update: the color spaces changed. */
+  void reload_files();
+
   void evict_unused(Device *device, Scene *scene);
 
   void collect_statistics(RenderStats *stats, Scene *scene);
@@ -220,6 +223,7 @@ class ImageManager {
   bool use_texture_cache = true;
   bool auto_texture_cache = false;
   std::string texture_cache_path;
+  bool texture_cache_per_color_config = false;
 
   std::atomic<int> load_failure_num = 0;
   std::atomic<int> tx_failure_num = 0;

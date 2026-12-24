@@ -229,6 +229,7 @@ ImageManager::ImageManager(const DeviceInfo & /*info*/, const SceneParams &param
   use_texture_cache = params.use_texture_cache;
   auto_texture_cache = params.auto_texture_cache;
   texture_cache_path = params.texture_cache_path;
+  texture_cache_per_color_config = params.texture_cache_per_color_config;
 }
 
 ImageManager::~ImageManager()
@@ -255,6 +256,26 @@ bool ImageManager::set_animation_frame_update(const int frame)
   return false;
 }
 
+void ImageManager::reload_files()
+{
+  {
+    const thread_scoped_lock images_lock(images_mutex);
+    for (ImageSingle *img : images) {
+      if (img && !img->builtin) {
+        const thread_scoped_lock image_lock(img->mutex);
+        img->need_metadata = true;
+        img->need_reload = !img->need_load;
+      }
+    }
+    for (ImageUDIM *udim : image_udims) {
+      if (udim) {
+        udim->conformed = false;
+      }
+    }
+  }
+  tag_update();
+}
+
 void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
 {
   if (!img->need_metadata) {
@@ -278,6 +299,9 @@ void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
                                       .colorspace = img->params.colorspace,
                                       .alpha_type = img->params.alpha_type,
                                       .decode_srgb = img->decode_srgb,
+                                      .color_config = texture_cache_per_color_config ?
+                                                          ColorSpaceManager::get_config_id() :
+                                                          string(),
                                       .load_failure_num = load_failure_num,
                                       .tx_failure_num = tx_failure_num,
                                       .metadata_incomplete = metadata_incomplete};

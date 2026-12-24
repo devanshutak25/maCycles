@@ -196,6 +196,7 @@ VARIANT_MENUS = {
     "outline": "Input",
     # Cycles node, not in Blender.
     "layered_bsdf": "Shader",
+    "glint_bsdf": "Shader",
 }
 
 
@@ -312,6 +313,12 @@ RANGE_OVERRIDES = {
                      "coat_roughness": (0.0, 1.0, True, True),
                      "coat_ior": (1.0, 3.0, True, False),
                      "coat_scatter": (0.0, 4.0, True, True)},
+    # Not in Blender: Density is log10 of the microfacets per unit of texture area, clamped to 0..16.
+    "glint_bsdf": {"roughness": (0.0, 1.0, True, True),
+                   "anisotropy": (-1.0, 1.0, True, True),
+                   "density": (0.0, 16.0, True, True),
+                   "glint_roughness": (0.0, 1.0, True, True),
+                   "randomness": (0.0, 1.0, True, True)},
     # Delegate node: the expansion caps the layers at 64.
     "parallax_occlusion": {"steps": (1, 64, True, True)},
     # Delegate node: the expansion caps the rays per ring and the rings.

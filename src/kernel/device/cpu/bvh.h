@@ -72,6 +72,11 @@ struct CCLFirstHitContext : public RTCRayQueryContext {
   KernelGlobals kg;
   /* For avoiding self intersections */
   const Ray *ray;
+  /* Closest accepted hit, to break ties between coincident surfaces. */
+  float tie_t = FLT_MAX;
+  int tie_object = 0;
+  unsigned int tie_prim = 0;
+  unsigned int tie_geom = 0;
 };
 
 struct CCLShadowContext : public RTCRayQueryContext {
@@ -100,6 +105,8 @@ struct CCLLocalContext : public RTCRayQueryContext {
 struct CCLGSplatPeelContext : public RTCRayQueryContext {
   KernelGlobals kg;
   GSplatPeelBuffer *buffer;
+  /* The ray's visibility: the ray mask only finds the depth-peeled splat objects. */
+  uint visibility;
 };
 #endif
 
@@ -148,9 +155,9 @@ ccl_device_inline int kernel_embree_get_hit_object(KernelGlobals kg, const RTCHi
 #ifdef RTC_GEOMETRY_INSTANCE_ARRAY
   /* Rows of an instance array follow its first row; instPrimID is 0 for other instances. */
   if (hit->instID[0] != RTC_INVALID_GEOMETRY_ID) {
-    return kernel_data_fetch(objects, hit->instID[0] / 2).first_row + hit->instPrimID[0];
+    return kernel_data_fetch(object_records, hit->instID[0] / 2).first_row + hit->instPrimID[0];
   }
-  return kernel_data_fetch(objects, hit->geomID / 2).first_row;
+  return kernel_data_fetch(object_records, hit->geomID / 2).first_row;
 #else
   (void)kg;
   return (hit->instID[0] != RTC_INVALID_GEOMETRY_ID ? hit->instID[0] : hit->geomID) / 2;
@@ -308,6 +315,29 @@ ccl_device_forceinline void kernel_embree_filter_intersection_func_impl(
     return;
   }
 #endif
+
+  /* Embree visits the BVH in an order that depends on its build, which runs on several threads.
+   * Between surfaces hit at exactly the same distance keep the lowest object, primitive and
+   * geometry, so renders repeat. The ray is kept a little longer than the closest hit, else
+   * Embree can cull the box of a coincident surface: its box test rounds differently. */
+  RTCRay *rtc_ray = (RTCRay *)args->ray;
+  const float t = rtc_ray->tfar;
+  const int tie_object = kernel_embree_get_hit_object(kg, hit);
+  if (t > ctx->tie_t ||
+      (t == ctx->tie_t &&
+       (tie_object > ctx->tie_object ||
+        (tie_object == ctx->tie_object &&
+         (hit->primID > ctx->tie_prim ||
+          (hit->primID == ctx->tie_prim && hit->geomID >= ctx->tie_geom))))))
+  {
+    *args->valid = 0;
+    return;
+  }
+  ctx->tie_t = t;
+  ctx->tie_object = tie_object;
+  ctx->tie_prim = hit->primID;
+  ctx->tie_geom = hit->geomID;
+  rtc_ray->tfar = t * (1.0f + 1e-5f);
 }
 
 /* As kernel_embree_get_hit_object(). */
@@ -317,9 +347,9 @@ ccl_device_forceinline int custom_intersect_get_object(KernelGlobals kg,
 {
 #ifdef RTC_GEOMETRY_INSTANCE_ARRAY
   if (ctx.instID[0] != RTC_INVALID_GEOMETRY_ID) {
-    return kernel_data_fetch(objects, ctx.instID[0] / 2).first_row + ctx.instPrimID[0];
+    return kernel_data_fetch(object_records, ctx.instID[0] / 2).first_row + ctx.instPrimID[0];
   }
-  return kernel_data_fetch(objects, geom_id / 2).first_row;
+  return kernel_data_fetch(object_records, geom_id / 2).first_row;
 #else
   (void)kg;
   return ((ctx.instID[0] != RTC_INVALID_GEOMETRY_ID) ? ctx.instID[0] : geom_id) / 2;
@@ -448,7 +478,7 @@ ccl_device_forceinline void kernel_embree_custom_gsplat_peel_func(
                           ray_D,
                           ray_hit->ray.tnear,
                           ray_hit->ray.tfar,
-                          ray_hit->ray.mask,
+                          ctx->visibility,
                           object,
                           prim,
                           ray_hit->ray.time,
@@ -903,6 +933,8 @@ ccl_device_intersect bool kernel_embree_intersect(KernelGlobals kg,
     return false;
   }
 
+  /* The filter left the ray a little longer than the hit. */
+  ray_hit.ray.tfar = ctx.tie_t;
   kernel_embree_convert_hit(kg, &ray_hit.ray, &ray_hit.hit, isect);
   return true;
 }
@@ -918,9 +950,12 @@ ccl_device_intersect void kernel_embree_intersect_gsplat_peel(KernelGlobals kg,
   rtcInitRayQueryContext(&ctx);
   ctx.kg = kg;
   ctx.buffer = buffer;
+  ctx.visibility = visibility;
 
   RTCRayHit ray_hit;
-  kernel_embree_setup_rayhit(*ray, ray_hit, visibility);
+  /* Depth-peeled splat objects have this bit instead of the peel visibility bits (see
+   * embree_object_mask() in embree.cpp). */
+  kernel_embree_setup_rayhit(*ray, ray_hit, PATH_RAY_VISIBILITY_GSPLAT_NO_PEEL);
 
   RTCIntersectArguments args;
   rtcInitIntersectArguments(&args);

@@ -10,7 +10,6 @@
 #include "scene/integrator.h"
 #include "scene/volume.h"
 
-#include <pxr/imaging/hd/sceneGlobalsSchema.h>
 #include <pxr/imaging/hd/volumeFieldBindingSchema.h>
 
 #include <unordered_map>
@@ -56,7 +55,20 @@ void HdCyclesVolume::MergeVelocity(Scene *scene)
     return;
   }
 
+  /* An edit of one field, or another volume with the same fields, gives images that have freed
+   * their grids already. */
+  std::array<bool, 3> reloaded;
+  for (size_t i = 0; i < components.size(); i++) {
+    reloaded[i] = HdCyclesField::ReloadGrid(components[i]);
+  }
+
   _geom->merge_grids(scene);
+
+  for (size_t i = 0; i < components.size(); i++) {
+    if (reloaded[i]) {
+      HdCyclesField::FreeGrid(components[i]);
+    }
+  }
 
   const Attribute *const merged = _geom->attributes.find(ATTR_STD_VOLUME_VELOCITY);
   _mergedVelocity = merged ? merged->data_voxel() : ImageHandle();
@@ -85,18 +97,11 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     velocityScale = VtValue::Cast<float>(GetObjectSetting(primvars, "volume_velocity_scale"))
                         .GetWithDefault(1.0f);
     if (GetMenuSetting(GetObjectSetting(primvars, "volume_velocity_unit")) != "frame") {
-      double fps = 24.0;
-      if (HdDoubleDataSourceHandle fpsDs =
-              HdSceneGlobalsSchema::GetFromSceneIndex(
-                  sceneDelegate->GetRenderIndex().GetTerminalSceneIndex())
-                  .GetTimeCodesPerSecond())
-      {
-        fps = fpsDs->GetTypedValue(0.0f);
-      }
-      velocityScale *= float((motionTimes.back() - motionTimes.front()) / fps);
+      velocityScale *= float((motionTimes.back() - motionTimes.front()) /
+                             GetFrameRate(sceneDelegate->GetRenderIndex()));
     }
   }
-  /* The velocity field is only loaded with motion blur. */
+  /* Without motion blur or with a scale of 0, the velocity field is only loaded for shaders. */
   const bool motionChanged = (velocityScale != 0.0f) != (_geom->get_velocity_scale() != 0.0f);
   _geom->set_velocity_scale(velocityScale);
   /* Cycles only compiles the kernel with object motion for objects or geometry with motion. */
@@ -146,6 +151,13 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
       _mergedVelocity.clear();
     }
 
+    /* Without velocity blur a motion pass would still ask for the velocity
+     * (Scene::need_global_attribute): only what the shaders read then. */
+    const auto needStandard = [&](const AttributeStandard std) {
+      return velocityScale != 0.0f ? _geom->need_attribute(scene, std) :
+                                     _geom->needed_attributes().find(std);
+    };
+
     /* A field kept for the bounds when the shaders need none (density first). */
     bool anyLoaded = false;
     HdCyclesField *boundsField = nullptr;
@@ -175,12 +187,15 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
 
         const AttributeStandard std = Attribute::name_volume_standard(name);
 
+        /* Shaders that read `velocity` need the three fields it is merged from. */
+        const bool isComponent = std == ATTR_STD_VOLUME_VELOCITY_X ||
+                                 std == ATTR_STD_VOLUME_VELOCITY_Y ||
+                                 std == ATTR_STD_VOLUME_VELOCITY_Z;
+
         // Skip attributes that are not needed
-        /* Without motion blur a motion pass would still ask for the velocity
-         * (Scene::need_global_attribute): only what the shaders read then. */
-        const bool needStd = motionBlur ? _geom->need_attribute(scene, std) :
-                                          _geom->needed_attributes().find(std);
-        if ((std != ATTR_STD_NONE && needStd) || _geom->need_attribute(scene, name)) {
+        if ((std != ATTR_STD_NONE && needStandard(std)) || _geom->need_attribute(scene, name) ||
+            (isComponent && needStandard(ATTR_STD_VOLUME_VELOCITY)))
+        {
           Attribute *const attr = (std != ATTR_STD_NONE) ?
                                       _geom->attributes.add(std) :
                                       _geom->attributes.add(name, TypeFloat, ATTR_ELEMENT_VOXEL);
@@ -236,12 +251,15 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     for (const TfToken &primvarName :
          PrimvarNamesAtInterpolation(primvars, HdInterpolationConstant))
     {
+      const VtValue value = PrimvarAsFloats(ReadPrimvar(primvars, primvarName));
+      if (PrimvarStandard(primvars, primvarName, TfToken()) == ATTR_STD_VERTEX_COLOR) {
+        SetInstanceColor(value);
+      }
+      else if (primvarName == HdTokens->displayOpacity) {
+        SetInstanceAlpha(value);
+      }
       const std::vector<ustring> names = RequestedPrimvarNames(
           _geom, scene, primvars, primvarName, ATTR_STD_NONE);
-      if (names.empty()) {
-        continue;
-      }
-      const VtValue value = PrimvarAsFloats(ReadPrimvar(primvars, primvarName));
       for (const ustring &name : names) {
         for (Object *instance : _instances) {
           SetObjectAttribute(instance, name, value);

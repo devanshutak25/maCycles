@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/cylinder_light.h"
+#include "hydra/color_space.h"
 #include "hydra/light.h"
 #include "hydra/material.h"
 #include "hydra/session.h"
 #include "hydra/util.h"
-#include "kernel/svm/math_util.h"
 #include "kernel/types.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
@@ -27,16 +27,7 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 // clang-format off
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
-    (visibleInPrimaryRay)
-    ((karmaRenderLightGeo, "inputs:karma:light:renderlightgeo"))
-    ((visibleCamera, "inputs:cycles:light:visible_camera"))
-    ((visibleDiffuse, "inputs:cycles:light:visible_diffuse"))
-    ((visibleGlossy, "inputs:cycles:light:visible_glossy"))
-    ((visibleTransmission, "inputs:cycles:light:visible_transmission"))
-    ((visibleVolumeScatter, "inputs:cycles:light:visible_volume_scatter"))
     ((useMis, "inputs:cycles:light:use_mis"))
-    ((lightgroup, "inputs:cycles:light:lightgroup"))
-    ((karmaLpeTag, "inputs:karma:light:lpetag"))
     ((karmaContributesCaustics, "inputs:karma:light:contributescaustics"))
 );
 // clang-format on
@@ -45,6 +36,21 @@ namespace {
 
 /* Segments around the tube: smooth normals hide the facets, the silhouette is within 0.1%. */
 constexpr int kSegments = 64;
+
+/* Ray visibility of a light from USD's diffuse and specular multipliers: a multiplier of 0 turns
+ * off the diffuse or glossy rays. An emissive mesh has no multipliers; Cycles lights also scale by
+ * other values (HdCyclesLight::Sync). */
+unsigned int LightMultiplierVisibility(const HdContainerDataSourceHandle &light)
+{
+  unsigned int visibility = PATH_RAY_VISIBILITY_ALL;
+  if (HdCyclesLightMultiplier(light, HdLightTokens->diffuse) == 0.0f) {
+    visibility &= ~PATH_RAY_VISIBILITY_DIFFUSE;
+  }
+  if (HdCyclesLightMultiplier(light, HdLightTokens->specular) == 0.0f) {
+    visibility &= ~PATH_RAY_VISIBILITY_GLOSSY;
+  }
+  return visibility;
+}
 
 }  // namespace
 
@@ -75,7 +81,7 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
 #endif
   const SceneLock lock(renderParam);
 
-  /* Light filter warnings in the render stats (ReadLightFilters). */
+  /* Light filter warnings in the render stats (HdCyclesLightFilters). */
   if (*dirtyBits & (DirtyBits::DirtyParams | DirtyBits::DirtyTransform)) {
     session->ClearMaterialWarnings(GetId().GetString());
   }
@@ -101,8 +107,9 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
 
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
-  const HdContainerDataSourceHandle lightDs = _values.Record(
-      HdLightSchema::GetFromParent(primDs).GetContainer());
+  /* Recorded inside: the color spaces read colors too. */
+  const HdContainerDataSourceHandle lightDs = SceneLinearLight(
+      primDs, _values.Record(HdLightSchema::GetFromParent(primDs).GetContainer()));
 
   _instances.Sync(sceneDelegate, GetId(), primDs, dirtyBits);
   if (*dirtyBits & DirtyBits::DirtyTransform) {
@@ -151,22 +158,10 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
     }
 
     /* Radiance like the other USD lights; Cycles' emission strength is radiance. */
-    const GfVec3f color = GetTypedValue<GfVec3f>(lightDs, HdLightTokens->color, GfVec3f(1.0f));
-    float3 strength = make_float3(color[0], color[1], color[2]) *
-                      exp2f(GetTypedValue<float>(lightDs, HdLightTokens->exposure, 0.0f)) *
-                      GetTypedValue<float>(lightDs, HdLightTokens->intensity, 1.0f);
-    if (GetTypedValue<bool>(lightDs, HdLightTokens->enableColorTemperature, false)) {
-      const float temperature = GetTypedValue<float>(
-          lightDs, HdLightTokens->colorTemperature, 6500.0f);
-      /* As BlackbodyNode::constant_fold. */
-      strength *= max(lock.scene->shader_manager->rec709_to_scene_linear(
-                          svm_math_blackbody_color_rec709(temperature)),
-                      zero_float3());
-    }
-    std::vector<HdCyclesLightFilter> filters = ReadLightFilters(
-        sceneDelegate, lightDs, GetId(), HdPrimTypeTokens->cylinderLight);
-    LinkLightFilters(session, _object->name.string(), filters);
-    strength = ApplyLightFilterColor(strength, filters);
+    float3 strength = LightRadiance(lightDs, lock.scene);
+    HdCyclesLightFilters filters;
+    filters.Sync(session, sceneDelegate, GetId(), HdPrimTypeTokens->cylinderLight, lightDs);
+    strength = filters.ApplyColor(strength);
     if (GetTypedValue<bool>(lightDs, HdLightTokens->normalize, false)) {
       /* The world space area of the side. */
       const Transform &tfm = _object->get_tfm();
@@ -189,7 +184,7 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
     EmissionNode *emission = graph->create_node<EmissionNode>();
     emission->set_color(visible ? strength : zero_float3());
     emission->set_strength(1.0f);
-    BuildCylinderLightFilterNodes(graph.get(), filters, emission);
+    filters.BuildNodes(graph.get(), emission, lightDs);
     /* Only the outside emits: Cycles emission is two-sided and the inside shows through the open
      * ends (+36% light from a short wide tube). */
     GeometryNode *geometry = graph->create_node<GeometryNode>();
@@ -224,45 +219,15 @@ void HdCyclesCylinderLight::Sync(HdSceneDelegate *sceneDelegate,
 
     /* Like the other lights: invisible to the camera unless asked to, and it casts no shadows
      * of other lights. */
-    uint visibility = 0;
-    if (visible) {
-      visibility = PATH_RAY_VISIBILITY_ALL &
-                   ~(PATH_RAY_VISIBILITY_CAMERA | PATH_RAY_VISIBILITY_SHADOW);
-      static const std::pair<TfToken, uint> rays[] = {
-          {_tokens->visibleDiffuse, PATH_RAY_VISIBILITY_DIFFUSE},
-          {_tokens->visibleGlossy, PATH_RAY_VISIBILITY_GLOSSY},
-          {_tokens->visibleTransmission, PATH_RAY_VISIBILITY_TRANSMIT},
-          {_tokens->visibleVolumeScatter, PATH_RAY_VISIBILITY_VOLUME_SCATTER},
-      };
-      // Karma's light Contributions for the rays without a Cycles setting
-      const uint karmaRays = KarmaLightContributions(lightDs);
-      for (const auto &[token, ray] : rays) {
-        if (!GetTypedValue<bool>(lightDs, token, (karmaRays & ray) != 0)) {
-          visibility &= ~ray;
-        }
-      }
-      visibility &= LightMultiplierVisibility(lightDs);
-      if (GetTypedValue<bool>(
-              lightDs,
-              _tokens->visibleCamera,
-              GetTypedValue<bool>(
-                  lightDs,
-                  _tokens->visibleInPrimaryRay,
-                  GetKarmaLightValue<bool>(lightDs, _tokens->karmaRenderLightGeo, false))))
-      {
-        visibility |= PATH_RAY_VISIBILITY_CAMERA;
-      }
-    }
+    const uint visibility = visible ? LightRayVisibility(lightDs) & ~PATH_RAY_VISIBILITY_SHADOW &
+                                          LightMultiplierVisibility(lightDs) :
+                                      0;
     _object->set_visibility(visibility);
     /* A shadow catcher like the other lights (HdCyclesLight), so the Shadow Catcher pass sees its
      * light. Not while the camera sees it: the tube is a mesh, which would render as a catcher.
      * shortcut: a camera-visible cylinder light is missing from the Shadow Catcher pass. */
     _object->set_is_shadow_catcher(!(visibility & PATH_RAY_VISIBILITY_CAMERA));
-    /* Without a light group, Karma's LPE tag: light path expressions name tags as light groups. */
-    std::string lightgroup = GetTypedValue<std::string>(lightDs, _tokens->lightgroup, "");
-    if (lightgroup.empty()) {
-      lightgroup = GetKarmaLightValue<std::string>(lightDs, _tokens->karmaLpeTag, "");
-    }
+    const std::string lightgroup = LightGroupName(lightDs);
     _object->set_lightgroup(lightgroup.empty() ? ustring() : ustring(lightgroup));
     /* The tube has no Cast Shadow: Shadow Enable off is a white shadow color. */
     _object->set_shadow_color(LightShadowColor(lightDs, GetId()));

@@ -5,11 +5,13 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "hydra/object_settings.h"
 
 #include <pxr/imaging/hd/filteringSceneIndex.h>
 
 #include <pxr/usd/sdf/path.h>
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,15 +70,16 @@ class HdCyclesGeometryLightSceneIndex final : public HdSingleInputFilteringScene
 class HdCyclesGeometryLight {
  public:
   /* `primDs` of the gprim `id`. Call every Sync of the gprim, after its geometry and materials
-   * are set. True when the light no longer sets the light group of the instances: the caller
-   * applies the object's own settings again. */
+   * are set, and its object `settings` applied. True when the light no longer sets the light group
+   * of the instances: the caller applies the settings again. */
   bool Sync(HdCyclesSession *session,
             CCL_NS::Scene *scene,
             HdSceneDelegate *sceneDelegate,
             const SdfPath &id,
             const HdContainerDataSourceHandle &primDs,
             CCL_NS::Geometry *geom,
-            const std::vector<CCL_NS::Object *> &instances);
+            const std::vector<CCL_NS::Object *> &instances,
+            const HdCyclesObjectSettings &settings);
 
   void Finalize(HdCyclesSession *session, bool keepNodes);
 
@@ -84,14 +87,17 @@ class HdCyclesGeometryLight {
   CCL_NS::Shader *_shader = nullptr;
   /* Shaders of the geometry without the light shader, by used shader index. */
   std::vector<CCL_NS::Node *> _materialShaders;
-  /* The emission of _shader: strength, temperature (0 none), multiple importance sampling. */
-  float _key[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
-  /* The primvar and geometry AOVs _shader writes (HdCyclesSession::GetPrimvarAovs). */
+  /* The emission of _shader: strength, multiple importance sampling. */
+  float _key[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+  /* The primvar and geometry AOVs _shader writes (HdCyclesSession::GetPrimvarAovs), and the AOV
+   * passes it was built for: its outputs hold offsets into them. */
   std::vector<std::pair<std::string, std::string>> _aovs;
+  std::optional<std::vector<std::pair<int, std::string>>> _aovPasses;
   bool _isLight = false;
   bool _lightGroup = false;
-  /* Light filters are not supported: warned about once. */
+  /* Warned once that light filters need a light that emits instead of the materials. */
   bool _warnedFilters = false;
+  bool _hadFilters = false;
 };
 
 /* The light container of a gprim, null when it is no light. */

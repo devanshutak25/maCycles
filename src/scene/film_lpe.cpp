@@ -57,8 +57,58 @@ vector<ustring> lpe_quoted_tags(const ustring &lpe)
   return tags;
 }
 
+/* What OSL's parser accepts but its compiler crashes on (nothing at all, an empty group, an event
+ * repeated 0 times, groups nested so deep that the stack overflows) or needs minutes and gigabytes
+ * for. Empty when neither.
+ * shortcut: only single repetitions are limited. Nested ones and `C.*D.{14}L`, which needs a state
+ * per combination, still take minutes in OSL. Limit its states if a scene needs such a one. */
+static string lpe_osl_unsafe(const string &expr)
+{
+  /* No path has more bounces (Blender's limit). */
+  const int max_repeat = 1024;
+  const int max_groups = 256;
+  if (expr.empty()) {
+    return "empty expression";
+  }
+  bool quoted = false;
+  int groups = 0;
+  for (size_t i = 0; i < expr.size(); i++) {
+    quoted ^= expr[i] == '\'';
+    if (quoted) {
+      continue;
+    }
+    /* All of them, not only nested ones: inside `<...>` OSL takes a closing bracket for a symbol.
+     */
+    if ((expr[i] == '(' || expr[i] == '[') && ++groups > max_groups) {
+      return "more than " + std::to_string(max_groups) + " groups";
+    }
+    if (expr.compare(i, 2, "()") == 0) {
+      return "the group () is empty";
+    }
+    if (expr[i] == '{') {
+      /* {n}, {n,} or {n,m}, the last number is the most repetitions. */
+      int count = -1;
+      for (i++; i < expr.size() && (isdigit(uchar(expr[i])) || expr[i] == ','); i++) {
+        if (expr[i] == ',') {
+          count = -1;
+          continue;
+        }
+        count = max(count, 0) * 10 + (expr[i] - '0');
+        if (count > max_repeat) {
+          return "more than " + std::to_string(max_repeat) + " repetitions";
+        }
+      }
+      if (count == 0) {
+        return "an event is repeated 0 times";
+      }
+      i--;
+    }
+  }
+  return string();
+}
+
 /* Split the prefixes off. Only `unoccluded;` and `holdout;` (Karma's alias `holdouts;`) are known
- * to the kernel. `shadow;` is bound by the caller as an X and unoccluded;X pass pair. */
+ * to the kernel. lpe_read() turns `shadow;X` into X and `unoccluded;X`. */
 static bool lpe_split_prefix(const string &lpe, string &expr, int &flags, string &error)
 {
   bool unoccluded = false;
@@ -85,6 +135,10 @@ static bool lpe_split_prefix(const string &lpe, string &expr, int &flags, string
   }
   /* `!X` (Karma's alpha form) accumulates X, the caller writes 1 - X (hydra/output_driver.cpp). */
   expr = lpe.substr((begin < lpe.size() && lpe[begin] == '!') ? begin + 1 : begin);
+  error = lpe_osl_unsafe(expr);
+  if (!error.empty()) {
+    return false;
+  }
   flags = coverage ? LPE_RULE_HOLDOUT_COVERAGE :
                      (unoccluded ? LPE_RULE_UNOCCLUDED : LPE_RULE_NORMAL) << (holdout ? 2 : 0);
   return true;
@@ -140,6 +194,167 @@ bool lpe_is_holdout(const ustring &lpe)
   int flags;
   return lpe_split_prefix(lpe.string(), expr, flags, error) &&
          (flags & (LPE_RULE_HOLDOUT | LPE_RULE_HOLDOUT_UNOCCLUDED));
+}
+
+LpeReading lpe_read(const string &authored)
+{
+  /* Without spaces, but in quoted tags, which keep them (tag "key light"): one pass per distinct
+   * expression. */
+  string lpe;
+  bool quoted = false;
+  for (const char c : authored) {
+    quoted ^= c == '\'';
+    if (c != ' ' || quoted) {
+      lpe += c;
+    }
+  }
+
+  LpeReading reading;
+  /* The expressions of Karma's AOVs that a Cycles pass holds exactly. Seen directly are lights,
+   * geometry lights and the dome (visible lights pass), and the other emissive objects (emission
+   * pass, without the lights then). */
+  static const map<string, PassType> passes = {
+      {"C.*[LO]", PASS_COMBINED},
+      {"CL", PASS_VISIBLE_LIGHTS},
+      {"C<L>", PASS_VISIBLE_LIGHTS},
+      {"CO", PASS_EMISSION},
+      {"C<O>", PASS_EMISSION},
+  };
+  const auto pass = passes.find(lpe);
+  if (pass != passes.end()) {
+    reading.type = pass->second;
+    return reading;
+  }
+
+  reading.type = PASS_LPE;
+  reading.lpe = lpe;
+  /* `shadow;X`, `holdout;shadow;X` or `holdouts;shadow;X`. */
+  const string shadow = "shadow;";
+  const size_t at = lpe.find(shadow);
+  if (at != string::npos) {
+    const string prefix = lpe.substr(0, at);
+    const string expr = lpe.substr(at + shadow.size());
+    if (prefix.empty() || prefix == "holdout;" || prefix == "holdouts;") {
+      reading.lpe = prefix + expr;
+      reading.unoccluded = prefix + "unoccluded;" + expr;
+    }
+  }
+  size_t begin = 0;
+  for (size_t end; (end = reading.lpe.find(';', begin)) != string::npos; begin = end + 1) {
+    const string prefix = reading.lpe.substr(begin, end - begin);
+    reading.holdout |= prefix == "holdout" || prefix == "holdouts";
+  }
+  reading.negated = reading.lpe.compare(begin, 1, "!") == 0;
+  return reading;
+}
+
+vector<string> lpe_errors(const vector<string> &lpes)
+{
+  /* One compile: the engine logs each dropped expression once (KNOWN_ISSUES #131). */
+  vector<std::pair<ustring, int>> all;
+  for (const string &lpe : lpes) {
+    all.emplace_back(ustring(lpe), int(all.size()));
+  }
+  LpeTables tables;
+  vector<string> errors;
+  lpe_compile(all, tables, &errors);
+  vector<bool> written(lpes.size(), false);
+  for (const int2 &rule : tables.rule) {
+    written[rule.x] = true;
+  }
+  /* Parse errors, prefixes, the rule and state limits come from the compile; an expression that
+   * compiled but is in no state's rules can never match. */
+  for (size_t i = 0; i < lpes.size(); i++) {
+    if (!written[i] && errors[i].empty()) {
+      errors[i] = "it can never match a light path";
+    }
+  }
+  return errors;
+}
+
+string lpe_pitfall(const string &lpe)
+{
+  string expr = lpe.substr(lpe.rfind(';') == string::npos ? 0 : lpe.rfind(';') + 1);
+  if (!expr.empty() && expr[0] == '!') {
+    expr.erase(0, 1);
+  }
+  const string joins =
+      "'|' joins only the two events next to it, not the sequences around it; write a choice "
+      "of single events in a group, C(<RD>|<RG>)L, or a repetition, C.{0,1}[LO] for "
+      "C[LO]|C.[LO]";
+  struct Group {
+    int elements = 0;
+    int ors = 0;
+  };
+  vector<Group> groups(1);
+  /* End of the leading group when the expression starts with one. */
+  size_t leading_end = string::npos;
+  for (size_t i = 0; i < expr.size(); i++) {
+    const char c = expr[i];
+    if (c == '(') {
+      groups.emplace_back();
+      continue;
+    }
+    if (c == ')') {
+      if (groups.size() < 2) {
+        /* Unbalanced: the parser reports it. */
+        return string();
+      }
+      const Group group = groups.back();
+      groups.pop_back();
+      if (group.ors && group.elements > group.ors + 1) {
+        return joins;
+      }
+      groups.back().elements++;
+      if (groups.size() == 1 && expr[0] == '(' && leading_end == string::npos) {
+        leading_end = i;
+      }
+      continue;
+    }
+    if (c == '|') {
+      groups.back().ors++;
+      continue;
+    }
+    if (leading_end != string::npos) {
+      return "only the leading group " + expr.substr(0, leading_end + 1) +
+             " is read, the rest is ignored";
+    }
+    if (c == '*' || c == '+' || c == '?' || c == '{') {
+      if (c == '{') {
+        i = std::min(expr.find('}', i), expr.size());
+      }
+      /* Modifiers of the element before. */
+      continue;
+    }
+    /* An element: an event <...>, a list [...] (holding events), a quoted label or a symbol. */
+    if (c == '<' || c == '[' || c == '\'') {
+      const char close = c == '<' ? '>' : c == '[' ? ']' : '\'';
+      bool quoted = false;
+      int events = 0;
+      for (i++; i < expr.size(); i++) {
+        if (expr[i] == '\'') {
+          if (close == '\'') {
+            break;
+          }
+          quoted = !quoted;
+        }
+        else if (quoted) {
+        }
+        else if (close == ']' && expr[i] == '<') {
+          events++;
+        }
+        else if (close == ']' && expr[i] == '>') {
+          events--;
+        }
+        else if (expr[i] == close && (close != ']' || events == 0)) {
+          break;
+        }
+      }
+    }
+    groups.back().elements++;
+  }
+  const Group &top = groups[0];
+  return groups.size() == 1 && top.ors && top.elements > top.ors + 1 ? joins : string();
 }
 
 void lpe_compile(const vector<std::pair<ustring, int>> &lpes,

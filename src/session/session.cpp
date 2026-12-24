@@ -21,6 +21,7 @@
 #include "session/output_driver.h"
 #include "session/session.h"
 
+#include "util/debug.h"
 #include "util/log.h"
 #include "util/math.h"
 #include "util/task.h"
@@ -172,6 +173,8 @@ void Session::run_main_render_loop()
   path_trace_->zero_display();
 
   while (true) {
+    run_wait_for_navigation();
+
     RenderWork render_work = run_update_for_next_iteration();
     unique_ptr<RenderBuffers> checkpoint;
 
@@ -255,6 +258,15 @@ void Session::run_main_render_loop()
 
 void Session::thread_run()
 {
+  /* Load the CUDA module (also used by OptiX) while the host syncs the scene, instead of after
+   * it: about 100 ms on the way to the first picture. No path tracing feature, so OptiX makes
+   * no modules here, which depend on the scene. Adaptive compilation needs the scene features. */
+  if ((params.device.type == DEVICE_CUDA || params.device.type == DEVICE_OPTIX) &&
+      !DebugFlags().cuda.adaptive_compile)
+  {
+    device->load_kernels(0);
+  }
+
   while (true) {
     {
       thread_scoped_lock session_thread_lock(session_thread_mutex_);
@@ -334,7 +346,7 @@ RenderWork Session::run_update_for_next_iteration()
   bool reset_buffers = delayed_reset_buffer_params();
 
   /* Update scene */
-  const bool reset_scene = update_scene(delayed_reset_.do_reset);
+  const bool reset_scene = update_scene(reset_buffers);
 
   /* The kernels address the render buffers with the passes of the scene. These can change
    * without a reset of the buffers: the host changed a setting that adds passes (like denoising)
@@ -470,6 +482,20 @@ RenderWork Session::run_update_for_next_iteration()
   }
 
   return render_work;
+}
+
+void Session::run_wait_for_navigation()
+{
+  const double wait_time = render_scheduler_.get_navigation_wait_time();
+  if (wait_time <= 0.0) {
+    return;
+  }
+
+  /* A reset is the next step of the navigation. */
+  thread_scoped_lock pause_lock(pause_mutex_);
+  pause_cond_.wait_for(pause_lock, std::chrono::duration<double>(wait_time), [this] {
+    return delayed_reset_.do_reset || progress.get_cancel();
+  });
 }
 
 bool Session::run_wait_for_work(const RenderWork &render_work)
@@ -717,13 +743,12 @@ void Session::set_samples(const int samples)
     /* A pending reset replaces `params`, it must not bring back the old value. */
     const thread_scoped_lock reset_lock(delayed_reset_.mutex);
     delayed_reset_.session_params.samples = samples;
+    /* Under the same lock: a host may reset from another thread with a copy of `params`. */
+    if (samples == params.samples) {
+      return;
+    }
+    params.samples = samples;
   }
-
-  if (samples == params.samples) {
-    return;
-  }
-
-  params.samples = samples;
 
   {
     const thread_scoped_lock pause_lock(pause_mutex_);
@@ -739,13 +764,12 @@ void Session::set_time_limit(const double time_limit)
     /* A pending reset replaces `params`, it must not bring back the old value. */
     const thread_scoped_lock reset_lock(delayed_reset_.mutex);
     delayed_reset_.session_params.time_limit = time_limit;
+    /* Under the same lock: a host may reset from another thread with a copy of `params`. */
+    if (time_limit == params.time_limit) {
+      return;
+    }
+    params.time_limit = time_limit;
   }
-
-  if (time_limit == params.time_limit) {
-    return;
-  }
-
-  params.time_limit = time_limit;
 
   {
     const thread_scoped_lock pause_lock(pause_mutex_);
@@ -753,6 +777,17 @@ void Session::set_time_limit(const double time_limit)
   }
 
   pause_cond_.notify_all();
+}
+
+void Session::set_sample_subset(const bool use, const int offset, const int length)
+{
+  /* A pending reset replaces `params`, it must not bring back the old values. */
+  const thread_scoped_lock reset_lock(delayed_reset_.mutex);
+  for (SessionParams *session_params : {&delayed_reset_.session_params, &params}) {
+    session_params->use_sample_subset = use;
+    session_params->sample_subset_offset = offset;
+    session_params->sample_subset_length = length;
+  }
 }
 
 void Session::set_pause(bool pause)

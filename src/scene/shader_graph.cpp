@@ -390,7 +390,7 @@ void ShaderGraph::finalize(Scene *scene, bool do_bump, bool bump_in_object_space
     simplify(scene);
 
     if (do_bump) {
-      bump_from_displacement(bump_in_object_space);
+      bump_from_displacement(bump_in_object_space && !world_space_displacement_bump);
     }
 
     ShaderInput *surface_in = output()->input("Surface");
@@ -1308,6 +1308,8 @@ int ShaderGraph::get_num_closures()
              closure_type == CLOSURE_BSDF_F82_CONDUCTOR ||
              closure_type == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
              closure_type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+             closure_type == CLOSURE_BSDF_MICROFACET_GGX_GLINT_ID ||
+             closure_type == CLOSURE_BSDF_LAYERED_ID ||
              closure_type == CLOSURE_BSDF_HAIR_CHIANG_ID ||
              closure_type == CLOSURE_BSDF_HAIR_HUANG_ID)
     {

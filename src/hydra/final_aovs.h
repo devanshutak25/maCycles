@@ -16,7 +16,6 @@
 
 #include <functional>
 #include <string>
-#include <unordered_map>
 
 CCL_NAMESPACE_BEGIN
 class Scene;
@@ -42,9 +41,7 @@ PXR_NS::HdRenderPassAovBindingVector AddFinalAovBindings(
  * beauty), which the output driver keeps for HdCyclesWriteFinalAovs. */
 void FinishFinalAovs(const HdCyclesSession *session,
                      CCL_NS::Scene *scene,
-                     unsigned int version,
-                     std::unordered_map<PXR_NS::TfToken, std::string, PXR_NS::TfToken::HashFunctor>
-                         &passNames);
+                     unsigned int version);
 
 /* The output driver's final tile write: copy the final AOVs of the session's last sync, after
  * `convert` (the AOV's name, its pixels and channels) but for those holding IDs. */

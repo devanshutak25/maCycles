@@ -23,7 +23,8 @@ RenderScheduler::RenderScheduler(TileManager &tile_manager, const SessionParams 
       background_(params.background),
       pixel_size_(params.pixel_size),
       tile_manager_(tile_manager),
-      default_start_resolution_divider_(params.use_resolution_divider ? pixel_size_ * 8 : 0)
+      default_start_resolution_divider_(params.use_resolution_divider ? pixel_size_ * 8 : 0),
+      navigation_resolution_divider_(params.navigation_resolution_divider)
 {
   use_progressive_noise_floor_ = !background_;
 }
@@ -137,6 +138,7 @@ int RenderScheduler::get_total_rendered_samples() const
 void RenderScheduler::reset(const BufferParams &buffer_params)
 {
   buffer_params_ = buffer_params;
+  state_.reset_time = time_dt();
 
   update_start_resolution_divider();
 
@@ -164,6 +166,7 @@ void RenderScheduler::reset(const BufferParams &buffer_params)
   /* TODO(sergey): Choose better initial value. */
   /* NOTE: The adaptive sampling settings might not be available here yet. */
   state_.adaptive_sampling_threshold = 0.4f;
+  state_.next_denoised_check_sample = 0;
 
   state_.last_work_tile_was_denoised = false;
   state_.tile_result_was_written = false;
@@ -190,6 +193,7 @@ void RenderScheduler::reset(const BufferParams &buffer_params)
   display_update_time_.reset();
   rebalance_time_.reset();
   volume_guiding_denoise_time_.reset();
+  denoised_check_time_.reset();
 }
 
 void RenderScheduler::reset_for_next_tile()
@@ -215,6 +219,13 @@ bool RenderScheduler::render_work_reschedule_on_converge(RenderWork &render_work
     return true;
   }
 
+  render_work_reschedule_on_denoised_converge(render_work);
+
+  return false;
+}
+
+void RenderScheduler::render_work_reschedule_on_denoised_converge(RenderWork &render_work)
+{
   state_.path_trace_finished = true;
 
   bool denoiser_delayed;
@@ -223,8 +234,11 @@ bool RenderScheduler::render_work_reschedule_on_converge(RenderWork &render_work
 
   render_work.display.update = work_need_update_display(denoiser_delayed);
   render_work.display.use_denoised_result = denoiser_ready_to_display;
+}
 
-  return false;
+float RenderScheduler::get_adaptive_denoised_threshold() const
+{
+  return adaptive_sampling_.denoised_threshold;
 }
 
 bool RenderScheduler::render_work_reschedule_on_idle(RenderWork &render_work)
@@ -313,6 +327,20 @@ bool RenderScheduler::done() const
   return get_total_rendered_samples() >= get_num_samples();
 }
 
+double RenderScheduler::get_navigation_wait_time() const
+{
+  /* Longer than the time between two steps of a navigation, also when the host is busy. */
+  static const double kNavigationEndInSeconds = 0.25;
+
+  if (navigation_resolution_divider_ == 0 || state_.user_is_navigating ||
+      state_.resolution_divider == pixel_size_)
+  {
+    return 0.0;
+  }
+
+  return max(0.0, state_.reset_time + kNavigationEndInSeconds - time_dt());
+}
+
 RenderWork RenderScheduler::get_render_work()
 {
   check_time_limit_reached();
@@ -389,6 +417,7 @@ RenderWork RenderScheduler::get_render_work()
   render_work.adaptive_sampling.filter = work_need_adaptive_filter();
   render_work.adaptive_sampling.threshold = work_adaptive_threshold();
   render_work.adaptive_sampling.reset = false;
+  render_work.adaptive_sampling.denoised_check = work_need_denoised_check();
 
   /* Denoise volume guiding at power of two samples, but not needed when done. */
   render_work.volume_guiding_denoise = is_power_of_two(state_.num_rendered_samples) && !done();
@@ -489,15 +518,16 @@ void RenderScheduler::set_full_frame_render_work(RenderWork *render_work)
 }
 
 /* Knowing time which it took to complete a task at the current resolution divider approximate how
- * long it would have taken to complete it at a final resolution. */
+ * long it would have taken to complete it at a final resolution.
+ * hdCycles: the final resolution of the denoiser upscale is the lower one it path traces at. */
 static double approximate_final_time(const RenderWork &render_work, const double time)
 {
-  if (render_work.resolution_divider == 1) {
+  if (render_work.denoised_resolution_divider == 1) {
     return time;
   }
 
-  const double resolution_divider_sq = render_work.resolution_divider *
-                                       render_work.resolution_divider;
+  const double resolution_divider_sq = render_work.denoised_resolution_divider *
+                                       render_work.denoised_resolution_divider;
   return time * resolution_divider_sq;
 }
 
@@ -507,8 +537,11 @@ void RenderScheduler::report_work_begin(const RenderWork &render_work)
    *
    * NOTE: The work might have the path trace part be all zero: this happens when a post-processing
    * work is scheduled after the path tracing. Check for whether path tracing is actually happening
-   * as it is expected to happen in the first work. */
-  if (render_work.resolution_divider == pixel_size_ && render_work.path_trace.num_samples != 0 &&
+   * as it is expected to happen in the first work.
+   * hdCycles: the final resolution is the denoised one: with the denoiser upscale the path tracing
+   * divider never reaches the pixel size, and the time limit never started. */
+  if (render_work.denoised_resolution_divider == pixel_size_ &&
+      render_work.path_trace.num_samples != 0 &&
       state_.start_render_time == 0.0)
   {
     state_.start_render_time = time_dt();
@@ -588,6 +621,24 @@ void RenderScheduler::report_denoise_time(const RenderWork &render_work, const d
   denoise_time_.add_average(final_time_approx);
 
   LOG_DEBUG << "Average denoising time: " << denoise_time_.get_average() << " seconds.";
+}
+
+void RenderScheduler::report_denoised_check_time(const double time)
+{
+  denoised_check_time_.add_wall(time);
+  denoised_check_time_.add_average(time);
+
+  /* Check again after a quarter more samples, and after at least ten times the time of this check
+   * to keep its cost low. */
+  const double sample_time = path_trace_time_.get_average();
+  const int num_samples_for_time = (sample_time > 0.0) ? int(10.0 * time / sample_time) + 1 : 0;
+  state_.next_denoised_check_sample = state_.num_rendered_samples +
+                                      max(max(state_.num_rendered_samples / 4,
+                                              adaptive_sampling_.adaptive_step),
+                                          num_samples_for_time);
+
+  LOG_DEBUG << "Denoised error check took " << time << " seconds, next check at "
+            << state_.next_denoised_check_sample << " samples.";
 }
 
 void RenderScheduler::report_volume_guiding_denoise_time(const RenderWork &render_work,
@@ -683,6 +734,9 @@ string RenderScheduler::full_report() const
     result += "  Step: " + to_string(adaptive_sampling_.adaptive_step) + "\n";
     result += "  Min Samples: " + to_string(adaptive_sampling_.min_samples) + "\n";
     result += "  Threshold: " + to_string(adaptive_sampling_.threshold) + "\n";
+    if (adaptive_sampling_.denoised_threshold != 0.0f) {
+      result += "  Denoised Threshold: " + to_string(adaptive_sampling_.denoised_threshold) + "\n";
+    }
   }
 
   result += "\nDenoiser:\n";
@@ -747,6 +801,13 @@ string RenderScheduler::full_report() const
         "  %20s %20f %20f\n", "Denoiser", denoise_time_.get_wall(), denoise_time_.get_average());
   }
 
+  if (adaptive_sampling_.denoised_threshold != 0.0f) {
+    result += string_printf("  %20s %20f %20f\n",
+                            "Denoised Error Check",
+                            denoised_check_time_.get_wall(),
+                            denoised_check_time_.get_average());
+  }
+
   result += string_printf("  %20s %20f %20f\n",
                           "Display Update",
                           display_update_time_.get_wall(),
@@ -760,7 +821,8 @@ string RenderScheduler::full_report() const
   }
 
   const double total_time = path_trace_time_.get_wall() + adaptive_filter_time_.get_wall() +
-                            denoise_time_.get_wall() + display_update_time_.get_wall();
+                            denoise_time_.get_wall() + display_update_time_.get_wall() +
+                            denoised_check_time_.get_wall();
   result += "\n  Total: " + to_string(total_time) + "\n";
 
   result += string_printf(
@@ -1041,6 +1103,22 @@ bool RenderScheduler::work_need_adaptive_filter() const
   return adaptive_sampling_.need_filter(get_rendered_sample());
 }
 
+bool RenderScheduler::work_need_denoised_check() const
+{
+  /* Final renders only: in the viewport the extra denoising would slow down every update. */
+  if (adaptive_sampling_.denoised_threshold == 0.0f || !denoiser_params_.use ||
+      !(background_ || headless_))
+  {
+    return false;
+  }
+
+  if (state_.resolution_divider != pixel_size_ || !work_need_adaptive_filter() || done()) {
+    return false;
+  }
+
+  return state_.num_rendered_samples >= state_.next_denoised_check_sample;
+}
+
 float RenderScheduler::work_adaptive_threshold() const
 {
   if (!use_progressive_noise_floor_) {
@@ -1205,6 +1283,12 @@ void RenderScheduler::update_start_resolution_divider()
   const int long_viewport_axis = max(buffer_params_.width, buffer_params_.height);
   const int max_res_divider_for_desired_size = long_viewport_axis / 128;
 
+  if (navigation_resolution_divider_ != 0) {
+    start_resolution_divider_ = max(
+        min(navigation_resolution_divider_, max_res_divider_for_desired_size), pixel_size_);
+    return;
+  }
+
   if (start_resolution_divider_ == 0) {
     /* Resolution divider has never been calculated before: start with a high resolution divider so
      * that we have a somewhat good initial behavior, giving a chance to collect real numbers. */
@@ -1279,12 +1363,14 @@ bool RenderScheduler::is_denoise_active_during_update() const
 
 bool RenderScheduler::is_denoiser_interactive() const
 {
-  return denoiser_params_.use && denoiser_params_.type == DENOISER_DLSS;
+  /* hdCycles: Not in background (final) renders, which accumulate their samples and denoise once
+   * at the end. */
+  return denoiser_params_.use && denoiser_params_.type == DENOISER_DLSS && !background_;
 }
 
 bool RenderScheduler::work_is_usable_for_first_render_estimation(const RenderWork &render_work)
 {
-  return render_work.resolution_divider == pixel_size_ &&
+  return render_work.denoised_resolution_divider == pixel_size_ &&
          render_work.path_trace.start_sample == sample_offset_;
 }
 
@@ -1295,7 +1381,7 @@ bool RenderScheduler::work_report_reset_average(const RenderWork &render_work)
    * incorrect result when trying to estimate time which would have spent on the final resolution.
    *
    * So we only accumulate average for the latest resolution divider which was rendered. */
-  return render_work.resolution_divider != pixel_size_;
+  return render_work.denoised_resolution_divider != pixel_size_;
 }
 
 void RenderScheduler::check_time_limit_reached()

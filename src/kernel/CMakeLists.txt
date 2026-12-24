@@ -28,6 +28,7 @@ set(SRC_KERNEL_CLOSURE_HEADERS
   closure/bsdf_diffuse.h
   closure/bsdf_diffuse_ramp.h
   closure/bsdf_microfacet.h
+  closure/bsdf_microfacet_glint.h
   closure/bsdf_oren_nayar.h
   closure/bsdf_phong_ramp.h
   closure/bsdf_ray_portal.h
@@ -182,9 +183,11 @@ set(SRC_KERNEL_FILM_HEADERS
   film/aov_passes.h
   film/data_passes.h
   film/deep_passes.h
+  film/light_cache.h
   film/denoising_passes.h
   film/volume_guiding_denoise.h
   film/cryptomatte_passes.h
+  film/cryptomatte_refract.h
   film/light_passes.h
   film/lpe.h
   film/read.h
@@ -230,6 +233,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
 set(SRC_KERNEL_LIGHT_HEADERS
   light/area.h
   light/background.h
+  light/candidate.h
   light/common.h
   light/distribution.h
   light/light.h

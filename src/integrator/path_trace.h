@@ -175,6 +175,20 @@ class PathTrace {
   bool get_render_tile_pixels(const vector<const PassAccessor *> &accessors,
                               const vector<PassAccessor::Destination> &destinations);
 
+  /* hdCycles: the pixels of get_render_tile_pixels() with a pass accessor of these arguments,
+   * read on the device without copying the whole render buffers to the host: see
+   * PathTraceWork::get_render_tile_pixels_on_device(). Nullptr when this cannot be done (several
+   * devices, CPU, full frame buffers): copy the render tile from the device and read it on the
+   * host instead. */
+  /* hdCycles: whether get_render_tile_pixels_on_device() can read the passes: one GPU with room
+   * for the buffer, which this allocates. */
+  bool can_read_render_tile_on_device() const;
+  float *get_render_tile_pixels_on_device(const PassAccessor::PassAccessInfo &pass_access_info,
+                                          const float exposure,
+                                          const int num_samples,
+                                          const int num_components,
+                                          bool use_effective_params);
+
   /* Set pass data for baking. */
   bool set_render_tile_pixels(PassAccessor &pass_accessor, const PassAccessor::Source &source);
 
@@ -239,9 +253,14 @@ class PathTrace {
   void init_render_buffers(const RenderWork &render_work);
   void path_trace(RenderWork &render_work);
   void adaptive_sample(RenderWork &render_work);
+  void adaptive_sample_denoised(RenderWork &render_work);
   void denoise(const RenderWork &render_work);
+  /* hdCycles: the DLSS Super Resolution upscaler of the denoised image. */
+  void set_upscaler_params(const DenoiseParams &params);
   void denoise_volume_guiding_buffers(const RenderWork &render_work, const bool has_volume);
   void cryptomatte_postprocess(const RenderWork &render_work);
+  static uint light_cache_next_fold_sample(const uint num_samples);
+  void light_cache_fold(const RenderWork &render_work);
   void update_display(const RenderWork &render_work);
   void rebalance(const RenderWork &render_work);
   void write_tile_buffer(const RenderWork &render_work);
@@ -255,6 +274,10 @@ class PathTrace {
   /* Prepares the per-kernel thread related guiding structures (e.g., PathSegmentStorage,
    * pointers to the global Field and SegmentStorage)*/
   void guiding_prepare_structures();
+
+  /* Guided Russian roulette: rebuilds the denoised pixel estimate from the render buffer when the
+   * number of samples is a power of two. */
+  void guiding_update_image_buffer();
 
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();
@@ -320,6 +343,13 @@ class PathTrace {
   /* Denoiser which takes care of denoising the big tile. */
   unique_ptr<Denoiser> denoiser_;
 
+  /* hdCycles: DLSS Super Resolution, which upscales the image of denoiser_ (that then runs at the
+   * render resolution). Unavailable or failed: the denoised image stays at the render resolution
+   * for the session and is shown scaled up (upscale_failed_). When only the image is too small for
+   * DLSS, upscaler_ stays and the next work tries again. */
+  unique_ptr<Denoiser> upscaler_;
+  bool upscale_failed_ = false;
+
   /* Denoiser device descriptor which holds the denoised big tile for multi-device workloads. */
   unique_ptr<PathTraceWork> big_tile_denoise_work_;
 
@@ -337,6 +367,11 @@ class PathTrace {
 
   /* The number of already performed training iterations for the guiding field. */
   int guiding_update_count = 0;
+
+#  if defined(WITH_GUIDED_RUSSIAN_ROULETTE)
+  /* Denoised pixel estimate for guided Russian roulette. */
+  unique_ptr<openpgl::cpp::util::ImageSpaceGuidingBuffer> guiding_image_buffer_;
+#  endif
 #endif
 
   /* State which is common for all the steps of the render work.

@@ -55,6 +55,28 @@ struct LpeTables {
   }
 };
 
+/* An expression as authored (Karma's syntax) and the passes that render it. */
+struct LpeReading {
+  /* PASS_LPE, or the pass that holds the light of the expression exactly. NONE: not read. */
+  PassType type = PASS_NONE;
+  /* PASS_LPE: the expression of its pass. A bad one stays here, lpe_errors() says what is wrong.
+   */
+  string lpe;
+  /* `shadow;X`, made of X (in `lpe`) and this `unoccluded;X`, else empty. */
+  string unoccluded;
+  /* `holdout;X`: the alpha is the coverage of the holdouts. */
+  bool holdout = false;
+  /* `!X`: the pass accumulates X, the reader writes 1 - X. */
+  bool negated = false;
+};
+LpeReading lpe_read(const string &authored);
+/* For each expression (as LpeReading holds them) why it renders black, else empty. */
+vector<string> lpe_errors(const vector<string> &lpes);
+/* Why an expression that OSL compiles does not render as written, else empty: `|` joins only the
+ * two elements next to it (lpeparse.cpp parseCat), so `C[LO]|C.[LO]` is C([LO]|C).[LO] (black),
+ * and an expression that starts with a group ends with it, so `(C<RD>L)|(C<RG>L)` is C<RD>L. */
+string lpe_pitfall(const string &lpe);
+
 /* Compile the expressions (Karma syntax) written at the pass offsets. An invalid one is left out
  * with a warning. `errors` gets one entry per expression: empty when it compiled, else why not. */
 void lpe_compile(const vector<std::pair<ustring, int>> &lpes,
@@ -88,6 +110,14 @@ class Film : public Node {
 
   NODE_SOCKET_API(CryptomatteType, cryptomatte_passes)
   NODE_SOCKET_API(int, cryptomatte_depth)
+
+  /* Refracted Cryptomatte (PASS_CRYPTOMATTE_REFRACT): types and passes (two ranks each) like the
+   * ones above, whether external reflections of pass-through surfaces pass too, and whether
+   * samples weigh the luminance of their throughput (else 1). */
+  NODE_SOCKET_API(CryptomatteType, cryptomatte_refract_passes)
+  NODE_SOCKET_API(int, cryptomatte_refract_depth)
+  NODE_SOCKET_API(bool, use_cryptomatte_refract_reflect)
+  NODE_SOCKET_API(bool, use_cryptomatte_refract_weight)
 
   /* Deep output (PASS_DEEP): relative depth within which hits of an object share a deep sample,
    * or an absolute depth when deep_z_bias > 0 (Karma's DCM Z-Bias), holdouts left out of the

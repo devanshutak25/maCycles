@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/instancer.h"
+#include "hydra/object_settings.h"
 #include "hydra/si_observer.h"
 #include "hydra/util.h"
 
@@ -22,6 +23,7 @@
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/sceneGlobalsSchema.h>
+#include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
 
 #include <algorithm>
@@ -54,6 +56,83 @@ HdCyclesInstancer *HdCyclesInstancer::FindInstancer(const SdfPath &id) const
              static_cast<HdCyclesInstancer *>(GetDelegate()->GetRenderIndex().GetInstancer(id));
 }
 
+HdCyclesInstancer *HdCyclesInstancer::FindParentInstancer(const HdSceneIndexPrim &prim) const
+{
+  HdInstancedBySchema instancedBy = HdInstancedBySchema::GetFromParent(prim.dataSource);
+  SdfPath parentId;
+  if (auto pathsDs = instancedBy.GetPaths()) {
+    const VtArray<SdfPath> parentPaths = pathsDs->GetTypedValue(0.0f);
+    if (!parentPaths.empty()) {
+      parentId = parentPaths.front();
+    }
+  }
+  if (parentId.IsEmpty()) {
+    parentId = GetParentId();
+  }
+  return parentId.IsEmpty() ? nullptr : FindInstancer(parentId);
+}
+
+std::vector<VtValue> HdCyclesInstancer::ReadInstanceSetting(const SdfPath &prototypeId,
+                                                            const TfToken &name) const
+{
+  const HdSceneIndexBase *const sceneIndex = GetSceneIndex();
+  const HdSceneIndexPrim prim = sceneIndex ? sceneIndex->GetPrim(GetId()) : HdSceneIndexPrim();
+  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+  const VtValue value = ReadPrimvar(primvars, name);
+  std::vector<VtValue> values;
+  if (!value.IsEmpty()) {
+    VtVisitValue(value, [&](const auto &held) {
+      if constexpr (!VtIsArray<std::decay_t<decltype(held)>>::value) {
+        values.emplace_back(held);
+      }
+      else if (ReadPrimvarInterpolation(primvars, name) != HdInterpolationInstance) {
+        values.assign(held.begin(), held.end());
+      }
+      else if (HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(
+                   prim.dataSource))
+      {
+        for (const int index : topology.ComputeInstanceIndicesForProto(prototypeId)) {
+          if (size_t(index) < held.size()) {
+            values.emplace_back(held[index]);
+          }
+        }
+      }
+    });
+  }
+  if (values.empty()) {
+    if (const HdCyclesInstancer *const parent = FindParentInstancer(prim)) {
+      return parent->ReadInstanceSetting(GetId(), name);
+    }
+  }
+  return values;
+}
+
+bool HdCyclesInstancer::ReadVisibility() const
+{
+  const HdSceneIndexBase *const sceneIndex = GetSceneIndex();
+  const HdBoolDataSourceHandle visibility =
+      sceneIndex ? HdVisibilitySchema::GetFromParent(sceneIndex->GetPrim(GetId()).dataSource)
+                       .GetVisibility() :
+                   nullptr;
+  return !visibility || visibility->GetTypedValue(0.0f);
+}
+
+bool HdCyclesInstancer::IsVisible() const
+{
+  if (!_visible) {
+    return false;
+  }
+  const HdSceneIndexBase *const sceneIndex = GetSceneIndex();
+  const HdCyclesInstancer *const parent = FindParentInstancer(
+      sceneIndex ? sceneIndex->GetPrim(GetId()) : HdSceneIndexPrim());
+  return !parent || parent->IsVisible();
+}
+
+bool HdCyclesInstancer::IsVisibilityModified() const
+{
+  return ReadVisibility() != _visible;
+}
+
 const TfToken &HdCyclesInstancer::CategoriesPrimvar()
 {
   static const TfToken name("__categories");
@@ -69,6 +148,8 @@ void HdCyclesInstancer::Sync(HdSceneDelegate *sceneDelegate,
   if (sceneDelegate) {
     _UpdateInstancer(sceneDelegate, dirtyBits);
   }
+
+  _visible = ReadVisibility();
 
   /* Sampled again for the prototypes, the transform or the instance transforms changed. */
   _samples.clear();
@@ -118,12 +199,10 @@ const std::vector<HdCyclesInstancer::Sample> &HdCyclesInstancer::GetSamples(
   /* Like the rprim transforms, only sampled over the shutter when something moves. The scene
    * index resolves velocities into time samples of the instance transforms. */
   bool moving = false;
-  std::vector<float> sampleTimes;
   for (const HdSampledDataSourceHandle &ds :
        {HdSampledDataSourceHandle(matrixDs), translateDs, rotateDs, scaleDs, transformDs})
   {
-    moving |= !times.empty() && ds &&
-              ds->GetContributingSampleTimesForInterval(times.front(), times.back(), &sampleTimes);
+    moving |= MovesOver(ds, times);
   }
 
   for (const float time : moving ? times : std::vector<float>{0.0f}) {
@@ -194,8 +273,9 @@ void HdCyclesInstancer::SyncPrimvars()
   HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
 
   /* Per-instance primvars for the prototypes' shaders. Constant ones need nothing here: UsdImaging
-   * already passes them on to the prototypes, and turns the constant primvars of native instances
-   * into instance primvars of their instancer. */
+   * already passes them on to prototypes below a point instancer (not to others, for which
+   * ComputeInstanceTransforms adds them), and turns the constant primvars of native instances into
+   * instance primvars of their instancer. */
   _primvars.clear();
   for (const TfToken &name : PrimvarNamesAtInterpolation(primvars, HdInterpolationInstance)) {
     if (TfStringStartsWith(name.GetString(), "hydra:")) {
@@ -205,7 +285,7 @@ void HdCyclesInstancer::SyncPrimvars()
     Primvar &pv = _primvars.emplace_back(Primvar{name, 0, {}, {}});
     /* Object settings of native instances, like the light group: UsdImaging moves the constant
      * primvars of instanceable prims here. Kept with their own type, strings too. */
-    if (TfStringStartsWith(name.GetString(), "cycles:object:")) {
+    if (HdCyclesObjectSettings::IsInstanceSetting(name)) {
       VtVisitValue(ReadPrimvar(primvars, name), [&](const auto &array) {
         if constexpr (VtIsArray<std::decay_t<decltype(array)>>::value) {
           pv.elements.assign(array.begin(), array.end());
@@ -225,16 +305,32 @@ void HdCyclesInstancer::SyncPrimvars()
   {
     Primvar pv{CategoriesPrimvar(), 0, {}, std::vector<VtValue>(instanceDs->GetNumElements())};
     for (size_t i = 0; i < pv.elements.size(); ++i) {
+      VtArray<TfToken> names;
       if (HdCategoriesSchema categories{HdContainerDataSource::Cast(instanceDs->GetElement(i))}) {
-        pv.elements[i] = VtValue(categories.GetIncludedCategoryNames());
+        names = categories.GetIncludedCategoryNames();
       }
+      /* Instances also belong to the categories of the instancer itself. */
+      for (const TfToken &name : _categories) {
+        names.push_back(name);
+      }
+      pv.elements[i] = VtValue(std::move(names));
     }
-    _primvars.push_back(std::move(pv));
+    if (!pv.elements.empty()) {
+      _primvars.push_back(std::move(pv));
+      _categories = {}; /* Now in the elements. */
+    }
   }
 
   if (sceneDelegate) {
     sceneDelegate->GetRenderIndex().GetChangeTracker().MarkInstancerClean(id);
   }
+}
+
+const VtValue &HdCyclesInstancer::Primvar::Element(const size_t i) const
+{
+  static const VtValue empty;
+  const size_t index = constant ? 0 : i;
+  return index < elements.size() ? elements[index] : empty;
 }
 
 /* Primvars of nested instances, at index `outer * numInner + inner` like the transforms. The inner
@@ -256,7 +352,9 @@ static std::vector<HdCyclesInstancer::Primvar> ComposeNested(
       own = std::move(values);
     };
     repeat(pv.values);
-    repeat(pv.elements);
+    if (!pv.constant) {
+      repeat(pv.elements);
+    }
   }
   for (const HdCyclesInstancer::Primvar &pv : outer) {
     const auto match = std::find_if(inner.begin(), inner.begin() + numOwn, [&](const auto &own) {
@@ -297,6 +395,19 @@ static std::vector<HdCyclesInstancer::Primvar> ComposeNested(
           match->elements[i] = merged;
         }
       }
+      else if (!match->constant) {
+        /* An inner instance without a value (an array shorter than the points) has the one of its
+         * outer instance. */
+        for (size_t i = 0; i < match->elements.size(); ++i) {
+          if (match->elements[i].IsEmpty()) {
+            match->elements[i] = pv.Element(i / numInner);
+          }
+        }
+      }
+      continue;
+    }
+    if (pv.constant) {
+      inner.push_back(pv);
       continue;
     }
     inner.push_back({pv.name, pv.width, {}, {}});
@@ -319,11 +430,18 @@ std::vector<VtMatrix4dArray> HdCyclesInstancer::ComputeInstanceTransforms(
     const SdfPath &prototypeId,
     const std::vector<float> &times,
     std::vector<Primvar> *primvars,
-    const std::function<bool(const TfToken &)> &wanted)
+    const std::function<bool(const TfToken &)> &wanted,
+    const bool evenInvisible)
 {
   const SdfPath &id = GetId();
   const HdSceneIndexBase *const sceneIndex = GetSceneIndex();
   const HdSceneIndexPrim prim = sceneIndex ? sceneIndex->GetPrim(id) : HdSceneIndexPrim();
+
+  /* An invisible instancer has no instances, like in Storm (HdStInstancer) and Karma: Hydra keeps
+   * its visibility on the instancer, the prototypes do not inherit it. */
+  if (!_visible && !evenInvisible) {
+    return {VtMatrix4dArray()};
+  }
 
   HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);
   const VtIntArray instanceIndices = topology ?
@@ -395,6 +513,41 @@ std::vector<VtMatrix4dArray> HdCyclesInstancer::ComputeInstanceTransforms(
         localPrimvars.push_back({pv.name, width, std::move(values), std::move(elements)});
       }
     }
+    const HdPrimvarsSchema prototypePrimvars = HdPrimvarsSchema::GetFromParent(
+        sceneIndex ? sceneIndex->GetPrim(prototypeId).dataSource : nullptr);
+    /* Constant object settings and shader primvars of a point instancer apply to all its
+     * instances, as in Karma, also when the prototypes are elsewhere in the stage and do not
+     * inherit them. */
+    for (const TfToken &name :
+         PrimvarNamesAtInterpolation(primvarsSchema, HdInterpolationConstant))
+    {
+      if (HdCyclesObjectSettings::IsInstanceSetting(name)) {
+        if (VtValue value = ReadPrimvar(primvarsSchema, name); !value.IsEmpty()) {
+          localPrimvars.push_back({name, 0, {}, {std::move(value)}, true});
+        }
+        continue;
+      }
+      /* Not those the prototype has (inherited or its own, which wins). Of Karma's own primvars
+       * shaders read only the fake caustics. */
+      if ((TfStringStartsWith(name.GetString(), "karma:") &&
+           !TfStringStartsWith(name.GetString(), "karma:object:fakecaustics")) ||
+          (wanted && !wanted(name)) ||
+          prototypePrimvars.GetPrimvar(name))
+      {
+        continue;
+      }
+      const VtValue value = PrimvarAsFloats(ReadPrimvar(primvarsSchema, name));
+      if (value.GetArraySize() == 1) {
+        const size_t width = HdGetComponentCount(HdGetValueTupleType(value).type);
+        const float *const data = static_cast<const float *>(HdGetValueData(value));
+        std::vector<float> values;
+        values.reserve(instanceIndices.size() * width);
+        for (size_t i = 0; i < instanceIndices.size(); ++i) {
+          values.insert(values.end(), data, data + width);
+        }
+        localPrimvars.push_back({name, width, std::move(values), {}});
+      }
+    }
     if (!_categories.empty()) {
       std::vector<VtValue> elements(instanceIndices.size(), VtValue(_categories));
       localPrimvars.push_back({CategoriesPrimvar(), 0, {}, std::move(elements)});
@@ -402,46 +555,32 @@ std::vector<VtMatrix4dArray> HdCyclesInstancer::ComputeInstanceTransforms(
   }
 
   /* Recurse into the parent instancer. */
-  HdInstancedBySchema instancedBy = HdInstancedBySchema::GetFromParent(prim.dataSource);
-  SdfPath parentId;
-  if (auto pathsDs = instancedBy.GetPaths()) {
-    const VtArray<SdfPath> parentPaths = pathsDs->GetTypedValue(0.0f);
-    if (!parentPaths.empty()) {
-      parentId = parentPaths.front();
-    }
-  }
-  if (parentId.IsEmpty()) {
-    parentId = GetParentId();
-  }
-
-  if (!parentId.IsEmpty()) {
-    if (HdCyclesInstancer *const parentInstancer = FindInstancer(parentId)) {
-      std::vector<Primvar> parentPrimvars;
-      const std::vector<VtMatrix4dArray> parentTransforms =
-          parentInstancer->ComputeInstanceTransforms(
-              id, times, primvars ? &parentPrimvars : nullptr, wanted);
-      /* The inner (local) instance transform applies before the outer one. Either instancer can
-       * have one step only, when it does not move. */
-      std::vector<VtMatrix4dArray> resultTransforms(
-          std::max(transforms.size(), parentTransforms.size()));
-      for (size_t step = 0; step < resultTransforms.size(); ++step) {
-        const VtMatrix4dArray &local = transforms[std::min(step, transforms.size() - 1)];
-        for (const GfMatrix4d &parentTransform :
-             parentTransforms[std::min(step, parentTransforms.size() - 1)])
-        {
-          for (const GfMatrix4d &localTransform : local) {
-            resultTransforms[step].push_back(localTransform * parentTransform);
-          }
+  if (HdCyclesInstancer *const parentInstancer = FindParentInstancer(prim)) {
+    std::vector<Primvar> parentPrimvars;
+    const std::vector<VtMatrix4dArray> parentTransforms =
+        parentInstancer->ComputeInstanceTransforms(
+            id, times, primvars ? &parentPrimvars : nullptr, wanted, evenInvisible);
+    /* The inner (local) instance transform applies before the outer one. Either instancer can
+     * have one step only, when it does not move. */
+    std::vector<VtMatrix4dArray> resultTransforms(
+        std::max(transforms.size(), parentTransforms.size()));
+    for (size_t step = 0; step < resultTransforms.size(); ++step) {
+      const VtMatrix4dArray &local = transforms[std::min(step, transforms.size() - 1)];
+      for (const GfMatrix4d &parentTransform :
+           parentTransforms[std::min(step, parentTransforms.size() - 1)])
+      {
+        for (const GfMatrix4d &localTransform : local) {
+          resultTransforms[step].push_back(localTransform * parentTransform);
         }
       }
-      if (primvars) {
-        *primvars = ComposeNested(std::move(localPrimvars),
-                                  parentPrimvars,
-                                  parentTransforms.front().size(),
-                                  instanceIndices.size());
-      }
-      return resultTransforms;
     }
+    if (primvars) {
+      *primvars = ComposeNested(std::move(localPrimvars),
+                                parentPrimvars,
+                                parentTransforms.front().size(),
+                                instanceIndices.size());
+    }
+    return resultTransforms;
   }
 
   if (primvars) {
