@@ -70,7 +70,7 @@ def _prepare_scene():
     """What the viewport keeps up to date with callbacks: color management, material documents,
     scene settings."""
     from . import materials, overrides, settings
-    color.sync()
+    color.sync(final=True)
     if materials.enabled():
         materials.sync_all()
     overrides.sync_frame()

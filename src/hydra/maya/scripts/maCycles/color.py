@@ -88,8 +88,9 @@ def _set_config(path, scene_linear):
          % (_NAMESPACE, _NAMESPACE), ctypes.byref(config))
 
 
-def sync(*_):
-    """Give Cycles the color management of the scene. True when it changed."""
+def sync(*_, final=False):
+    """Give Cycles the color management of the scene. True when it changed. A failure is a warning,
+    for final renders an error, and the next call tries again."""
     global _current
     wanted = None  # Without color management, colors and textures are used as they are.
     if cmds.colorManagementPrefs(query=True, cmEnabled=True):
@@ -100,8 +101,11 @@ def sync(*_):
         delegate.stop()  # A running render reads its textures with the old configuration.
         _set_config(*(wanted or (None, None)))
     except (OSError, AttributeError, RuntimeError) as e:  # C++ exceptions, missing functions
-        om.MGlobal.displayWarning('Cycles: no color management, colors will be wrong (%s: %s)'
-                                  % (wanted, e))
+        text = 'Cycles: no color management, colors will be wrong (%s: %s)' % (wanted, e)
+        if final:
+            raise RuntimeError(text) from e
+        om.MGlobal.displayWarning(text)
+        return False
     _current = wanted
     return True
 
