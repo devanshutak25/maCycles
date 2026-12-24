@@ -83,6 +83,23 @@ TEST(util_colorspace, srgb_byte_raw_config)
   OCIO::SetCurrentConfig(prev_config);
 }
 
+/* Byte images known to be sRGB do not take a default role that is another color space. */
+TEST(util_colorspace, srgb_byte_default_role)
+{
+  const OCIO::ConstConfigRcPtr prev_config = OCIO::GetCurrentConfig();
+  const OCIO::ConfigRcPtr config = OCIO::Config::CreateRaw()->createEditableCopy();
+  const OCIO::ColorSpaceRcPtr space = OCIO::ColorSpace::Create();
+  space->setName("Other");
+  config->addColorSpace(space);
+  config->setRole("default", "Other");
+  OCIO::SetCurrentConfig(config);
+
+  EXPECT_EQ(ColorSpaceManager::detect_known_colorspace(u_colorspace_srgb_float, "", "", false),
+            u_colorspace_scene_linear_srgb);
+
+  OCIO::SetCurrentConfig(prev_config);
+}
+
 /* Caches made for another configuration are not used, also not for one without the role. */
 TEST(util_colorspace, config_id)
 {

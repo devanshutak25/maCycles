@@ -377,11 +377,9 @@ ustring ColorSpaceManager::detect_known_colorspace(ustring colorspace,
 #  endif
       /* OpenColorIO returns an empty name for roles the configuration does not have (like
        * Houdini's ACES configuration). Byte images are sRGB then, by its interop ID. */
-      /* OpenColorIO's configuration without an OCIO variable only has a raw default role, which
-       * images known to be sRGB are not. */
-      if (role_colorspace && role_colorspace[0] &&
-          !(is_srgb_byte && colorspace_is_data(ustring(role_colorspace))))
-      {
+      /* Images known to be sRGB do not take the role, which can be any color space: raw in
+       * OpenColorIO's configuration without an OCIO variable, ACES2065-1 in the ACES 1 ones. */
+      if (role_colorspace && role_colorspace[0] && !is_srgb_byte) {
         colorspace = role_colorspace;
       }
       else if (!is_float && config->getColorSpace("srgb_rec709_scene")) {
