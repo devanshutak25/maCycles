@@ -1729,8 +1729,11 @@ def surface_shaders():
 
 
 class _Sync(Watcher):
+    played = False  # A playback has ended.
+
     def add_callbacks(self):
-        return [om.MDGMessage.addConnectionCallback(self.on_connection)]
+        return [om.MDGMessage.addConnectionCallback(self.on_connection),
+                om.MConditionMessage.addConditionCallback('playingBack', self.on_playback)]
 
     def trigger(self, node, shader):
         # Dirty propagation brings the changes of the whole upstream network here.
@@ -1740,6 +1743,13 @@ class _Sync(Watcher):
         # Shaders assigned or replaced; connections into tracked shaders dirty them.
         if dst.node().apiType() == om.MFn.kShadingEngine:
             self.on_scene()
+
+    def on_playback(self, playing, *_):
+        # Maya 2027 sends no dirty messages while it plays, not to mayaHydra either: animated
+        # shaders stay at the first frame until playback stops.
+        if not playing:
+            self.played = True
+            self.schedule()
 
     def on_dirty(self, node, plug, shader):
         if plug.partialName(useLongNames=True) == DOC_ATTR or not shader.isValid():
@@ -1763,6 +1773,11 @@ class _Sync(Watcher):
                 self.mark(shader)
         for obj in self.take_dirty():
             update(om.MFnDependencyNode(obj).name())
+        if self.played:
+            self.played = False
+            for shader in surface_shaders():
+                if _is_animated(shader):
+                    update(shader, force=True)
 
 
 _sync = _Sync()
@@ -1787,13 +1802,16 @@ def sync_all():
         update(shader)
 
 
+def _is_animated(shader):
+    return bool(cmds.ls(cmds.listHistory([shader] + terminal_nodes(shader)), type=ANIMATION))
+
+
 def sync_frame():
     """Write the documents of the shaders that the new time changed. Not only the ones marked by
     their callback: it does not come in batch mode before the event loop runs."""
     marked = {om.MFnDependencyNode(obj).name() for obj in _sync.take_dirty()}
     for shader in surface_shaders():
-        if shader in marked or cmds.ls(cmds.listHistory([shader] + terminal_nodes(shader)),
-                                       type=ANIMATION):
+        if shader in marked or _is_animated(shader):
             update(shader)
 
 
