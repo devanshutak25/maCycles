@@ -233,6 +233,9 @@ int HdCyclesRenderPass::GetProgress(int *sample, int *samples, float *progress) 
   *sample = session->progress.get_current_sample();
   *samples = session->params.samples;
   *progress = float(session->progress.get_progress());
+  if (session->progress.get_error()) {
+    return -2;
+  }
   return IsConverged() ? 1 : 0;
 }
 
@@ -281,6 +284,15 @@ bool HdCyclesRenderPass::IsConverged() const
   return _renderParam->AovBindingsConverged();
 }
 
+void HdCyclesRenderPass::ReportError()
+{
+  const Session *const session = _renderParam->session;
+  if (session->progress.get_error() && !_errorReported) {
+    _errorReported = true;
+    TF_RUNTIME_ERROR("Cycles render failed: %s", session->progress.get_error_message().c_str());
+  }
+}
+
 void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassState,
                                   const TfTokenVector &renderTags)
 {
@@ -288,10 +300,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
   Session *const session = _renderParam->session;
 
   /* Before the return below: an error also cancels the session. */
-  if (session->progress.get_error() && !_errorReported) {
-    _errorReported = true;
-    TF_RUNTIME_ERROR("Cycles render failed: %s", session->progress.get_error_message().c_str());
-  }
+  ReportError();
 
   if (session->progress.get_cancel()) {
     return;  // Something went wrong and cannot continue without recreating the session
@@ -855,7 +864,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
   }
 }
 
-void HdCyclesRenderPass::WaitForRender(const HdCyclesRenderCallback callback) const
+void HdCyclesRenderPass::WaitForRender(const HdCyclesRenderCallback callback)
 {
   /* Final frames in hosts that draw once per frame (Maya's ogsRender through mayaHydra): render
    * to completion before the host reads the render buffers. Changes that need another sync stop
@@ -877,6 +886,8 @@ void HdCyclesRenderPass::WaitForRender(const HdCyclesRenderCallback callback) co
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
+  /* Now: a host that gives up on the failed render does not draw again. */
+  ReportError();
   /* The display texture of the last update. */
   session->draw();
 }
@@ -940,7 +951,8 @@ HDCYCLES_NAMESPACE_CLOSE_SCOPE
 
 /* Progress of the newest render pass, for hosts without a Hydra API to ask whether a render has
  * converged (Maya's final renders through mayaHydra call it with ctypes). Returns 1 when the
- * render is done, 0 while it renders, -1 without a render pass. */
+ * render is done, 0 while it renders, -1 without a render pass, -2 when it failed (e.g. out of GPU
+ * memory): its buffers are not an image. */
 extern "C" ARCH_EXPORT int HdCyclesRenderProgress(int *sample, int *samples, float *progress)
 {
   const std::lock_guard<std::mutex> lock(HD_CYCLES_NS::activePassMutex);

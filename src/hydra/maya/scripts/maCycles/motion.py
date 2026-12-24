@@ -114,7 +114,7 @@ def blur(camera, width, height, flags=None):
         cmds.ogsRender(edit=True, activeRenderOverride=OVERRIDE)
         # mayaHydra creates the renderer at its first draw, and only scenes that exist when the
         # recording begins are recorded. The DLL can be loaded without one (AOVs, a new scene).
-        if delegate.progress()[0] < 0:
+        if delegate.progress()[0] == -1:
             draw()
         recording = delegate.motion()
     keys = ('cycles:integrator:motion_blur', 'shutter:open', 'shutter:close',

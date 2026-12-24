@@ -169,8 +169,9 @@ world and depth of field), with the final samples.
 Render passes: the AOVs frame of the Cycles tab writes light, data, Outline and Cryptomatte passes to
 OpenEXR with Render Sequence and batch renders. Motion blur: the Motion Blur frame of the same tab.
 
-Render farms: Maya's Render.exe can end with exit code 0 after a failed render, with every renderer. Set the
-environment variable MAYA_BATCH_RENDERING_STOPS_ON_ERROR=1 to change that.
+Render farms: a failed render (e.g. out of GPU memory) stops "Render -r cycles" with an exit code other
+than 0 and writes no image for that frame. Render without -r cycles can end with exit code 0, as with every
+renderer: set the environment variable MAYA_BATCH_RENDERING_STOPS_ON_ERROR=1 to change that.
 
 Not yet: render layers other than the master layer (untested) and OptiX temporal denoising
 of sequences. During a render in Maya, Cycles

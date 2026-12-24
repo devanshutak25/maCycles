@@ -100,7 +100,7 @@ def stop():
 
 def progress():
     """(state, sample, samples, progress) of the newest Cycles render: state 1 when it is done,
-    0 while it renders, -1 without a render."""
+    0 while it renders, -1 without a render, -2 when it failed."""
     dll = _final_dll()
     if not dll:
         return (-1, 0, 0, 0.0)

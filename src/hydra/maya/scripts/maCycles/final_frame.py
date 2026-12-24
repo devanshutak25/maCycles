@@ -16,6 +16,7 @@ render() is one frame of a camera, render_frames() the frames of an animation wi
 A bake has no motion blur, camera or beauty image: it uses final_settings() and render_frame().
 """
 
+import os
 import time
 from contextlib import contextmanager
 
@@ -107,6 +108,8 @@ def render_frame(camera, width, height, report, progressive=None, **flags):
     mayaHydra applies some changes one draw late (a new camera, a new frame): a draw that
     rendered is followed by another one, until a draw finds the render done and unchanged. The
     first draw does not wait, so that the late changes come before the render that waits.
+
+    A render that fails (e.g. out of GPU memory) raises RuntimeError and leaves no image.
     """
     state = {'cancelled': False, 'rendered': False, 'sliced': False, 'until': 0.0}
     start = time.time()
@@ -144,6 +147,10 @@ def render_frame(camera, width, height, report, progressive=None, **flags):
             if state['cancelled']:
                 delegate.stop()
                 raise Cancelled()
+            if draw and delegate.progress()[0] == -2:
+                if path and os.path.exists(path):  # ogsRender's, black or of an older render.
+                    os.remove(path)
+                raise RuntimeError('Cycles: the render of %s failed, no image written' % camera)
             if state['sliced']:
                 progressive(path)
                 continue  # The same render goes on: not another draw.

@@ -280,8 +280,8 @@ def _gui_render(camera, width, height, status):
 
         try:
             path = final_frame.render(camera, width, height, report, progressive)
-        except Cancelled:
-            _caption(caption[0] + '  (stopped)')
+        except Exception as e:
+            _caption(caption[0] + ('  (stopped)' if isinstance(e, Cancelled) else '  (failed)'))
             raise
         _caption('%s: %.1f s' % (status, time.time() - start))
         return path

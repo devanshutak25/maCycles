@@ -3,9 +3,11 @@
 <!--
   Render -r cycles: batch renders with Cycles through mayaHydra (maCycles plug-in, render.py).
   MAYA_RENDER_DESC_PATH (maCycles.mod) points Maya's Render command here.
+  MAYA_BATCH_RENDERING_STOPS_ON_ERROR: else mayaBatchRenderProcedure turns a failed render into a
+  warning, and Render ends with exit code 0.
 -->
 <renderer desc="Cycles renderer (maCycles)">
-	<melheader s='string $rl=""; string $rp=""; float $resize=-1.; int $interactive=0; loadPlugin -quiet maCycles; python("import maCycles.render; maCycles.render.ensure_final_globals()");'/>
+	<melheader s='string $rl=""; string $rp=""; float $resize=-1.; int $interactive=0; putenv "MAYA_BATCH_RENDERING_STOPS_ON_ERROR" "1"; loadPlugin -quiet maCycles; python("import maCycles.render; maCycles.render.ensure_final_globals()");'/>
 	<meltrailer s='setMayaSoftwareLayers($rl, $rp); setImageSizePercent($resize); mayaBatchRenderProcedure($interactive, "", "", "cycles", ""); python("import maCycles.render; maCycles.render.release()");'/>
 	<sep/>
 	<!-- ______________________________________________________________ -->

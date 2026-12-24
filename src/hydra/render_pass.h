@@ -41,7 +41,8 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
 
   void _MarkCollectionDirty() override;
 
-  void WaitForRender(HdCyclesRenderCallback callback) const;
+  void WaitForRender(HdCyclesRenderCallback callback);
+  void ReportError();
 
   HdCyclesSession *_renderParam;
   // Paused by Stop(), resumed by the next execute
