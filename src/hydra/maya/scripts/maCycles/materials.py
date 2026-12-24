@@ -1057,14 +1057,29 @@ def _image(doc, node, attr, path, space, uv, gain=None, offset=None):
     return _gain_offset(doc, ref, gain, offset, 'color3', node)
 
 
+def _frame_path(node, pattern):
+    """File of the current frame of an image sequence: "<f>" is the frame number, with the zeros
+    of the file name set on the node."""
+    frame = cmds.getAttr(node + '.frameExtension') + cmds.getAttr(node + '.frameOffset')
+    head, tail = pattern.split('<f>', 1)
+    name = re.escape(pattern).replace('<f>', r'(\d+)').replace('<UDIM>', r'\d+')
+    match = re.fullmatch(name, cmds.getAttr(node + '.fileTextureName') or '')
+    digits = [len(match.group(1)) if match else 4, 1, 2, 3, 4, 5, 6]
+    paths = [head + str(frame).zfill(n) + tail for n in digits]
+    return next((p for p in paths if os.path.isfile(p.replace('<UDIM>', '1001'))), paths[0])
+
+
 def _file(doc, node, attr):
     if attr not in TEXTURE_OUTPUTS:
         return None
     # shortcut: Cycles reads "<UDIM>" tiles (Mari); ZBrush and Mudbox tiles (u<U>_v<V>) and
     # explicit tiles need the delegate to read them.
     tiled = cmds.getAttr(node + '.uvTilingMode')
-    path = cmds.getAttr(node + ('.computedFileTextureNamePattern' if tiled else
+    sequence = cmds.getAttr(node + '.useFrameExtension')
+    path = cmds.getAttr(node + ('.computedFileTextureNamePattern' if tiled or sequence else
                                 '.fileTextureName'))
+    if sequence and path and '<f>' in path:
+        path = _frame_path(node, path)
     if attr != 'outColor' and cmds.getAttr(node + '.alphaIsLuminance'):
         color = doc.output(node, 'outColor')
         return _alpha_out(doc, node, attr, doc.luminance(color)) if color is not None else None
