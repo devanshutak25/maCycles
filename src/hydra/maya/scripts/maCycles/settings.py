@@ -723,6 +723,10 @@ def startup():
         from . import bake
         _jobs.append(cmds.scriptJob(event=(event, bake.reset)))
     _jobs.append(cmds.scriptJob(event=('timeChanged', sync_frame)))
+    # User defaults from versions that let mayaHydra keep them.
+    for name in cmds.optionVar(list=True) or []:
+        if name.startswith(RENDERER + '__'):
+            cmds.optionVar(remove=name)
     _sync.start()
     _sync.run()  # Batch mode has no event loop.
 

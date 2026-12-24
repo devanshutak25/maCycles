@@ -8,7 +8,8 @@ temporary() puts the old values back at its end. A Maya that dies inside it cann
 can outlive it in two places, each with a record of the old ones written beside them: the scene
 (saved meanwhile, or by Maya's crash recovery) in its fileInfo, and the user's defaults for new
 scenes, which mayaHydra makes of every setting change, in an optionVar (both reach userPrefs.mel
-only when Maya's interface saves its preferences or exits normally). repair() reads the records.
+only when Maya's interface saves its preferences or exits normally). apply_setting now removes these
+defaults: that record matters for preferences of earlier versions. repair() reads the records.
 """
 
 import ctypes

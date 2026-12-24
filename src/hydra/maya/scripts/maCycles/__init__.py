@@ -57,6 +57,8 @@ def apply_setting(key):
     """Send the attribute of a setting to the render delegate."""
     mel.eval('mayaHydra -r "%s" -updateRenderGlobals "%s"' % (RENDERER, attr_name(key)))
     changed_settings.discard(attr_name(key))
+    # mayaHydra also keeps the value as the user's default, for the first scene of later sessions.
+    cmds.optionVar(remove=attr_name(key))
 
 
 def set_setting(key, value):
