@@ -164,7 +164,7 @@ world and depth of field), with the final samples.
   Options: -s / -e start and end frame, -rd image folder, -cam camera, -samples N, -denoise 0|1,
   -device OPTIX|CUDA|CPU. Batch renders start Maya once before the first frame. Images follow
   Render Settings > Color Management ("Apply Output Transform to Renderer"); EXR files are
-  32-bit float.
+  32-bit float, in the rendering space (ACEScg by default) without that transform.
 
 Render passes: the AOVs frame of the Cycles tab writes light, data, Outline and Cryptomatte passes to
 OpenEXR with Render Sequence and batch renders. Motion blur: the Motion Blur frame of the same tab.

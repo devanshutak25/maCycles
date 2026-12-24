@@ -100,7 +100,8 @@ def startup():
         except RuntimeError as e:
             # The plug-in stays loaded: scenes with Cycles nodes need its node types.
             cmds.warning('Cycles: mayaHydra could not be loaded, Cycles cannot render: %s' % e)
-    from . import materials, nodes, overrides, render, settings, viewport
+    from . import color, materials, nodes, overrides, render, settings, viewport
+    color.startup()
     settings.startup()
     nodes.startup()
     materials.startup()
@@ -110,10 +111,11 @@ def startup():
 
 
 def shutdown():
-    from . import materials, nodes, overrides, render, settings, viewport
+    from . import color, materials, nodes, overrides, render, settings, viewport
     render.deregister()
     viewport.shutdown()
     overrides.shutdown()
     materials.shutdown()
     nodes.shutdown()
     settings.shutdown()
+    color.shutdown()

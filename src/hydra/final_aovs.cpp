@@ -13,8 +13,10 @@
 #include "scene/scene.h"
 #include "scene/shader.h"
 #include "util/color.h"
+#include "util/colorspace.h"
 #include "util/murmurhash.h"
 #include "util/string.h"
+#include "util/transform.h"
 
 #include <pxr/base/arch/export.h>
 #include <pxr/base/tf/diagnostic.h>
@@ -247,7 +249,8 @@ bool IsDataPass(const PassType type)
 }
 
 /* A layer as a texture: RGB, or Y for one channel. OpenEXR linear, in half or full floats, other
- * formats in 16 or 8 bits, colors sRGB encoded. Signed normals are mapped from -1..1 to 0..1. */
+ * formats in 16 or 8 bits, colors sRGB encoded, with Rec.709 primaries whatever scene linear is.
+ * Signed normals are mapped from -1..1 to 0..1. */
 bool WriteTexture(const std::string &path,
                   const Layer &layer,
                   const bool bits16,
@@ -260,7 +263,26 @@ bool WriteTexture(const std::string &path,
   std::vector<float> pixels(size_t(store.width) * store.height * channels);
   for (size_t i = 0; i < pixels.size(); ++i) {
     const float value = layer.pixels[i / channels * layer.channels + i % channels];
-    pixels[i] = srgb ? color_linear_to_srgb(value) : map ? value * 0.5f + 0.5f : value;
+    pixels[i] = map ? value * 0.5f + 0.5f : value;
+  }
+  if (srgb) {
+    if (channels == 3 &&
+        strcmp(ColorSpaceManager::get_scene_linear_interop_id(), "lin_rec709_scene") != 0)
+    {
+      const Transform toRec709 = ColorSpaceManager::get_xyz_to_rec709() *
+                                 transform_inverse(
+                                     ColorSpaceManager::get_xyz_to_scene_linear_rgb());
+      for (size_t i = 0; i < pixels.size(); i += 3) {
+        const float3 color = transform_direction(
+            &toRec709, make_float3(pixels[i], pixels[i + 1], pixels[i + 2]));
+        pixels[i] = color.x;
+        pixels[i + 1] = color.y;
+        pixels[i + 2] = color.z;
+      }
+    }
+    for (float &value : pixels) {
+      value = color_linear_to_srgb(value);
+    }
   }
   OIIO::ImageSpec spec(store.width,
                        store.height,

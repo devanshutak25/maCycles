@@ -24,7 +24,7 @@ import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, delegate, final_frame, motion
+from . import GLOBALS, color, delegate, final_frame, motion
 # Some of these are only here as this module's interface for scripts.
 from .delegate import progress, stop
 from .final_frame import DENOISE, SAMPLES, Cancelled, ensure_final_globals, final_settings, \
@@ -67,8 +67,10 @@ def frames():
 
 
 def _prepare_scene():
-    """What the viewport keeps up to date with callbacks: material documents, scene settings."""
+    """What the viewport keeps up to date with callbacks: color management, material documents,
+    scene settings."""
     from . import materials, overrides, settings
+    color.sync()
     if materials.enabled():
         materials.sync_all()
     overrides.sync_frame()
@@ -134,14 +136,6 @@ def release():
     cmds.file(new=True, force=True)
 
 
-def _ocio_config():
-    path = cmds.colorManagementPrefs(query=True, configFilePath=True)
-    if not path or not cmds.colorManagementPrefs(query=True, cmConfigFileEnabled=True):
-        path = '<MAYA_RESOURCES>/OCIO-configs/Maya2022-default/config.ocio'
-    resources = os.path.join(os.environ['MAYA_LOCATION'], 'resources')
-    return os.path.expandvars(path.replace('<MAYA_RESOURCES>', resources))
-
-
 def _output_transform(pixels):
     """Maya's color management of rendered images, in place: the output transform of the
     renderer (Color Management: Apply Output Transform to Renderer) from the rendering space,
@@ -150,7 +144,7 @@ def _output_transform(pixels):
             query=True, outputTransformEnabled=True, outputTarget='renderer'):
         return
     import PyOpenColorIO as ocio
-    config = ocio.Config.CreateFromFile(_ocio_config())
+    config = ocio.Config.CreateFromFile(color.config_path())
     source = cmds.colorManagementPrefs(query=True, renderingSpaceName=True)
     if cmds.colorManagementPrefs(query=True, outputUseViewTransform=True,
                                  outputTarget='renderer'):

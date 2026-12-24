@@ -121,72 +121,15 @@ ANIMATION = ('time', 'animCurve', 'expression', 'animBlendNodeBase')
 # Maya's luminance (luminance node, alphaIsLuminance, outAlpha of procedural textures).
 MAYA_LUMINANCE = (0.3, 0.59, 0.11)
 
-# Linear Rec.709 primaries (Cycles' scene linear without an OCIO config) from other linear
-# color spaces, Bradford adapted to D65 like the ACES OCIO configs.
-TO_REC709 = {
-    'acescg': ((1.70505, -0.62179, -0.08326), (-0.13026, 1.14080, -0.01055),
-               (-0.02400, -0.12897, 1.15297)),
-    'aces': ((2.52169, -1.13413, -0.38756), (-0.27648, 2.37260, -0.09612),
-             (-0.01538, -0.15298, 1.16835)),
-    'rec2020': ((1.66049, -0.58764, -0.07285), (-0.12455, 1.13290, -0.00835),
-                (-0.01815, -0.10058, 1.11873)),
-    'p3': ((1.22494, -0.22494, 0.0), (-0.04206, 1.04206, 0.0), (-0.01964, -0.07864, 1.09828)),
-}
-# Color attributes that are not colors to convert between color spaces.
-NOT_COLORS = {'opacity', 'transparency', 'outTransparency', 'subsurfaceRadius',
-              'subsurfaceRadiusScale', 'aiTransparency'}
 
-
-def space_kind(name):
-    """Kind of a Maya (OCIO) color space name: 'raw', 'srgb' (sRGB encoded Rec.709),
-    'rec709' (linear) or a key of TO_REC709, '' for other color spaces."""
-    name = (name or '').lower()
-    if 'raw' in name or name in ('data', 'utility - raw', 'non-color'):
-        return 'raw'
-    if 'acescg' in name or 'ap1' in name and 'linear' in name or name == 'lin_ap1':
-        return 'acescg' if 'encoded' not in name else ''
-    if 'aces2065' in name or name == 'lin_ap0':
-        return 'aces'
-    linear = 'linear' in name or name.startswith('lin_')
-    if 'rec.2020' in name or 'rec2020' in name:
-        return 'rec2020' if linear else ''
-    if 'p3' in name:
-        return 'p3' if linear and 'd65' in name else ''
-    if '709' in name or 'srgb' in name:
-        if linear:
-            return 'rec709'
-        if 'srgb' in name and 'ap1' not in name and 'p3' not in name:
-            return 'srgb'
-    return ''
-
-
-def rendering_matrix():
-    """Matrix from Maya's rendering space to Cycles' scene linear, None for none.
-
-    Cycles uses the OCIO config of $OCIO when it is set (its scene linear role is then taken to
-    be Maya's rendering space), else linear Rec.709.
-    """
-    if os.environ.get('OCIO') or not cmds.colorManagementPrefs(query=True, cmEnabled=True):
-        return None
-    return TO_REC709.get(space_kind(cmds.colorManagementPrefs(query=True,
-                                                              renderingSpaceName=True)))
-
-
-def colorspace(name):
-    """MaterialX color space of a Maya input color space ('' lets Cycles decide), and the
-    matrix to apply to colors read as raw for linear color spaces Cycles has no name for."""
+def colorspace(name, path):
+    """Cycles color space of an image with a Maya input color space, or by Maya's file rules:
+    Cycles has Maya's OpenColorIO configuration (color.py)."""
     if not cmds.colorManagementPrefs(query=True, cmEnabled=True):
-        return 'raw', None  # Maya uses the file's values.
-    if os.environ.get('OCIO'):
-        return name or '', None  # Cycles looks the name up in the same OCIO config.
-    kind = space_kind(name)
-    if kind in TO_REC709:
-        return 'raw', TO_REC709[kind]
-    return {'raw': 'raw', 'srgb': 'srgb_texture', 'rec709': 'lin_rec709'}.get(kind, ''), None
-
-
-def _convert(matrix, color):
-    return tuple(max(0.0, sum(m * c for m, c in zip(row, color))) for row in matrix)
+        return 'data'  # Maya uses the file's values.
+    if not name or name == 'auto':
+        return cmds.colorManagementFileRules(evaluate=path or '') or ''
+    return name
 
 
 class Ref(object):
@@ -238,7 +181,6 @@ class Document(object):
         self.cache = {}
         self.visiting = set()
         self.unsupported = set()
-        self.matrix = rendering_matrix()
 
     # Document
 
@@ -344,10 +286,7 @@ class Document(object):
         if type in ('color3', 'vector3', 'vector2'):
             size = 2 if type == 'vector2' else 3
             value = tuple(value) if isinstance(value, tuple) else (value,) * size
-            value = tuple(float(v) for v in value[:size])
-            if type == 'color3' and self.matrix and self.is_color(node, attr):
-                value = _convert(self.matrix, value)
-            return value
+            return tuple(float(v) for v in value[:size])
         if isinstance(value, tuple):
             value = value[0]
         if type == 'boolean':
@@ -355,13 +294,6 @@ class Document(object):
         if type == 'integer':
             return int(value)
         return float(value)
-
-    @staticmethod
-    def is_color(node, attr):
-        """Whether an attribute holds a color in Maya's rendering space."""
-        plug = _plug(node, attr)
-        fn = om.MFnAttribute(plug.attribute())
-        return fn.usedAsColor and fn.name not in NOT_COLORS
 
     @staticmethod
     def children(node, attr):
@@ -622,15 +554,6 @@ class Document(object):
     def mix(self, bg, fg, fac, type, base):
         return self.node('mix', type, [('fg', type, fg), ('bg', type, bg), ('mix', 'float', fac)],
                          base)
-
-    def transform(self, ref, matrix):
-        """Color times a 3x3 matrix."""
-        vector = self.cast(ref, 'vector3')
-        rows = [self.node('dotproduct', 'float', [('in1', 'vector3', vector),
-                                                  ('in2', 'vector3', row)],
-                          '%s_m%d' % (ref.name, i)) for i, row in enumerate(matrix)]
-        return self.node('combine3', 'color3', [('in%d' % (i + 1), 'float', r)
-                                                for i, r in enumerate(rows)], ref.name + '_space')
 
     def texcoord(self, node, attr):
         """UVs connected to a texture, else the default ones."""
@@ -1028,11 +951,6 @@ def _texture2d(doc, node, attr, color):
     return _alpha_out(doc, node, attr, doc.luminance(color))
 
 
-# Cycles names of the MaterialX color spaces colorspace() returns.
-CYCLES_COLORSPACES = {'srgb_texture': '__builtin_srgb', 'lin_rec709': 'scene_linear',
-                      'raw': 'data'}
-
-
 def _image(doc, node, attr, path, space, uv, gain=None, offset=None):
     """Image texture through the native Cycles node, which keeps the colors of images with
     alpha unpremultiplied (channel packed) like Maya, and gives the alpha."""
@@ -1040,9 +958,8 @@ def _image(doc, node, attr, path, space, uv, gain=None, offset=None):
         return None
     if path and not os.path.isabs(path):
         path = cmds.workspace(expandName=path)
-    name, matrix = colorspace(space)
+    name = colorspace(space, path)
     inputs = [('filename', 'string', path or ''), ('alpha_type', 'string', 'channel_packed')]
-    name = CYCLES_COLORSPACES.get(name, name) if not os.environ.get('OCIO') else name
     if name:
         inputs.append(('colorspace', 'string', name))
     if uv is not None:
@@ -1057,8 +974,6 @@ def _image(doc, node, attr, path, space, uv, gain=None, offset=None):
             return _alpha_out(doc, node, attr, alpha)
         return alpha if attr == 'outAlpha' else _transparency(doc, alpha)
     ref = Ref(image.name, 'color3', 'color')
-    if matrix:
-        ref = doc.transform(ref, matrix)
     return _gain_offset(doc, ref, gain, offset, 'color3', node)
 
 
