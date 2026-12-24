@@ -18,7 +18,7 @@ import maya.cmds as cmds
 import maya.mel as mel
 
 from . import GLOBALS, RENDERER, attr_name, apply_setting, changed_settings, ensure_globals, \
-    restart_viewports, set_setting, setting_scope
+    keep_unmodified, restart_viewports, set_setting, setting_scope
 from .watcher import Watcher
 
 WINDOW = 'maCyclesRenderSettings'
@@ -425,7 +425,8 @@ def sync_device(*_):
     if cmds.about(batch=True) or not ensure_globals() or not _exists('cycles:device'):
         return
     if _value('cycles:device') != device():
-        set_setting('cycles:device', device())
+        with keep_unmodified():
+            set_setting('cycles:device', device())
 
 
 # Scene
@@ -437,7 +438,8 @@ def sync_scene(*_):
         return
     z_up = cmds.upAxis(query=True, axis=True) == 'z'
     if bool(cmds.getAttr('%s.%s' % (GLOBALS, attr_name('cycles:world:z_up')))) != z_up:
-        set_setting('cycles:world:z_up', z_up)
+        with keep_unmodified():
+            set_setting('cycles:world:z_up', z_up)
 
 
 # Window

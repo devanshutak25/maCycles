@@ -10,6 +10,8 @@ shading networks to Cycles as MaterialX documents and the depth of field of the 
 and registers the "cycles" renderer for final renders (render.py).
 """
 
+from contextlib import contextmanager
+
 import maya.cmds as cmds
 import maya.mel as mel
 import maya.utils
@@ -26,12 +28,24 @@ def attr_name(key):
     return RENDERER + '__' + key.replace(':', '_mtohns_')
 
 
+@contextmanager
+def keep_unmodified():
+    """For changes of the plug-in's own: a scene without unsaved changes stays one."""
+    modified = cmds.file(query=True, modified=True)
+    try:
+        yield
+    finally:
+        if not modified:
+            cmds.file(modified=False)
+
+
 def ensure_globals():
     """Create the render setting attributes on defaultRenderGlobals. False without mayaHydra."""
     if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
         return False
     if not cmds.attributeQuery(attr_name('cycles:samples'), node=GLOBALS, exists=True):
-        mel.eval('mayaHydra -createRenderGlobals -r "%s"' % RENDERER)
+        with keep_unmodified():
+            mel.eval('mayaHydra -createRenderGlobals -r "%s"' % RENDERER)
     return True
 
 
