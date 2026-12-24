@@ -40,12 +40,20 @@ Render -usdVersion 0.25.5 -r cycles -s 1 -e 10 -rd D:\renders scene.mb
 
 **Known limitations** (all of them are in the [artist README](src/hydra/maya/package/README.txt), section 5)
 
-- Tested on one PC with an NVIDIA RTX 4090. Other cards, PCs without an NVIDIA card and CUDA are untested. No AMD or
-  Intel GPU rendering.
-- TODO(v1) Colors do not follow Maya's rendering space (ACEScg by default) consistently.
-- TODO(v1) Animated materials and animated Cycles light and object settings stay at the first frame in sequences.
-- TODO(v1) File textures with "Use Image Sequence" show one fixed image.
-- Render Setup layers are untested.
+- Tested on one PC with an NVIDIA RTX 4090, with Maya 2026 and 2027. Other cards and PCs without an NVIDIA card are
+  untested; CUDA was tested in batch renders only. No AMD or Intel GPU rendering.
+- During viewport playback, animated Cycles light and object settings keep their value, and in Maya 2027 animated
+  materials too. Final renders are right.
+- A displacement texture needs a texture on the surface shader too, else the mesh has no UVs. Glint BSDF needs a texture
+  on its Color. A volume shader needs a surface shader in its shading group, or goes on the surface shader itself.
+- With Arnold's plug-in loaded, File > New switches a Cycles viewport back to Viewport 2.0.
+- The first OptiX render with Open Shading Language prepares GPU code for 10 to 12 minutes.
+- `Render scene.mb` without `-r cycles` can end with exit code 0 after a failed render, as with every renderer.
+  `Render -r cycles` ends with another code.
+- Custom OpenColorIO configurations without an EXR file rule: EXR textures on automatic are read as linear Rec.709.
+- The node type ids are in Autodesk's internal range and may change. Then Cycles nodes in `.mb` files become unknown
+  nodes; `.ma` files store the names of the types. Save important scenes as `.ma`.
+- Render Setup layers: tested with one layer that overrides a color.
 - Not translated: aiColorCorrect, aiUserDataColor, aiTriplanar, aiRampRgb, aiNoise, Maya's procedural noises, projection
   and bump3d.
 - OpenVDB volumes only through USD, not from aiVolume, Bifrost or Maya fluids.
@@ -127,8 +135,9 @@ The `maCycles` plug-in (Python, `plug-ins/` and `scripts/maCycles/` of the modul
   `cyclesRgbRamp`, `cyclesMixClosure`, ...), with Blender's inputs, labels, menus, panels and defaults, in a
   **Cycles** section of the Hypershade and Node Editor create lists. They connect to each other and to Maya nodes
   both ways; color ramps and curves are Maya ramps. A shading group's Cycles volume and displacement shaders are
-  rendered with its Cycles surface shader (a volume shader alone goes on the surface shader). The nodes are generated at build time from the Cycles node registry
-  (`maya/shader2maya.py`, like the Houdini shader nodes) with a MaterialX node definition per node
+  rendered with its Cycles surface shader (a volume shader alone goes on the surface shader). The nodes are generated at
+  build time from the Cycles node registry (`maya/shader2maya.py`, like the Houdini shader nodes) with a MaterialX node
+  definition per node
   (`mtlx/cycles_nodes.mtlx`, found through `PXR_MTLX_PLUGIN_SEARCH_PATHS`); the render delegate creates the Cycles
   node of each. Maya's own viewport shows them with a simple diffuse
   color; software renders do not show them.

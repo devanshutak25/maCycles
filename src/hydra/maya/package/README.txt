@@ -136,7 +136,7 @@ Materials:
 - Script node (OSL): create Cycles > Script, choose an .osl or .oso file in Shader File and press Load
   Shader: the shader's inputs appear under Extra Attributes. Press it again after editing the file.
   Turn on Cycles > Render Settings > Device > Open Shading Language, or the node renders black.
-  The first OptiX render with it can take several minutes to start while the GPU code is prepared.
+  The first OptiX render with it can take 10 minutes or more to start while the GPU code is prepared.
 
 Volumes: Cycles > Import OpenVDB Volume... loads a .vdb file or a numbered sequence as a USD stage with a
 Principled Volume shader (select an aiVolume first to take its file). To change the look, select
@@ -179,30 +179,37 @@ Render farms: a failed render (e.g. out of GPU memory) stops "Render -r cycles" 
 than 0 and writes no image for that frame. Render without -r cycles can end with exit code 0, as with every
 renderer: set the environment variable MAYA_BATCH_RENDERING_STOPS_ON_ERROR=1 to change that.
 
-Not yet: render layers other than the master layer (untested) and OptiX temporal denoising
-of sequences. During a render in Maya, Cycles
-viewports pause and then start again, and Maya waits for the render (like Maya Software): Esc
+Render Setup layers render, in the Render View and with "Render -r cycles". Tested with one layer that
+overrides a color; larger setups are untested. Not yet: OptiX temporal denoising of sequences.
+
+During a render in Maya, Cycles viewports pause and then start again, and Maya waits for the render (like Maya Software): Esc
 stops it; the Render View's stop button is for IPR only.
 
 
 5. Known limitations
 --------------------
 
-- Tested on one PC only (Windows 11, NVIDIA RTX 4090). Other graphics cards, PCs without an NVIDIA card and
-  CUDA are untested. AMD and Intel graphics cards are not used.
-- TODO(v1) Colors: materials, lights and the image do not follow Maya's rendering space (ACEScg by default)
-  consistently; colors can look too saturated.
-- TODO(v1) Animated material attributes and animated Cycles settings of lights and objects keep the value of
-  the first frame in sequences and batch renders.
-- TODO(v1) File textures with "Use Image Sequence" show one fixed image.
-- TODO(v1) A material that cannot be translated can stop a final render.
-- TODO(v1) A failed GPU render (for example out of memory) in a batch render can write a black image. Check
-  the log for errors.
-- TODO(v1) A texture on Cosine Power of a phong shader gives the wrong roughness.
-- Undo of a Cycles render setting changes the value, but the viewport can keep the old look until you
-  restart its render (Cycles > Restart Viewport Render).
-- Cycles render settings also become the starting values of new scenes, in the next Maya session too. This
-  includes Override Lighting, Clay and the world.
+- Tested on one PC only (Windows 11, NVIDIA RTX 4090) with Maya 2026 and Maya 2027. Other graphics cards and PCs
+  without an NVIDIA card are untested, and CUDA was tested in batch renders only. AMD and Intel graphics cards
+  are not used.
+- While a Cycles viewport plays an animation, animated Cycles settings of lights and objects keep their value.
+[2027]
+  Animated materials keep the look of the first frame during playback too, because Maya sends no change then.
+  They are right again when playback stops and when you scrub.
+[/2027]
+  Final renders are right.
+- Displacement: a texture on the displacement shader alone moves the whole mesh by one value, because Maya gives
+  Cycles no UVs when the surface shader has no texture. Section 3, Materials, has a workaround.
+- A volume shader in a shading group without a surface shader shows as a grey surface. Connect it as the surface
+  shader.
+- Glint BSDF needs a texture on its Color.
+- With Arnold's plug-in loaded, File > New switches a Cycles viewport back to Viewport 2.0, sometimes a moment
+  later. Choose Cycles > Render Viewport with Cycles again.
+- Custom OpenColorIO configurations without a file rule for EXR: EXR textures on automatic color space are read
+  as linear Rec.709. Maya's own configurations are not affected.
+- Animated numbers in aiImage file names and movie files as textures are untested.
+- In an open Cycles render settings window, menus show an undone value only after you open the window again.
+- After an update from 0.1.0, the first new scene can still start with render settings that the old version kept.
 - Panorama, Override Lighting and Material Override also change final frames.
 - Final frames rendered in the Maya window use the tile size, BVH, Simplify and "Use CPU Too" that the viewport
   started with. Batch renders use the current ones.
@@ -217,14 +224,17 @@ stops it; the Render View's stop button is for IPR only.
   loaded; a MayaUSD other than 0.38.0 may still crash.
 - Cycles turns off mayaHydra's camera prims (MAYA_HYDRA_USE_CAMERA_PRIM=0) for every Hydra renderer.
 [/2027]
-- The first OptiX render with a feature can freeze Maya for minutes while GPU code is prepared. OpenVDB volumes
-  together with the Script node on OptiX took more than 15 minutes here: use the CPU for that.
-- Final frames: see section 4 for what is not supported yet.
+- The first OptiX render with a feature can freeze Maya for minutes while GPU code is prepared. The first one with
+  Open Shading Language took 10 to 12 minutes here, and as long again for a scene that also has OpenVDB volumes.
+  Later renders with the same driver start at once. The CPU has no such wait.
+- Final frames: see section 4 for what is not supported yet, and for the exit code of "Render scene.mb" without
+  -r cycles.
 - In scenes with file textures, a Cycles viewport restarts once about 3 seconds after it starts (this
   makes sure the textures get their UVs). This is expected. If a texture that loads slowly still has
   no UVs, choose Cycles > Restart Viewport Render.
 - Not translated yet: aiColorCorrect, aiUserDataColor, aiTriplanar, aiRampRgb, aiNoise, Maya's
-  procedural noises, projection, bump3d; ramp noise and Four Corner ramps.
+  procedural noises, projection, bump3d; ramp noise and Four Corner ramps;
+  Coverage, Mirror, Stagger and Translate Frame of place2dTexture; UDIM file names of ZBrush and Mudbox.
 - OpenVDB volumes only through USD (Cycles > Import OpenVDB Volume, or your own USD stages): not from
   aiVolume, Bifrost or Maya fluids directly. Maya's own viewport does not draw them. Very wide volumes can
   show cuts and speckles: turn on Volumes > Biased.
@@ -238,8 +248,10 @@ stops it; the Render View's stop button is for IPR only.
 - A scene saved with Cycles shader nodes opens in a Maya without Cycles with "unknown node" warnings;
   Maya keeps the nodes, and they work again in the Cycles shortcut. Cycles settings of lights and
   objects can be lost if you save the scene there.
-- The Cycles shader nodes do not have node ids registered at Autodesk. Another plug-in could use the same
-  ones. Save important scenes as Maya ASCII (.ma), which does not store the ids.
+- The Cycles shader nodes do not have node ids registered at Autodesk: the ids are in the range Autodesk keeps for
+  internal use. Another plug-in could use the same ones, and a later version of maCycles may change them. Maya
+  Binary files (.mb) store the ids, so the Cycles nodes in them can then become unknown nodes. Save important scenes
+  as Maya ASCII (.ma), which stores the names of the node types.
 - GPU memory: other programs using the GPU (games, other 3D apps, browsers) leave less for Cycles.
   If the viewport stays black on a big scene, close them or switch the device to CPU in Render Settings.
 
