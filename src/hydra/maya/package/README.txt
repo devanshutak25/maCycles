@@ -1,11 +1,11 @@
-Cycles for Maya @MAYA@ (maCycles) - test build
-============================================
+Cycles for Maya @MAYA@ (maCycles)
+===============================
 
 Blender's Cycles path tracer inside Maya @MAYA@. Cycles renders in the Maya viewport (through mayaHydra,
 which comes with MayaUSD): your Maya meshes, materials, lights and cameras, and USD stages. It adds a
 Cycles menu with render settings, translates Maya materials, and has Blender's Cycles shader nodes.
 
-This is a test build. Please report problems (see "Reporting a problem" below).
+Downloads, changelog and problem reports: https://github.com/devanshutak25/maCycles
 
 
 1. Requirements
@@ -14,12 +14,11 @@ This is a test build. Please report problems (see "Reporting a problem" below).
 - Windows 10 or 11, 64-bit.
 - Autodesk Maya @MAYA@ with MayaUSD @MAYAUSD@. The installer warns you if your MayaUSD version is
   different. Other versions are untested: Cycles may not load, or Maya may crash. If that happens,
-  install MayaUSD @MAYAUSD@.
+  install MayaUSD @MAYAUSD@ (https://github.com/Autodesk/maya-usd/releases).
 - Graphics card:
-  - Recommended: NVIDIA RTX (20 series or newer) with NVIDIA driver 570 or newer. Cycles renders on
-    the GPU with OptiX.
-  - Anything else (older NVIDIA cards, AMD, Intel, or no driver update): Cycles renders on the CPU.
-    Everything works, it is just slower.
+  - Recommended: NVIDIA RTX (20 series or newer) with NVIDIA driver 580 or newer. Cycles renders on
+    the GPU with OptiX. An older driver is not used: Cycles then renders on the CPU.
+  - Anything else (older NVIDIA cards, AMD, Intel): Cycles renders on the CPU, which is slower.
 - About 400 MB of disk space. No administrator rights are needed.
 
 
@@ -34,7 +33,8 @@ This is a test build. Please report problems (see "Reporting a problem" below).
    - The installer checks Maya, MayaUSD and your graphics card and tells you what it found.
    - It asks for an install folder. Press Enter to use the default
      (C:\Users\<you>\AppData\Local\@DIR@), or type another folder (use a new or empty folder whose
-     path has only plain English letters, for example D:\maCycles).
+     path has only plain English letters, for example D:\@DIR@). If your user name has other
+     letters, the default is C:\@DIR@.
 4. When it says "maCycles is installed", press a key to close the window. You can delete the
    unzipped folder and the zip now.
 
@@ -45,7 +45,13 @@ The installer adds:
   as <name>.maCycles-backup and put back when you uninstall.
 It does not change your Maya preferences.
 
-Installing a newer build: run its install.bat and choose the same folder. It replaces the old one.
+Installing a newer version (also over 0.1.0): run its install.bat and choose the same folder. It
+replaces the old one. If you choose another folder, the shortcuts use the new one; you can then run
+uninstall.bat in the old folder. Both leave your scenes alone.
+
+Cycles for Maya 2026 and for Maya 2027 are separate downloads and can be installed side by side. Each
+has its own folder: if you choose the folder of the other one, the installer adds the Maya version to
+the folder name.
 
 
 3. First render
@@ -68,8 +74,8 @@ Installing a newer build: run its install.bat and choose the same folder. It rep
 
 Cycles menu (main menu bar):
 - Render Settings... : Blender-style panels: Device (Automatic / OptiX / CUDA / CPU, GPU devices,
-  Use CPU Too), Sampling (samples, noise threshold, viewport sampling, denoising incl. DLSS upscaling
-  in the viewport, sampling pattern, animated seed), Light Paths, Lights, Film (exposure, transparent
+  Use CPU Too), Sampling (samples, noise threshold, viewport sampling, denoising,
+  sampling pattern, animated seed), Light Paths, Lights, Film (exposure, transparent
   background, pixel filter, mist), Outlines, Volumes, Simplify (texture/volume resolution, culling),
   Subdivision, Curves, Camera (disable depth of field, bokeh, panoramas), Override (see "Lookdev"),
   Performance (pixel size, tile size, BVH) and the World (color, sky or environment texture) used
@@ -163,6 +169,9 @@ world and depth of field), with the final samples.
 Render passes: the AOVs frame of the Cycles tab writes light, data, Outline and Cryptomatte passes to
 OpenEXR with Render Sequence and batch renders. Motion blur: the Motion Blur frame of the same tab.
 
+Render farms: Maya's Render.exe can end with exit code 0 after a failed render, with every renderer. Set the
+environment variable MAYA_BATCH_RENDERING_STOPS_ON_ERROR=1 to change that.
+
 Not yet: render layers other than the master layer (untested) and OptiX temporal denoising
 of sequences. During a render in Maya, Cycles
 viewports pause and then start again, and Maya waits for the render (like Maya Software): Esc
@@ -172,6 +181,27 @@ stops it; the Render View's stop button is for IPR only.
 5. Known limitations
 --------------------
 
+- Tested on one PC only (Windows 11, NVIDIA RTX 4090). Other graphics cards, PCs without an NVIDIA card and
+  CUDA are untested. AMD and Intel graphics cards are not used.
+- TODO(v1) Colors: materials, lights and the image do not follow Maya's rendering space (ACEScg by default)
+  consistently; colors can look too saturated.
+- TODO(v1) Animated material attributes and animated Cycles settings of lights and objects keep the value of
+  the first frame in sequences and batch renders.
+- TODO(v1) File textures with "Use Image Sequence" show one fixed image.
+- TODO(v1) A material that cannot be translated can stop a final render.
+- TODO(v1) A failed GPU render (for example out of memory) in a batch render can write a black image. Check
+  the log for errors.
+- TODO(v1) A texture on Cosine Power of a phong shader gives the wrong roughness.
+- Undo of a Cycles render setting changes the value, but the viewport can keep the old look until you
+  restart its render (Cycles > Restart Viewport Render).
+- Cycles render settings also become the starting values of new scenes, in the next Maya session too. This
+  includes Override Lighting, Clay and the world.
+- Panorama, Override Lighting and Material Override also change final frames.
+- Final frames rendered in the Maya window use the tile size, BVH, Simplify and "Use CPU Too" that the viewport
+  started with. Batch renders use the current ones.
+- Render passes of in-between frames (1.5, ...) are saved with the whole frame number and overwrite each other.
+- Images other than EXR are 8-bit, and dark unless "Apply Output Transform to Renderer" is on in Render
+  Settings > Color Management (Maya's default is off).
 [2026]
 - Only through the "Maya @MAYA@ (Cycles)" shortcut (USD 0.25.5); not with Maya's default USD 0.24.11.
 [/2026]
@@ -184,18 +214,25 @@ stops it; the Render View's stop button is for IPR only.
   together with the Script node on OptiX took more than 15 minutes here: use the CPU for that.
 - Final frames: see section 4 for what is not supported yet.
 - In scenes with file textures, a Cycles viewport restarts once about 3 seconds after it starts (this
-  makes sure the textures get their UVs). This is expected.
+  makes sure the textures get their UVs). This is expected. If a texture that loads slowly still has
+  no UVs, choose Cycles > Restart Viewport Render.
 - Not translated yet: aiColorCorrect, aiUserDataColor, aiTriplanar, aiRampRgb, aiNoise, Maya's
   procedural noises, projection, bump3d; ramp noise and Four Corner ramps.
 - OpenVDB volumes only through USD (Cycles > Import OpenVDB Volume, or your own USD stages): not from
-  aiVolume, Bifrost or Maya fluids directly. Maya's own viewport does not draw them.
+  aiVolume, Bifrost or Maya fluids directly. Maya's own viewport does not draw them. Very wide volumes can
+  show cuts and speckles: turn on Volumes > Biased.
 - The Script node (OSL) works on the CPU and OptiX, not CUDA. Load Shader cannot be undone.
 - Cycles shader nodes show a simple diffuse color in Maya's own viewport (Viewport 2.0) and render
   that way in other renderers.
 - USD cameras inside a USD stage have no depth of field in the viewport.
-- Selection highlights, wireframes and manipulators are not drawn in the Cycles render itself.
+[2026]
+- Selection highlights, wireframes and manipulators are not drawn in Cycles viewports.
+[/2026]
 - A scene saved with Cycles shader nodes opens in a Maya without Cycles with "unknown node" warnings;
-  Maya keeps the nodes, and they work again in the Cycles shortcut.
+  Maya keeps the nodes, and they work again in the Cycles shortcut. Cycles settings of lights and
+  objects can be lost if you save the scene there.
+- The Cycles shader nodes do not have node ids registered at Autodesk. Another plug-in could use the same
+  ones. Save important scenes as Maya ASCII (.ma), which does not store the ids.
 - GPU memory: other programs using the GPU (games, other 3D apps, browsers) leave less for Cycles.
   If the viewport stays black on a big scene, close them or switch the device to CPU in Render Settings.
 
@@ -203,7 +240,8 @@ stops it; the Render View's stop button is for IPR only.
 6. Reporting a problem
 ----------------------
 
-Please send:
+Open an issue at https://github.com/devanshutak25/maCycles/issues. Issues are public: do not attach
+anything confidential. Please add:
 - What you did and what happened (a screenshot or screen recording helps a lot).
 - The scene, if you can share it (or a small scene that shows the problem).
 - The file BUILD_INFO.txt from the install folder (it says which build you have).
@@ -230,10 +268,11 @@ It removes the shortcuts and the Maya module file (or puts back what was there b
 the install folder. Scenes you made keep their Cycles settings and nodes.
 
 
-8. Licenses
------------
+8. License
+----------
 
-Cycles is licensed under the Apache License 2.0. The third-party components and their licenses are
+maCycles and Cycles are free software under the Apache License 2.0. Source code:
+https://github.com/devanshutak25/maCycles. The third-party components and their licenses are
 listed in THIRD_PARTY_NOTICES.txt; the license texts are in the "licenses" folder and in
 usd-@USD@\license. Not affiliated with or endorsed by the Blender Foundation, Autodesk or NVIDIA.
 Maya and MayaUSD are not included and are licensed by Autodesk.

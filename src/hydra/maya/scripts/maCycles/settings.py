@@ -15,8 +15,8 @@ from functools import partial
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import GLOBALS, RENDERER, attr_name, apply_setting, ensure_globals, restart_viewports, \
-    set_setting, setting_scope
+from . import GLOBALS, RENDERER, attr_name, apply_setting, delegate, ensure_globals, \
+    restart_viewports, set_setting, setting_scope
 
 WINDOW = 'maCyclesRenderSettings'
 MENU = 'maCyclesMenu'
@@ -518,7 +518,12 @@ def _build(entries):
             continue
         if not _exists(entry['key']):
             continue
-        control = _control(entry['key'], entry['label'], entry['items'], entry['help'])
+        items, tip = entry['items'], entry['help']
+        if (items is DENOISERS or items is UPSCALES) and not delegate.has_dlss():
+            if items is UPSCALES:
+                continue
+            items, tip = DENOISERS[:2], None
+        control = _control(entry['key'], entry['label'], items, tip)
         _controls[entry['key']] = control
         if control and entry['when']:
             _enabled_controls.append((control, entry['when']))
