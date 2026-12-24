@@ -229,6 +229,7 @@ class Document(object):
         self.shader = shader
         self.graph = []
         self.shaders = []
+        self.elements = {}  # shader Ref -> (category, inputs)
         self.definitions = {}
         self.names = set()
         self.cache = {}
@@ -253,6 +254,8 @@ class Document(object):
     def node(self, category, type, inputs, base, shader=False):
         ref = Ref(self.unique(base), type)
         (self.shaders if shader else self.graph).append((category, ref, inputs))
+        if shader:
+            self.elements[ref] = (category, inputs)
         return ref
 
     def xml(self):
@@ -263,6 +266,9 @@ class Document(object):
         displacement = self.displacement()
         if displacement is not None:
             terminals.append(('displacementshader', displacement))
+        # Without the shaders that only blends use.
+        used = [ref for _, ref in terminals]
+        self.shaders = [s for s in self.shaders if s[1] in used]
         material = self.unique('M_' + self.shader)
         graph_name = self.unique('NG_' + self.shader)
         shader_names = {ref.name for _, ref, _ in self.shaders}
@@ -815,9 +821,8 @@ class Document(object):
         """Two surface shaders blended by their inputs: UsdMtlx drops the connections between
         shaders, so MaterialX's mix of surface shaders does not reach Cycles. Shaders of other
         kinds: the one with the larger weight (mask weights: the top one)."""
-        elements = {ref.name: (category, inputs) for category, ref, inputs in self.shaders}
-        bg_category, bg_inputs = elements[bg.name]
-        fg_category, fg_inputs = elements[fg.name]
+        bg_category, bg_inputs = self.elements[bg]
+        fg_category, fg_inputs = self.elements[fg]
         defaults = SHADER_DEFAULTS.get(fg_category)
         if bg_category != fg_category or defaults is None:
             # shortcut: pick a shader, until Cycles closures of each shader can be mixed.
@@ -842,9 +847,6 @@ class Document(object):
             else:
                 value = self.mix(bv, fv, weight, type, '%s_%s' % (base, name))
             inputs.append((name, type, value))
-        # The blended shaders are only used here.
-        self.shaders = [s for s in self.shaders if s[1].name not in (bg.name, fg.name)]
-        self.names.difference_update((bg.name, fg.name))
         return self.node(fg_category, 'surfaceshader', inputs, base, shader=True)
 
     def mix_shader(self, node):
@@ -1736,6 +1738,15 @@ def write(shader, text, force=False):
         plug.setString(text)
 
 
+def update(shader, force=False):
+    """Write the document of a shader. One that fails does not stop the others, or a render."""
+    try:
+        write(shader, document(shader), force)
+    except Exception as e:
+        om.MGlobal.displayWarning('Cycles: no MaterialX document for the shader %s: %s: %s' % (
+            shader, type(e).__name__, e))
+
+
 def shading_group_source(shader, attr):
     """(node, attribute) connected to an attribute of the first shading group of a shader."""
     engines = cmds.listConnections(shader, type='shadingEngine', source=False,
@@ -1813,11 +1824,7 @@ class _Sync(Watcher):
             for _, shader in self.watch_only(items):
                 self.mark(shader)
         for obj in self.take_dirty():
-            shader = om.MFnDependencyNode(obj).name()
-            try:
-                write(shader, document(shader))
-            except Exception as e:  # Keep the other shaders going.
-                om.MGlobal.displayWarning('Cycles: no MaterialX document for %s: %s' % (shader, e))
+            update(om.MFnDependencyNode(obj).name())
 
 
 _sync = _Sync()
@@ -1839,7 +1846,7 @@ def set_enabled(value):
 def sync_all():
     """Write the documents of every surface shader again."""
     for shader in surface_shaders():
-        write(shader, document(shader))
+        update(shader)
 
 
 def refresh(node):
@@ -1849,7 +1856,7 @@ def refresh(node):
         return
     for shader in surface_shaders():
         if node in (cmds.listHistory([shader] + terminal_nodes(shader)) or []):
-            write(shader, document(shader), force=True)
+            update(shader, force=True)
     _sync.on_scene()  # It may be a surface shader only now.
 
 
