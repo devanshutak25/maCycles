@@ -44,6 +44,7 @@
 #include <pxr/base/tf/stopwatch.h>
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hd/dataSourceHash.h>
+#include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
 #include <pxr/imaging/hd/materialConnectionSchema.h>
 #include <pxr/imaging/hd/materialNetworkSchema.h>
 #include <pxr/imaging/hd/materialNodeParameterSchema.h>
@@ -2845,6 +2846,38 @@ static VtValue DisplacementTerminalMethod(const HdMaterialNetworkSchema &network
   return value ? value->GetValue(0.0f) : VtValue();
 }
 
+#ifdef WITH_HYDRA_MAYA
+/* mayaHydra only passes on the surface terminal of a MaterialX document. The Maya plug-in links
+ * the displacement to an input of the surface shader instead, whose node definition
+ * "cycles_displaced__<definition>" (shader2maya.py) is the surface's own plus that input: make it
+ * the displacement terminal again. */
+static HdMaterialNetworkSchema MayaDisplacementTerminal(const HdMaterialNetworkSchema &network,
+                                                        const SdfPath &id)
+{
+  static const std::string prefix = "cycles_displaced__";
+  static const TfToken input("cycles_displacement");
+  const HdTokenDataSourceHandle path =
+      network.GetTerminals().Get(HdMaterialTerminalTokens->surface).GetUpstreamNodePath();
+  if (!path) {
+    return network;
+  }
+  const TfToken surface = path->GetTypedValue(0.0f);
+  const HdTokenDataSourceHandle typeDs = network.GetNodes().Get(surface).GetNodeIdentifier();
+  const std::string type = typeDs ? typeDs->GetTypedValue(0.0f).GetString() : std::string();
+  if (!TfStringStartsWith(type, prefix)) {
+    return network;
+  }
+  HdDataSourceMaterialNetworkInterface networkInterface(id, network.GetContainer(), nullptr);
+  networkInterface.SetNodeType(surface, TfToken(type.substr(prefix.size())));
+  const auto connections = networkInterface.GetNodeInputConnection(surface, input);
+  if (!connections.empty()) {
+    networkInterface.DeleteNodeInputConnection(surface, input);
+    networkInterface.SetTerminalConnection(HdMaterialTerminalTokens->displacement, connections[0]);
+  }
+  return HdMaterialNetworkSchema(networkInterface.Finish());
+}
+#endif
+
 namespace {
 
 /* The fake caustics values of a material as node inputs: constants, or links to the attributes
@@ -3893,6 +3926,9 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       if (!network) {
         network = matSchema.GetMaterialNetwork();
       }
+#ifdef WITH_HYDRA_MAYA
+      network = MayaDisplacementTerminal(network, id);
+#endif
       return SceneLinearColors(network, id);
     };
 

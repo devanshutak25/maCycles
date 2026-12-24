@@ -110,7 +110,11 @@ Lookdev (Cycles > Render Settings):
 
 Materials:
 - Displacement: the Attribute Editor of a displacement shader has Cycles > Displacement Method (Both:
-  displaced surface plus bump for fine detail, Bump only, or Displacement only).
+  displaced surface plus bump for fine detail, Bump only, or Displacement only). The mesh needs
+  enough faces. Maya gives Cycles the UVs of a mesh only when its surface shader has a texture: with
+  a displacement texture alone, connect the texture also to an input that does not change the look,
+  like Ambient Color of a lambert or Coat Color of a standardSurface without coat. Otherwise the
+  whole mesh gets the displacement of one point of the texture.
 - Maya materials are translated for Cycles: standardSurface, openPBRSurface, aiStandardSurface,
   lambert, blinn, phong, phongE, anisotropic, surfaceShader, aiFlat, layeredShader, aiMixShader,
   aiLayerShader, aiStandardHair (on curves), displacement shaders, with file textures (color

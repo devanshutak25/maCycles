@@ -156,8 +156,7 @@ def _fmt(type, value):
 
 
 # Cycles nodes: MaterialX type of the node element for its use as material terminal.
-CYCLES_TERMINALS = {'surface': 'surfaceshader', 'volume': 'volumeshader',
-                    'displacement': 'displacementshader'}
+CYCLES_TERMINALS = {'surface': 'surfaceshader', 'volume': 'volumeshader'}
 # RAMP_TABLE_SIZE in Cycles, the size Blender bakes color ramps and curves to.
 RAMP_TABLE_SIZE = 256
 
@@ -210,7 +209,15 @@ class Document(object):
         terminals = [('surfaceshader', surface)] + self.cycles_terminals()
         displacement = self.displacement()
         if displacement is not None:
-            terminals.append(('displacementshader', displacement))
+            # mayaHydra drops displacement terminals: an input of the surface instead, on its
+            # definition with that input (shader2maya.py). The render delegate makes it the
+            # terminal again.
+            category, inputs = self.elements[surface]
+            definition = category if category.startswith('cycles_') else \
+                'ND_%s_surfaceshader' % category
+            displaced = ('cycles_displaced__' + definition, surface,
+                         inputs + [('cycles_displacement', 'vector3', displacement)])
+            self.shaders = [displaced if s[1] is surface else s for s in self.shaders]
         # Without the shaders that only blends use.
         used = [ref for _, ref in terminals]
         self.shaders = [s for s in self.shaders if s[1] in used]
@@ -379,7 +386,7 @@ class Document(object):
 
     def cycles(self, node, data, terminal):
         """MaterialX element of a Cycles node: in the node graph, or the shader of a material
-        terminal (surface, volume, displacement), whose node definitions have other output types
+        terminal (surface, volume), whose node definitions have other output types
         (shader2maya.py)."""
         key = (node, '#cycles', terminal)
         if key in self.cache:
@@ -851,18 +858,20 @@ class Document(object):
             return None
         node, attr = src
         ref = self._displacement(node, attr)
+        if ref is None:
+            return None
         method = _displacement_method(node)
-        if ref is not None and method:
-            for category, shader_ref, inputs in self.shaders:
-                if shader_ref is ref:
+        if method:
+            for category, element, inputs in self.graph:
+                if element is ref:
                     inputs.append(('displacement_method', 'string', method))
-        return ref
+        return Ref(ref.name, 'vector3', 'displacement')
 
     def _displacement(self, node, attr):
         node_type = cmds.nodeType(node)
         data = nodes.find(node_type)
         if data:
-            return self.cycles(node, data, 'displacement') if data['kind'] == 'displacement' \
+            return self.cycles(node, data, None) if data['kind'] == 'displacement' \
                 else None
         scale = 1.0
         space = 'object'
@@ -886,15 +895,14 @@ class Document(object):
             height = self.cast(height, 'float') if height is not None else None
         if height is None:
             return None
-        # Native Cycles nodes: UsdMtlx/HdMtlx give MaterialX's displacement node the type of a
-        # surface shader in the delegate's document.
+        # Native Cycles nodes: MaterialX's displacement can not connect to a surface input.
         if height.type == 'float':
-            return self.node('cycles_displacement', 'displacementshader', [
+            return self.node('cycles_displacement', 'vector3', [
                 ('height', 'float', height), ('midlevel', 'float', 0.0), ('scale', 'float', scale),
-                ('space', 'string', 'object')], 'SR_' + node, shader=True)
-        return self.node('cycles_vector_displacement', 'displacementshader', [
+                ('space', 'string', 'object')], node)
+        return self.node('cycles_vector_displacement', 'vector3', [
             ('vector', 'color3', self.cast(height, 'color3')), ('midlevel', 'float', 0.0),
-            ('scale', 'float', scale), ('space', 'string', space)], 'SR_' + node, shader=True)
+            ('scale', 'float', scale), ('space', 'string', space)], node)
 
 
 # Texture and utility nodes: (document, node, output attribute) -> Ref or None. Utility nodes
