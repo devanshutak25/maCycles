@@ -311,10 +311,8 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     session->set_pause(false);
   }
 
-  /* husk's configuration does not change. */
-  if (!session->params.background) {
-    static_cast<HdCyclesDelegate *>(GetRenderIndex()->GetRenderDelegate())->RefreshColorConfig();
-  }
+  /* Also in background sessions: a script in mayapy can change it between two renders. */
+  static_cast<HdCyclesDelegate *>(GetRenderIndex()->GetRenderDelegate())->RefreshColorConfig();
 
   /* Final frames wait for the scene, the viewport draws what is there and comes back. */
   const HdCyclesRenderCallback callback = renderCallback.load();
