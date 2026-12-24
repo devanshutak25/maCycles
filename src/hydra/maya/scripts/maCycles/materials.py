@@ -776,7 +776,12 @@ class Document(object):
             elif node_type == 'phong':
                 power = self.input(node, 'cosinePower', 'float')
                 # Beckmann roughness of a Phong exponent
-                roughness = power if isinstance(power, Ref) else math.sqrt(2.0 / (power + 2.0))
+                if isinstance(power, Ref):
+                    roughness = self.op('add', 'float', power, 2.0, node + '_power')
+                    roughness = self.op('divide', 'float', 2.0, roughness, node + '_alpha')
+                    roughness = self.unary('sqrt', 'float', roughness, node + '_roughness')
+                else:
+                    roughness = math.sqrt(2.0 / (power + 2.0))
             else:
                 roughness = self.input(node, 'roughness', 'float')
             values += [
