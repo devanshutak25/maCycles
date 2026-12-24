@@ -1771,8 +1771,12 @@ class _Sync(Watcher):
                 shader_obj = _mobject(shader)
                 items += [(_mobject(node), shader_obj)
                           for node in [shader] + terminal_nodes(shader)]
+            before = dict(self.watched)
             for _, shader in self.watch_only(items):
                 self.mark(shader)
+            # Shaders whose displacement or volume was disconnected
+            for key in before.keys() - self.watched.keys():
+                self.mark(before[key][0][1])
         for obj in self.take_dirty():
             update(om.MFnDependencyNode(obj).name())
         if self.played:
