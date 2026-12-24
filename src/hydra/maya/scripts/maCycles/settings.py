@@ -568,6 +568,8 @@ _sync = _Sync()
 
 def apply_changed():
     """Send the changed and the animated settings to the render delegate, the changed keys."""
+    if not cmds.pluginInfo('mayaHydra', query=True, loaded=True):
+        return []
     names = set(changed_settings)
     changed_settings.clear()
     driven = cmds.listConnections(GLOBALS, source=True, destination=False, connections=True,
