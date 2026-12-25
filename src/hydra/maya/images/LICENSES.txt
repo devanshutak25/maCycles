@@ -1,0 +1,10 @@
+These images are not covered by the Apache License of this repository.
+
+chess_maCycles.jpg       "The Open Chess Set" by Moeen and Mujtaba Sayed / Academy Software Foundation, CC BY 4.0
+                         https://creativecommons.org/licenses/by/4.0/
+                         Arrangement, materials and lighting changed. Background: Poly Haven (CC0).
+room_maCycles.jpg        Models and environment by Poly Haven, CC0
+                         https://polyhaven.com/license
+sinbad_side_by_side.jpg  "Sinbad" by Zi Ye, Maya version by LFA. These renders are CC BY-SA 3.0
+                         https://creativecommons.org/licenses/by-sa/3.0/
+                         Pose, materials and lighting changed. Environment: Poly Haven (CC0).

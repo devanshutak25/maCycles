@@ -8,6 +8,51 @@ and Blender-style render settings.
 Free and open source, [Apache License 2.0](LICENSE). Not affiliated with or endorsed by the Blender Foundation, Autodesk
 or NVIDIA.
 
+## Renders
+
+![The Open Chess Set, rendered with maCycles](src/hydra/maya/images/chess_maCycles.jpg)
+
+*"The Open Chess Set" by Moeen and Mujtaba Sayed / Academy Software Foundation,
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), arrangement, materials and lighting changed. Background:
+[Poly Haven](https://polyhaven.com) (CC0). 1024 samples.*
+
+![A living room, rendered with maCycles](src/hydra/maya/images/room_maCycles.jpg)
+
+*Models and environment: [Poly Haven](https://polyhaven.com) (CC0). 16384 samples.*
+
+### The same Maya scene in maCycles and Arnold
+
+![Sinbad in maCycles, left, and in Arnold, right](src/hydra/maya/images/sinbad_side_by_side.jpg)
+
+*"[Sinbad](https://opengameart.org/content/sinbad-the-ogre)" by Zi Ye, Maya version by LFA,
+[CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/), pose, materials and lighting changed. Environment:
+Poly Haven (CC0). This image is CC BY-SA 3.0. It shows the clean references, not the timed renders.*
+
+Render time to the same noise level at 1920x1080, without a denoiser:
+
+| Sinbad | Noise (RMSE) | maCycles | Arnold |
+|---|---|---|---|
+| GPU, whole frame | 0.0070 | 5.2 s | about 20 s |
+| GPU, sampling only | 0.0070 | 3.0 s | about 18 s |
+| CPU, whole frame | 0.0156 | 233 s | about 103 s |
+| CPU, sampling only | 0.0156 | 228 s | about 102 s |
+
+In this scene maCycles is faster on the GPU and Arnold is faster on the CPU. This is one scene on one PC, not a general
+benchmark:
+
+- Every time is a single run. Arnold's times are interpolated between two sample counts. Other programs used some of the
+  CPU.
+- The two shade skin and cloth differently: in maCycles the skin is 5 to 7 % darker, the straps and belt 20 to 40 %. On
+  the 80 % of the pixels that look alike, Arnold needs about 11 s on the GPU instead of 20 s.
+- The first maCycles frame takes about 7 s. Maya's start and the first compile of the GPU kernels are not included for
+  either renderer.
+- The scale of the area lights was corrected by hand for maCycles, because of a bug in the tested build.
+- Tested with a pre-release build of maCycles 1.0.0 (Cycles 5.4) and Arnold 7.5.4.0 (MtoA 5.6.4) in Maya 2027.3 on
+  Windows 11, GeForce RTX 4090 (driver 621.47), Ryzen 9 5950X.
+
+Arnold, Autodesk and Maya are trademarks or registered trademarks of Autodesk, Inc., and/or its subsidiaries and/or
+affiliates. This project is independent and not affiliated with, sponsored by or endorsed by Autodesk.
+
 ## Download and install
 
 1. Download the zip for your Maya version from [Releases](https://github.com/devanshutak25/maCycles/releases):
