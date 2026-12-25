@@ -55,6 +55,7 @@ The first public release, for Maya 2026 (MayaUSD 0.34.5) and Maya 2027 (MayaUSD 
 - Scaled area lights have the right size and brightness: Maya's in Maya 2027 and Arnold's in both versions. Their scale
   counted twice. Arnold area lights cast shadows in Maya 2027.
 - Arnold sky dome lights use the color space set on their texture.
+- Without a device saved in the render settings, the environment variable `CYCLES_DEVICE` applies in the Maya window.
 - Final frames rendered in the Maya 2027 window no longer show the highlight of selected objects.
 - A final frame could return before it was rendered: a black bake, or the image of the frame before.
 - The fixes of hCycles 1.0, on which this version is based, and its new Glint BSDF node.

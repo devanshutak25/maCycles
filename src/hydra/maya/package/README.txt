@@ -80,7 +80,8 @@ Cycles menu (main menu bar):
   Subdivision, Curves, Camera (disable depth of field, bokeh, panoramas), Override (see "Lookdev"),
   Performance (pixel size, tile size, BVH) and the World (color, sky or environment texture) used
   when the scene has no dome light.
-  The settings are saved with the scene; the device is your own preference. The option box next to
+  The settings are saved with the scene; the device is your own preference. Until you choose one, the
+  environment variable CYCLES_DEVICE (OPTIX, CUDA or CPU) applies when it is set. The option box next to
   Renderer > Hydra Cycles opens the same window. Some settings restart the viewport render.
 - Render Viewport with Cycles, Restart Viewport Render.
 - Light Mixer... : a slider per light group (see "Lookdev").

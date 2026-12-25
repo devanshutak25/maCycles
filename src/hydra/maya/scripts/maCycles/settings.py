@@ -6,7 +6,8 @@
 
 The controls edit mayaHydra's render setting attributes of defaultRenderGlobals, which mayaHydra
 sends to the render delegate. The device is a user preference (optionVar): Cycles reads it from
-CYCLES_DEVICE when a viewport starts rendering.
+CYCLES_DEVICE when a viewport starts rendering. Without a saved preference the user's own
+CYCLES_DEVICE applies.
 """
 
 import os
@@ -397,19 +398,18 @@ _jobs = []
 # Device
 
 def device():
-    return cmds.optionVar(query=DEVICE_VAR) if cmds.optionVar(exists=DEVICE_VAR) else 'AUTO'
+    """The saved preference, else the user's CYCLES_DEVICE."""
+    if cmds.optionVar(exists=DEVICE_VAR):
+        return cmds.optionVar(query=DEVICE_VAR)
+    # With MEL: Python's environment does not see variables set with putenv.
+    return (mel.eval('getenv "CYCLES_DEVICE"') or 'AUTO').upper()
 
 
 def apply_device():
     """Cycles picks the device from CYCLES_DEVICE when a viewport starts rendering. Batch renders
     keep the environment's (Render -device)."""
-    if cmds.about(batch=True):
-        return
-    value = device()
-    if value == 'AUTO':
-        os.environ.pop('CYCLES_DEVICE', None)
-    else:
-        os.environ['CYCLES_DEVICE'] = value
+    if not cmds.about(batch=True) and cmds.optionVar(exists=DEVICE_VAR):
+        os.environ['CYCLES_DEVICE'] = device()
 
 
 def set_device(value):
@@ -715,7 +715,12 @@ def _render_viewport(*_):
 
 
 def startup():
+    variable = mel.eval('getenv "CYCLES_DEVICE"')
     apply_device()
+    if variable and not cmds.about(batch=True) and cmds.optionVar(exists=DEVICE_VAR):
+        om.MGlobal.displayInfo(
+            'Cycles: device %s, saved in Cycles > Render Settings. It wins over the environment '
+            'variable CYCLES_DEVICE=%s' % (device(), variable))
     # The option box of the viewport Renderer menu entry opens this window instead of mayaHydra's
     # list of every setting.
     mel.eval('global proc %sOptionBox() '
