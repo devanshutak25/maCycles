@@ -309,7 +309,8 @@ function Invoke-Install {
         'PXR_PLUGINPATH_NAME+:=hydra'
         'PATH+:=.'
         'PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx'
-        'MAYA_RENDER_DESC_PATH+:=renderDesc'
+        # Render.exe reads it before -usdVersion sets MULTI_USD_VERSION: not relative to the folder above.
+        "MAYA_RENDER_DESC_PATH+=$root/usd-$UsdVersion/renderDesc"
         # mayaHydra 0.8 sends the Maya camera without its film fit and overscan: use the viewport's matrices.
         if ($MayaVersion -eq '2027') { 'MAYA_HYDRA_USE_CAMERA_PRIM=0' }
     )

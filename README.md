@@ -107,10 +107,10 @@ Optional libraries, whose precompiled versions do not work in Maya:
 PXR_PLUGINPATH_NAME+:=hydra
 PATH+:=.
 PXR_MTLX_PLUGIN_SEARCH_PATHS+:=mtlx
-MAYA_RENDER_DESC_PATH+:=renderDesc
+MAYA_RENDER_DESC_PATH+=<install>/usd-0.25.5/renderDesc
 ```
 
-(Maya 2027: `+ MAYAVERSION:2027 PLATFORM:win64 maCycles 1.0.0 <install>/usd-0.25.11`, and one more line
+(Maya 2027: `+ MAYAVERSION:2027 PLATFORM:win64 maCycles 1.0.0 <install>/usd-0.25.11`, its `renderDesc`, and one more line
 `MAYA_HYDRA_USE_CAMERA_PRIM=0`: the camera prims of mayaHydra 0.8 miss the film fit.) For Maya 2026,
 start Maya with `maya.exe -usdVersion 0.25.5` (Maya 2026 starts with USD 0.24.11 by default; then the module finds
 no folder and stays off), load the `mayaUsdPlugin`, `mayaHydra` and `maCycles` plug-ins, and choose

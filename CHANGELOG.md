@@ -48,5 +48,7 @@ The first public release, for Maya 2026 (MayaUSD 0.34.5) and Maya 2027 (MayaUSD 
 - Render settings of one scene no longer come back in new scenes of later Maya sessions.
 - Opening a scene no longer marks it as changed.
 - The Render View shows the image when Arnold is the current renderer.
+- `Render -r cycles` works in Maya 2026 with an installed package. It said "Cannot open renderer description file".
+- Final frames rendered in the Maya 2027 window no longer show the highlight of selected objects.
 - A final frame could return before it was rendered: a black bake, or the image of the frame before.
 - The fixes of hCycles 1.0, on which this version is based, and its new Glint BSDF node.
