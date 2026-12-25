@@ -461,13 +461,7 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     /* We dont use Blender's normalization, but calculate our own values to match USDLux.
     Normalization code is taken from:
     https://openusd.org/dev/user_guides/schemas/usdLux/LightAPI.html#lightapi-inputs-normalize */
-    bool normalize = GetTypedValue<bool>(lightDs, HdLightTokens->normalize, false);
-    /* mayaHydra sends normalize on for every Maya light: a point or spot light's Light Radius and
-     * a directional light's Light Angle only soften shadows in Maya, its area lights normalize
-     * by default. */
-    if (MayaSimpleLight(lightDs) && _lightType != HdPrimTypeTokens->rectLight) {
-      normalize = false;
-    }
+    const bool normalize = GetTypedValue<bool>(lightDs, HdLightTokens->normalize, false);
 
     float area = 1.0f;
 
@@ -647,6 +641,11 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
         const float world_radius = radius * avg_scale;
         spot_light->set_radius(world_radius);
         area = 4.0f * M_PI_F * powf(world_radius, 2.0f);
+        /* A Maya light's Light Radius only softens shadows: as bright as with radius 0. Its disk
+         * instead of USD's sphere surface, which would leave a quarter of the light. */
+        if (MayaSimpleLight(lightDs)) {
+          area = M_PI_F * powf(world_radius, 2.0f);
+        }
       }
 
       spot_light->set_smooth(0.0f);

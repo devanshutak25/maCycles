@@ -263,8 +263,8 @@ def light_settings(fn):
     exposure = _get(fn, 'aiExposure', 0.0)
     if exposure != 0.0:
         settings['exposure'] = exposure
-    if node_type in ('areaLight', 'aiAreaLight') and not (
-            _get(fn, 'normalize', True) and _get(fn, 'aiNormalize', True)):
+    # Off, the size of a light also scales its brightness: Light Radius and Light Angle too.
+    if not (_get(fn, 'normalize', True) and _get(fn, 'aiNormalize', True)):
         settings['normalize'] = False
 
     # Decay: Cycles lights fall off physically (quadratic), like Arnold, which ignores Maya's

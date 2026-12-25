@@ -32,6 +32,7 @@ The first public release, for Maya 2026 (MayaUSD 0.34.5) and Maya 2027 (MayaUSD 
 - Light linking: lights are no longer counted twice, so scenes that use it get darker.
 - Bump and normal maps have their full strength at scales below 1.
 - Coats of layered materials and OpenPBR materials changed.
+- Light Radius and Light Angle only soften shadows. They changed the brightness of point, spot and directional lights too.
 - Textures in USD stages marked sRGB are decoded, so they get darker.
 
 #### Fixed
