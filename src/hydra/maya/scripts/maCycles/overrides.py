@@ -113,7 +113,7 @@ _LIGHT_ATTRS = {
     'shadowColor', 'shadowColorR', 'shadowColorG', 'shadowColorB', 'emitDiffuse', 'emitSpecular',
     'decayRate', 'coneAngle', 'penumbraAngle', 'dropoff', 'normalize', 'lightRadius', 'aiExposure',
     'aiNormalize', 'aiSpread', 'aiDiffuse', 'aiSpecular', 'aiVolume', 'aiMaxBounces', 'aiAov',
-    'aiDecayType',
+    'aiDecayType', 'color', 'colorSpace', 'fileTextureName',
 }
 # All attributes the settings read, for the attribute changed callbacks.
 WATCHED = _LIGHT_ATTRS.union(*((a.name, *a.combined) for a in ATTRIBUTES))
@@ -234,6 +234,16 @@ def _table_settings(fn, applies, prefix):
     return settings, others
 
 
+def light_texture(fn):
+    """The file node on the color of a light, None without one. mayaHydra passes only its path."""
+    if not fn.hasAttribute('color'):
+        return None
+    source = fn.findPlug('color', False).source()
+    if source.isNull or om.MFnDependencyNode(source.node()).typeName != 'file':
+        return None
+    return source.node()
+
+
 def light_settings(fn):
     """Light inputs of a Maya (or Arnold) light that differ from what mayaHydra and the delegate
     give it."""
@@ -315,6 +325,13 @@ def light_settings(fn):
         # (0.7: only for Arnold's lights): the size without it. Arnold's disks ignore this.
         settings['width'] = settings['height'] = 2.0
 
+    texture = light_texture(fn) if node_type == 'aiSkyDomeLight' else None
+    if texture is not None:
+        from . import materials
+        image = om.MFnDependencyNode(texture)
+        settings[prefix + 'texture_colorspace'] = materials.colorspace(
+            _get(image, 'colorSpace', ''), _get(image, 'fileTextureName', ''))
+
     # Arnold's, unless the Cycles attribute is set (999 is Arnold's default, 1024 is Cycles').
     bounces = _get(fn, 'aiMaxBounces', 999)
     if bounces not in (999, 1024):
@@ -391,8 +408,10 @@ class _Sync(Watcher):
                 om.MDagMessage.addAllDagChangesCallback(self.on_scene),
                 om.MNodeMessage.addNameChangedCallback(om.MObject.kNullObj, self.on_rename)]
 
-    def trigger(self, node):
-        return om.MNodeMessage.addAttributeChangedCallback(node.object(), self.on_attribute, node)
+    def trigger(self, node, light=None):
+        """A change of the texture of a light marks the light."""
+        return om.MNodeMessage.addAttributeChangedCallback(node.object(), self.on_attribute,
+                                                           light or node)
 
     def run(self):
         self.push()
@@ -428,6 +447,10 @@ class _Sync(Watcher):
             self.driven[key] = handle
         else:
             self.driven.pop(key, None)
+        if is_light(obj):
+            texture = light_texture(om.MFnDependencyNode(obj))
+            if texture is not None:
+                self.watch(texture, obj)
         settings = settings_of(obj)
         if settings:
             paths = [prim_path(p) for p in om.MDagPath.getAllPathsTo(obj)]

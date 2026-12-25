@@ -122,9 +122,10 @@ def _update():
     global _scheduled
     _scheduled = False
     if _callbacks and sync():
-        from . import materials
+        from . import materials, overrides
         if materials.enabled():
             materials.sync_all()  # Texture color spaces are off without color management.
+        overrides.sync_frame()  # Those of light textures too.
         restart_viewports()  # Cycles converts textures when it loads them.
 
 

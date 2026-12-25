@@ -203,6 +203,8 @@ stops it; the Render View's stop button is for IPR only.
 - A volume shader in a shading group without a surface shader shows as a grey surface. Connect it as the surface
   shader.
 - Glint BSDF needs a texture on its Color.
+- Textures on lights: only a file node on the Color of Arnold's sky dome light. Other lights with a texture on
+  Color give no light.
 - With Arnold's plug-in loaded, File > New switches a Cycles viewport back to Viewport 2.0, sometimes a moment
   later. Choose Cycles > Render Viewport with Cycles again.
 - Custom OpenColorIO configurations without a file rule for EXR: EXR textures on automatic color space are read

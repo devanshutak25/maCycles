@@ -105,6 +105,7 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
     ((isPortal, "inputs:cycles:light:is_portal"))
     ((softFalloff, "inputs:cycles:light:use_soft_falloff"))
     ((mapResolution, "inputs:cycles:light:map_resolution"))
+    ((textureColorSpace, "inputs:cycles:light:texture_colorspace"))
     ((worldExposure, "inputs:cycles:light:world_exposure"))
     ((worldSaturation, "inputs:cycles:light:world_saturation"))
     ((worldRotation, "inputs:cycles:light:world_rotation"))
@@ -702,7 +703,11 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     }
     _light->set_is_enabled(visible);
 
-    _textureColorSpace = LightTextureColorSpace(primDs);
+    /* From maCycles: mayaHydra passes the texture of a light without its color space. */
+    _textureColorSpace = GetTypedValue<std::string>(lightDs, _tokens->textureColorSpace, "");
+    if (_textureColorSpace.empty()) {
+      _textureColorSpace = LightTextureColorSpace(primDs);
+    }
     PopulateShaderGraph(lightDs, renderParam);
   }
   /* Need to update shader graph when transform changes in case transform was baked into it */
