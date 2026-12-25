@@ -244,6 +244,8 @@ def light_settings(fn):
     if 'cyclesCastShadow' in others:
         settings['shadow:enable'] = False
     else:
+        if node_type == 'aiAreaLight':
+            settings['shadow:enable'] = True  # mayaHydra 0.8 turns the shadows off.
         shadow = _color(fn, 'shadowColor')
         if any(shadow):
             settings['shadow:color'] = list(shadow)
@@ -309,6 +311,9 @@ def light_settings(fn):
             settings[prefix + 'spread'] = spread
         if 'cyclesIsPortal' in others:
             settings[prefix + 'is_portal'] = True
+        # mayaHydra sends the size with the scale of the light, which is in its transform too
+        # (0.7: only for Arnold's lights): the size without it. Arnold's disks ignore this.
+        settings['width'] = settings['height'] = 2.0
 
     # Arnold's, unless the Cycles attribute is set (999 is Arnold's default, 1024 is Cycles').
     bounces = _get(fn, 'aiMaxBounces', 999)
