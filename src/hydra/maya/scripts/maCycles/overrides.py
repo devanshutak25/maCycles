@@ -111,8 +111,9 @@ ARNOLD_LIGHTS = ('aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'aiSkyDomeL
 # Maya and Arnold attributes the code of light_settings reads.
 _LIGHT_ATTRS = {
     'shadowColor', 'shadowColorR', 'shadowColorG', 'shadowColorB', 'emitDiffuse', 'emitSpecular',
-    'decayRate', 'coneAngle', 'penumbraAngle', 'dropoff', 'normalize', 'aiExposure', 'aiNormalize',
-    'aiSpread', 'aiDiffuse', 'aiSpecular', 'aiVolume', 'aiMaxBounces', 'aiAov', 'aiDecayType',
+    'decayRate', 'coneAngle', 'penumbraAngle', 'dropoff', 'normalize', 'lightRadius', 'aiExposure',
+    'aiNormalize', 'aiSpread', 'aiDiffuse', 'aiSpecular', 'aiVolume', 'aiMaxBounces', 'aiAov',
+    'aiDecayType',
 }
 # All attributes the settings read, for the attribute changed callbacks.
 WATCHED = _LIGHT_ATTRS.union(*((a.name, *a.combined) for a in ATTRIBUTES))
@@ -294,6 +295,11 @@ def light_settings(fn):
         dropoff = _get(fn, 'dropoff', 0.0)
         if dropoff > 0.0:
             settings['shaping:focus'] = dropoff
+    if node_type in ('pointLight', 'spotLight') and cmds.about(apiVersion=True) >= 20270000:
+        # mayaHydra 0.8 does not send Light Radius: spot lights get a radius from their cone angle,
+        # point lights are always points. 0.7 (Maya 2026) sends it.
+        settings['radius'] = _get(fn, 'lightRadius', 0.0)
+        settings['treatAsPoint'] = False
     if node_type in ('pointLight', 'spotLight') and 'cyclesSoftFalloff' not in others:
         settings[prefix + 'use_soft_falloff'] = True
     if node_type in ('areaLight', 'aiAreaLight'):
