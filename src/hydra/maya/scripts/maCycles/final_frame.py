@@ -161,11 +161,30 @@ def render_frame(camera, width, height, report, progressive=None, **flags):
         return path
 
 
+@contextmanager
+def _nothing_selected():
+    """mayaHydra 0.8 (Maya 2027) draws selection highlights into ogsRender's images."""
+    selected = cmds.ls(selection=True, long=True, ufeObjects=True)
+    hilited = cmds.ls(hilite=True, long=True)
+    if hilited:
+        cmds.hilite(hilited, unHilite=True)
+    if selected:
+        cmds.select(clear=True)
+    try:
+        yield
+    finally:
+        if hilited:
+            cmds.hilite(hilited)
+        if selected:
+            cmds.select(selected, noExpand=True)
+
+
 def render(camera, width, height, report, progressive=None, write=None, batch=False, **flags):
     """A final render of the current frame with its settings and motion blur, returns the image
     path. write(path) is called while Cycles still has the render with these settings. The others
     are for final_settings (batch) and render_frame."""
-    with final_settings(camera, batch=batch), motion.blur(camera, width, height, flags):
+    with final_settings(camera, batch=batch), _nothing_selected(), \
+            motion.blur(camera, width, height, flags):
         path = render_frame(camera, width, height, report, progressive, **flags)
         if write:
             write(path)
